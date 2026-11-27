@@ -4,7 +4,7 @@
 
 **Grand Theft Auto VI (Xbox Series X|S), running natively on Windows, from your own dump.**
 
-Built on [Marvisak/VIctory](https://github.com/Marvisak/VIctory), focused on NVIDIA GPUs, frame rate and memory.
+Started from [Marvisak/VIctory](https://github.com/Marvisak/VIctory), and going its own way: rewriting, optimizing and translating more of the game, with NVIDIA GPUs, frame rate and memory first.
 
 [![Status](https://img.shields.io/badge/status-pre--alpha-orange?style=for-the-badge)](#-status)
 [![World FPS](https://img.shields.io/badge/world-~1%E2%80%934.5%20fps-red?style=for-the-badge)](#-performance)
@@ -96,7 +96,7 @@ NVIDIA and Intel GPUs run 32 lanes per wave. Some console compute programs assum
 | Compute | 2,597 / 2,682 (96.8 %) | 2,657 / 2,682 | `████████████████████` 99.1 % |
 | **All programs** | **25,608 / 25,694 (99.67 %)** | **25,668 / 25,694** | `████████████████████` **99.90 %** |
 
-- 50 programs are refused in the world on a 32-lane GPU. With the wave64 PRs (#2176 → #2711 → #2925, plus #2999 and #2363), 6 remain. Each of those has open PRs.
+- 50 programs are refused in the world on a 32-lane GPU. With the wave64 PRs ([#2176](https://github.com/Marvisak/VIctory/issues/2176) → [#2711](https://github.com/Marvisak/VIctory/issues/2711) → [#2925](https://github.com/Marvisak/VIctory/issues/2925), plus [#2999](https://github.com/Marvisak/VIctory/issues/2999) and [#2363](https://github.com/Marvisak/VIctory/issues/2363)), 6 remain. Each of those has open PRs.
 - These numbers were emitted but **not validated**, measured on a Linux/Wine test stack. [Upstream #3502](https://github.com/Marvisak/VIctory/issues/3502) tracks them.
 - A **validated** census on native Windows with an RTX 3060 is on the [roadmap](#-roadmap).
 
@@ -109,7 +109,7 @@ The title caps itself at **30 fps**, so the target is **33.3 ms a frame**. Measu
 | GPU | OS | Build | Frame time | FPS | Source |
 |---|---|---|---:|---:|---|
 | AMD RX 6700 XT 12 GB | Windows 11 | VIctory `main` | 900–1000 ms | ~1.0 | upstream README |
-| Intel Arc B580 12 GB | Windows 11 | `main` + #2958 | 981 ms | 1.0 | [#3425](https://github.com/Marvisak/VIctory/issues/3425) |
+| Intel Arc B580 12 GB | Windows 11 | `main` + [#2958](https://github.com/Marvisak/VIctory/issues/2958) | 981 ms | 1.0 | [#3425](https://github.com/Marvisak/VIctory/issues/3425) |
 | NVIDIA RTX 5090 32 GB | Linux + Wine | `main` + ~15 perf PRs | 223 ms | 4.5 | [#3425](https://github.com/Marvisak/VIctory/issues/3425) |
 | NVIDIA RTX 4060 Laptop 8 GB | Windows 11 | a community fork, Series S profile, 1080p | ~83 ms (median) | ~12 | [#3505](https://github.com/Marvisak/VIctory/issues/3505) |
 | **NVIDIA RTX 3060 12 GB** | **Windows 11** | **Project VI** | *measuring* | — | Project VI |
@@ -153,23 +153,25 @@ Source: [#3425](https://github.com/Marvisak/VIctory/issues/3425). That issue als
 
 - [x] Toolchain and test baseline on an RTX 3060 (Ampere, Windows 11)
 - [x] `cargo xtask pgo`: profile-guided builds trained on your own machine ([details](#-profile-guided-builds-pgo))
-- [ ] **NVIDIA heap cap.** NVIDIA allows 1,000,000 descriptors, and VIctory asks for 2,097,152. Test and merge the best fix (#2461, #2628, #3419, #3300)
+- [x] **NVIDIA heap cap.** NVIDIA allows 1,000,000 descriptors, and VIctory asked for 2,097,152. Six candidate fixes were tested on an RTX 3060; [#2461](https://github.com/Marvisak/VIctory/issues/2461) is merged, plus [#2937](https://github.com/Marvisak/VIctory/issues/2937)'s test-crash fix
+- [ ] **Two NVIDIA shader-test failures** no PR fixes: the stride read by element, and gathers at a level
 - [ ] **Validated 32-lane shader census** on native Windows: `translate --validate --pipelines`
-- [ ] **Native Windows frame budget** on the RTX 3060, in the same form as #3425
+- [ ] **Native Windows frame budget** on the RTX 3060, in the same form as [#3425](https://github.com/Marvisak/VIctory/issues/3425)
 - [ ] **PGO trained on game runs**, which needs the profile written before the title's process ends
 
 ### Project VI: next
 
-- [ ] **Wave64 compute on 32-lane GPUs** (#2176 → #2711 → #2925)
+- [ ] **Wave64 compute on 32-lane GPUs** ([#2176](https://github.com/Marvisak/VIctory/issues/2176) → [#2711](https://github.com/Marvisak/VIctory/issues/2711) → [#2925](https://github.com/Marvisak/VIctory/issues/2925))
 - [ ] **Video memory growth** over long sessions ([#3505](https://github.com/Marvisak/VIctory/issues/3505)): find what grows and fix it
-- [ ] **CPU-side frame time:** copy-back, change checks, heap mirroring, lock contention
-- [ ] Merge the measured-best upstream perf PRs into `main`
+- [ ] **Our own shader translation:** the 6 programs still refused on 32-lane GPUs (`v_cvt_f32_f64`, lane masks read as data, `v_permlanex16_b32`, barycentrics read directly)
+- [ ] **Rewrite the CPU hot paths** (copy-back, change checks, heap mirroring, lock contention), measured against today's code
+- [ ] Merge upstream perf PRs where they measure best on our hardware
 
 ### Later
 
-- [ ] Ray-traced shadows and indirect light: the title's BVH builder (#614, #3277)
+- [ ] Ray-traced shadows and indirect light: the title's BVH builder ([#614](https://github.com/Marvisak/VIctory/issues/614), [#3277](https://github.com/Marvisak/VIctory/issues/3277))
 - [ ] Merged geometry stages (195 programs)
-- [ ] Audio reverb (#2483), trigger rumble (#2095), HDR (#212), real GPU queries (#3138)
+- [ ] Audio reverb ([#2483](https://github.com/Marvisak/VIctory/issues/2483)), trigger rumble ([#2095](https://github.com/Marvisak/VIctory/issues/2095)), HDR ([#212](https://github.com/Marvisak/VIctory/issues/212)), real GPU queries ([#3138](https://github.com/Marvisak/VIctory/issues/3138))
 - [ ] **30 fps in the world**
 
 ---
@@ -343,33 +345,45 @@ For now, training uses `translate` runs. A game run ends its process before the 
 
 Upstream development happens mostly on AMD. Project VI tests on an **RTX 3060 (Ampere, Windows 11)** and keeps track of which NVIDIA fixes work.
 
-| Test suite on `main` (`63bcca4`) | Result |
-|---|---|
-| All crates except the two below | ✅ pass |
-| `victory-gpu` | 229 passed, **2 failed**: the heap-cap tests (#3344) |
-| `victory-shader` | 298 passed, **3 failed** (#1835, #3261); **1 crashes the test process** (#2571) |
+| Test suite on the RTX 3060 | Upstream `main` (`63bcca4`) | Project VI `main` |
+|---|---|---|
+| All other crates | ✅ pass | ✅ pass |
+| `victory-gpu` | 229 passed, **2 failed**: the heap-cap tests ([#3344](https://github.com/Marvisak/VIctory/issues/3344)) | ✅ **232 passed** |
+| `victory-shader` | 298 passed, 3 failed; **1 crashes the test process** ([#2571](https://github.com/Marvisak/VIctory/issues/2571)) | 300 passed, **2 failed**, no crash |
 
-The three Windows 10-only failures from #3344 **pass on Windows 11**.
+Two upstream PRs fixed this:
+- [#2461](https://github.com/Marvisak/VIctory/issues/2461): view heaps sized to the host's limit;
+- [#2937](https://github.com/Marvisak/VIctory/issues/2937): only its root-constants crash fix.
+
+Still failing on NVIDIA: `a_heap_buffer_read_by_element_takes_the_views_stride` ([#1835](https://github.com/Marvisak/VIctory/issues/1835)) and `gathers_at_a_level_match_the_hardware` ([#3261](https://github.com/Marvisak/VIctory/issues/3261)).
+
+The three Windows 10-only failures from [#3344](https://github.com/Marvisak/VIctory/issues/3344) **pass on Windows 11**.
 
 ---
 
 ## 🤝 Contributing
 
-1. **Never commit anything from the game:** no files, dumps, shader disassembly or screenshots. Read the [asset policy](docs/asset-policy.md). `cargo xtask install-hooks` checks every commit against it.
-2. Before opening a PR, run what CI runs:
-   ```powershell
-   cargo clippy --workspace --all-targets --locked -- -D warnings
-   cargo test --workspace --locked
-   ```
-3. Post performance claims with the GPU, driver, commit and medians of at least three runs.
-4. Changes that would help everyone belong upstream too: [Marvisak/VIctory](https://github.com/Marvisak/VIctory).
+| Read | For |
+|---|---|
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Commit messages, branches, rewrites, taking upstream PRs, pull requests |
+| [AGENTS.md](AGENTS.md) | Rules for AI coding agents (and a good checklist for people): asset policy, build and test, rewrites, translation work |
+| [docs/asset-policy.md](docs/asset-policy.md) | Rule #1: **nothing from the game ever enters the repository** |
+| [docs/architecture.md](docs/architecture.md) | How the crates fit together |
 
-### Keeping up with upstream
+In short:
+1. Run `cargo xtask install-hooks` once.
+2. Write commits as `Area: what is true now`.
+3. Never commit anything from the game.
+4. Back performance claims with measurements.
+
+### Upstream
+
+Project VI takes upstream's work selectively. Where we've rewritten something, our version wins unless upstream's measures better.
 
 ```powershell
 git remote add upstream https://github.com/Marvisak/VIctory.git   # once
 git fetch upstream
-git merge upstream/main
+git merge upstream/main                                            # or merge single upstream PRs
 ```
 
 ---
