@@ -13,15 +13,15 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-victory-core = { path = "crates/victory-core" }
-victory-pe = { path = "crates/victory-pe" }
-victory-loader = { path = "crates/victory-loader" }
-victory-hle = { path = "crates/victory-hle" }
-victory-gpu = { path = "crates/victory-gpu" }
-victory-shader = { path = "crates/victory-shader" }
-victory-formats = { path = "crates/victory-formats" }
-victory-pipeline = { path = "crates/victory-pipeline" }
-victory-game = { path = "crates/victory-game" }
+pvi-core = { path = "crates/pvi-core" }
+pvi-pe = { path = "crates/pvi-pe" }
+pvi-loader = { path = "crates/pvi-loader" }
+pvi-hle = { path = "crates/pvi-hle" }
+pvi-gpu = { path = "crates/pvi-gpu" }
+pvi-shader = { path = "crates/pvi-shader" }
+pvi-formats = { path = "crates/pvi-formats" }
+pvi-pipeline = { path = "crates/pvi-pipeline" }
+pvi-game = { path = "crates/pvi-game" }
 
 # External crates
 anyhow = "1.0.104"
@@ -60,7 +60,7 @@ opt-level = 2
 debug = "line-tables-only"
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p victory --features diagnostics`),
+# feature (`cargo build --profile diag -p pvi --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"

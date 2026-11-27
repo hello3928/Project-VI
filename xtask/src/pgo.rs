@@ -1,6 +1,6 @@
-//! Profile-guided optimization of `victory.exe`, built on the user's machine.
+//! Profile-guided optimization of `pvi.exe`, built on the user's machine.
 //!
-//! `cargo xtask pgo instrument` builds an instrumented `victory.exe`; running
+//! `cargo xtask pgo instrument` builds an instrumented `pvi.exe`; running
 //! it (for example `translate --cache` over the user's shader pack) writes
 //! `.profraw` files; `cargo xtask pgo build` merges them and rebuilds with
 //! the profile. Profiles are derived from running the user's files, so they
@@ -18,14 +18,14 @@ const TARGET: &str = "x86_64-pc-windows-msvc";
 
 #[derive(clap::Subcommand)]
 pub enum Pgo {
-    /// Build an instrumented `victory.exe`; running it writes `.profraw`
+    /// Build an instrumented `pvi.exe`; running it writes `.profraw`
     /// files into the profile folder.
     Instrument {
         /// Profile folder (default: the cache folder's `pgo`).
         #[arg(long)]
         dir: Option<PathBuf>,
     },
-    /// Merge the `.profraw` files and build `victory.exe` with the profile.
+    /// Merge the `.profraw` files and build `pvi.exe` with the profile.
     Build {
         /// Profile folder (default: the cache folder's `pgo`).
         #[arg(long)]
@@ -89,7 +89,7 @@ pub fn run(root: &Path, cmd: Pgo) -> Result<()> {
     }
 }
 
-/// `cargo build --release -p victory` into its own target folder, so the
+/// `cargo build --release -p pvi` into its own target folder, so the
 /// plain release build is not rebuilt each time.
 fn build(root: &Path, name: &str, flags: &str) -> Result<PathBuf> {
     let target_dir = target_dir(root).join(name);
@@ -99,7 +99,7 @@ fn build(root: &Path, name: &str, flags: &str) -> Result<PathBuf> {
             "--release",
             "--locked",
             "-p",
-            "victory",
+            "pvi",
             "--target",
             TARGET,
         ])
@@ -111,25 +111,24 @@ fn build(root: &Path, name: &str, flags: &str) -> Result<PathBuf> {
         .status()
         .context("running cargo build")?;
     ensure!(status.success(), "cargo build failed");
-    Ok(target_dir.join(TARGET).join("release").join("victory.exe"))
+    Ok(target_dir.join(TARGET).join("release").join("pvi.exe"))
 }
 
 fn target_dir(root: &Path) -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from)
 }
 
-/// The profile folder: `--dir`, else `VICTORY_CACHE_DIR/pgo`, else
-/// `%LOCALAPPDATA%/victory/cache/pgo`. Refused inside the repository.
+/// The profile folder: `--dir`, else `PVI_CACHE_DIR/pgo`, else
+/// `%LOCALAPPDATA%/pvi/cache/pgo`. Refused inside the repository.
 fn profile_dir(root: &Path, dir: Option<PathBuf>) -> Result<PathBuf> {
     let dir = match dir {
         Some(d) => d,
-        None => std::env::var_os("VICTORY_CACHE_DIR")
+        None => std::env::var_os("PVI_CACHE_DIR")
             .map(PathBuf::from)
             .or_else(|| {
-                std::env::var_os("LOCALAPPDATA")
-                    .map(|l| PathBuf::from(l).join("victory").join("cache"))
+                std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("pvi").join("cache"))
             })
-            .context("no cache folder: set VICTORY_CACHE_DIR or pass --dir")?
+            .context("no cache folder: set PVI_CACHE_DIR or pass --dir")?
             .join("pgo"),
     };
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;

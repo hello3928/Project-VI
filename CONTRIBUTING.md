@@ -21,13 +21,13 @@ Co-Authored-By: <name> <email>
 
   | Area | For |
   |---|---|
-  | `GPU` | `victory-gpu`: D3D12 objects, heaps, memory, pipelines |
-  | `Shaders` | `victory-shader`: translation, lowering, DXIL |
-  | `HLE` | `victory-hle`: console APIs (narrower is fine: `XAsync`, `xmem`, `Audio`) |
-  | `Loader` | `victory-loader`, `victory-pe` |
-  | `Formats` | `victory-formats`: textures, BCPack, codecs |
-  | `Game` | `victory-game` |
-  | `CLI` | `apps/victory` |
+  | `GPU` | `pvi-gpu`: D3D12 objects, heaps, memory, pipelines |
+  | `Shaders` | `pvi-shader`: translation, lowering, DXIL |
+  | `HLE` | `pvi-hle`: console APIs (narrower is fine: `XAsync`, `xmem`, `Audio`) |
+  | `Loader` | `pvi-loader`, `pvi-pe` |
+  | `Formats` | `pvi-formats`: textures, BCPack, codecs |
+  | `Game` | `pvi-game` |
+  | `CLI` | `apps/pvi` |
   | `xtask` | the `xtask` crate |
   | `Build`, `CI` | Cargo profiles, toolchain, workflows |
   | `Docs`, `README` | documentation |

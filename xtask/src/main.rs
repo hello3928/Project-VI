@@ -27,7 +27,7 @@ enum Cmd {
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
-    /// Profile-guided optimization of victory.exe, trained on this machine.
+    /// Profile-guided optimization of pvi.exe, trained on this machine.
     #[command(subcommand)]
     Pgo(pgo::Pgo),
 }

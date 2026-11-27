@@ -1,5 +1,5 @@
 //! A stand-in for a title, written by us. It imports from DLLs that do not
-//! exist on a PC, which is exactly the situation victory-loader handles.
+//! exist on a PC, which is exactly the situation pvi-loader handles.
 //! Loaded normally, this DLL would fail with "module not found".
 
 use std::ffi::c_void;
@@ -12,19 +12,19 @@ unsafe extern "system" {
     fn XGameRuntimeInitialize() -> i32;
 }
 
-#[link(name = "victory-probe-missing", kind = "raw-dylib")]
+#[link(name = "pvi-probe-missing", kind = "raw-dylib")]
 unsafe extern "system" {
     fn VIctoryProbeNotImplemented(x: u64) -> u64;
 }
 
 // A DLL the "title" ships; the test supplies a renamed copy of version.dll.
-#[link(name = "victory-probe-title", kind = "raw-dylib")]
+#[link(name = "pvi-probe-title", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetFileVersionInfoSizeW(path: *const u16, handle: *mut u32) -> u32;
 }
 
 // Delay-loaded (see build.rs): bound through the delay-load table.
-#[link(name = "victory-probe-delayed", kind = "raw-dylib")]
+#[link(name = "pvi-probe-delayed", kind = "raw-dylib")]
 unsafe extern "system" {
     fn VIctoryProbeDelayed() -> u32;
 }

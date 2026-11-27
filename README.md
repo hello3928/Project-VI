@@ -198,20 +198,33 @@ git clone https://github.com/hello3928/Project-VI.git
 cd Project-VI
 $env:CARGO_TARGET_DIR = 'C:\vt'                # keep build paths short (see below)
 cargo xtask install-hooks                      # asset-policy check on every commit
-copy victory.example.toml victory.toml         # then set your paths (outside the repo)
+copy pvi.example.toml pvi.toml                 # then set your paths (outside the repo)
 cargo test --workspace                         # needs no game data
-cargo run -p victory -- config                 # check your paths
-cargo build --release -p victory
+cargo run -p pvi -- config                     # check your paths
+cargo build --release -p pvi
 ```
 
+> [!NOTE]
+> **Coming from VIctory?** Everything is renamed with the `pvi` prefix:
+>
+> | VIctory | Project VI |
+> |---|---|
+> | `victory.exe` | `pvi.exe` |
+> | `VICTORY_*` switches | `PVI_*` |
+> | `victory.toml` | `pvi.toml` |
+> | `%LOCALAPPDATA%\victory` | `%LOCALAPPDATA%\pvi` |
+> | `victory-*` crates | `pvi-*` |
+>
+> Move your `data` folder across if you want to keep your saves.
+
 > [!TIP]
-> Keep build paths short. From a checkout about 170 characters deep, the `blake3` build script fails in `ml64.exe` with `A1009: line too long`. Setting `CARGO_TARGET_DIR` to something like `C:\vt` avoids it, and `victory.exe` then lands in `C:\vt\release`.
+> Keep build paths short. From a checkout about 170 characters deep, the `blake3` build script fails in `ml64.exe` with `A1009: line too long`. Setting `CARGO_TARGET_DIR` to something like `C:\vt` avoids it, and `pvi.exe` then lands in `C:\vt\release`.
 
 ### Run
 
 ```powershell
-C:\vt\release\victory.exe translate --cache --pipelines <game dir>\shaders.rpf <game dir>\<the title's exe> <game dir>\XboxBvhBuilder.dll <game dir>\amd_fidelityfx_upscaler_xbox.dll
-C:\vt\release\victory.exe run <game dir>\<the title's exe> --execute
+C:\vt\release\pvi.exe translate --cache --pipelines <game dir>\shaders.rpf <game dir>\<the title's exe> <game dir>\XboxBvhBuilder.dll <game dir>\amd_fidelityfx_upscaler_xbox.dll
+C:\vt\release\pvi.exe run <game dir>\<the title's exe> --execute
 ```
 
 - **`translate --cache`** translates every shader the title can ask for into the cache, about 1.3 GB. It takes minutes, and you run it again after any change to the translator.
@@ -234,9 +247,9 @@ With no XInput pad connected, the keyboard acts as a pad while the title's windo
 | F / H | stick clicks |
 | Esc, Tab | Menu, View |
 
-- **Window size:** `VICTORY_WINDOW_MAX=1920x1080` limits the window to that box. It scales the displayed image only, not the render resolution.
-- **Upscaling (Series S mode):** to run the PC build of AMD FidelityFX instead of the console one, point `VICTORY_FIDELITYFX_DIR` (or `[paths].fidelityfx_dir`) at the [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)'s `Kits/FidelityFX/signedbin` folder.
-- **Files:** the window caption shows the frame rate. Saves, settings and `crashes.log` live in `%LOCALAPPDATA%\victory\data`; derived data lives in the cache folder.
+- **Window size:** `PVI_WINDOW_MAX=1920x1080` limits the window to that box. It scales the displayed image only, not the render resolution.
+- **Upscaling (Series S mode):** to run the PC build of AMD FidelityFX instead of the console one, point `PVI_FIDELITYFX_DIR` (or `[paths].fidelityfx_dir`) at the [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)'s `Kits/FidelityFX/signedbin` folder.
+- **Files:** the window caption shows the frame rate. Saves, settings and `crashes.log` live in `%LOCALAPPDATA%\pvi\data`; derived data lives in the cache folder.
 
 </details>
 
@@ -246,18 +259,18 @@ With no XInput pad connected, the keyboard acts as a pad while the title's windo
 <br>
 
 ```
-victory inspect <exe|dll> [--imports] [--exports]
-victory census [paths...] [--missing] [--strict]
-victory lib-exports <import.lib> [--list]
-victory shader-info [paths...] [--verbose] [--disasm] [--effects]
-victory translate [paths...] [--validate] [--pipelines] [--list] [--jobs N]
-victory translate [paths...] --cache [--pipelines] [--jobs N]
-victory run <exe> [--execute] [--unimplemented trap|zero] [--strict]
+pvi inspect <exe|dll> [--imports] [--exports]
+pvi census [paths...] [--missing] [--strict]
+pvi lib-exports <import.lib> [--list]
+pvi shader-info [paths...] [--verbose] [--disasm] [--effects]
+pvi translate [paths...] [--validate] [--pipelines] [--list] [--jobs N]
+pvi translate [paths...] --cache [--pipelines] [--jobs N]
+pvi run <exe> [--execute] [--unimplemented trap|zero] [--strict]
             [--console series-x|series-s] [-- <title arguments>]
-victory config
+pvi config
 ```
 
-Logging: `VICTORY_LOG=victory_loader=trace,info` (a release build logs info and above).
+Logging: `PVI_LOG=pvi_loader=trace,info` (a release build logs info and above).
 
 </details>
 
@@ -269,8 +282,8 @@ Logging: `VICTORY_LOG=victory_loader=trace,info` (a release build logs info and 
 The shader tests validate shader model 6.6 containers with `dxil.dll`. An older Windows SDK validator can load but then reject them with `Unknown shader model 'ps_6_6'`. In that case, use a current one from [DirectX Shader Compiler releases](https://github.com/microsoft/DirectXShaderCompiler/releases):
 
 ```powershell
-$env:VICTORY_DXIL = 'C:\tools\dxc\bin\x64\dxil.dll'
-cargo test -p victory-shader --lib --locked -- --test-threads=1
+$env:PVI_DXIL = 'C:\tools\dxc\bin\x64\dxil.dll'
+cargo test -p pvi-shader --lib --locked -- --test-threads=1
 ```
 
 Without the override, the newest installed Windows SDK's `bin/<version>/x64/dxil.dll` is used. The translated shaders don't need it at runtime.
@@ -283,43 +296,43 @@ Without the override, the newest installed Windows SDK's `bin/<version>/x64/dxil
 <br>
 
 ```powershell
-cargo build --profile diag -p victory --features diagnostics   # C:\vt\diag\victory.exe
+cargo build --profile diag -p pvi --features diagnostics   # C:\vt\diag\pvi.exe
 ```
 
 The on/off switches (`...=1`) are off when unset or set to `0`.
 
 | Variable | Effect |
 |----------|--------|
-| `VICTORY_LOG=<target>=debug,...` | debug and trace output |
-| `VICTORY_STACKS=20,60` | every thread's stack at those seconds |
-| `VICTORY_WATCH=<rva>,...` | logs a title u32 when it changes |
-| `VICTORY_POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
-| `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
-| `VICTORY_CRASH_BREAKPOINTS=1` | appends first-chance breakpoints to `crashes.log`, including ones a handler may recover from |
-| `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
-| `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
-| `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
-| `VICTORY_CAPTURE_WORLD=<list>` | with `VICTORY_CAPTURE`, also the frames at these offsets from the world's first frame (the first to run 500 draws) |
-| `VICTORY_DUMP_WRITERS=<hash>,...` | with the two above, also the textures a pipeline containing a listed shader hash writes |
-| `VICTORY_PEEK=<hex address>[:<bytes>],...` | in listed frames, those bytes of title memory logged after each submission, plus small targets, table views and buffers |
-| `VICTORY_D3D12_DEBUG=1` | host debug layer |
-| `VICTORY_D3D12_GBV=1` | with the above, GPU-based validation (slow) |
-| `VICTORY_D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight |
-| `VICTORY_SKIP_PIPELINES=<hash>,...` | skip pipelines containing a listed shader hash, and the draws and dispatches that use them |
-| `VICTORY_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
-| `VICTORY_TRACE_SHADERS=<hash>,...` | with `VICTORY_D3D12_DRED`, every draw and dispatch of a listed shader logged with what it binds |
-| `VICTORY_D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
-| `VICTORY_PIPELINE_LOG=<file>` | a line per title pipeline created, first used, and made or loaded |
-| `VICTORY_PREBUILD_KEYS=<file>` | `translate --cache --pipelines` makes nothing and lists each pack record's key, shaders and state |
-| `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 |
-| `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays |
-| `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
+| `PVI_LOG=<target>=debug,...` | debug and trace output |
+| `PVI_STACKS=20,60` | every thread's stack at those seconds |
+| `PVI_WATCH=<rva>,...` | logs a title u32 when it changes |
+| `PVI_POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
+| `PVI_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
+| `PVI_CRASH_BREAKPOINTS=1` | appends first-chance breakpoints to `crashes.log`, including ones a handler may recover from |
+| `PVI_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
+| `PVI_CAPTURE=<dir>` | saves presented frames (powers of two, or `PVI_CAPTURE_FRAMES=<list>`) |
+| `PVI_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
+| `PVI_CAPTURE_WORLD=<list>` | with `PVI_CAPTURE`, also the frames at these offsets from the world's first frame (the first to run 500 draws) |
+| `PVI_DUMP_WRITERS=<hash>,...` | with the two above, also the textures a pipeline containing a listed shader hash writes |
+| `PVI_PEEK=<hex address>[:<bytes>],...` | in listed frames, those bytes of title memory logged after each submission, plus small targets, table views and buffers |
+| `PVI_D3D12_DEBUG=1` | host debug layer |
+| `PVI_D3D12_GBV=1` | with the above, GPU-based validation (slow) |
+| `PVI_D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight |
+| `PVI_SKIP_PIPELINES=<hash>,...` | skip pipelines containing a listed shader hash, and the draws and dispatches that use them |
+| `PVI_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
+| `PVI_TRACE_SHADERS=<hash>,...` | with `PVI_D3D12_DRED`, every draw and dispatch of a listed shader logged with what it binds |
+| `PVI_D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
+| `PVI_PIPELINE_LOG=<file>` | a line per title pipeline created, first used, and made or loaded |
+| `PVI_PREBUILD_KEYS=<file>` | `translate --cache --pipelines` makes nothing and lists each pack record's key, shaders and state |
+| `PVI_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 |
+| `PVI_AUDIO_CAPTURE=<file.wav>` | records what the title plays |
+| `PVI_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
 
 Every build appends unhandled exceptions, panics and host GPU failures to `crashes.log` in the data folder.
 
-- **A startup breakpoint (`0x80000003`):** run the diagnostics build with `VICTORY_CRASH_BREAKPOINTS=1`, and keep the console output along with the new `crashes.log` entries.
+- **A startup breakpoint (`0x80000003`):** run the diagnostics build with `PVI_CRASH_BREAKPOINTS=1`, and keep the console output along with the new `crashes.log` entries.
 - **On Series 1.0.2.1:** a missing `appdata0.rpf` causes a breakpoint at `+0x2237178` before the first window. Restore it from the same package.
-- **Hardware vs. software rendering:** compare a run against one with `VICTORY_D3D12_WARP=1`.
+- **Hardware vs. software rendering:** compare a run against one with `PVI_D3D12_WARP=1`.
 
 </details>
 
@@ -329,14 +342,14 @@ Every build appends unhandled exceptions, panics and host GPU failures to `crash
 
 ### 🔥 Profile-guided builds (PGO)
 
-PGO builds `victory.exe` once with instrumentation and runs it on a real workload. The compiler then rebuilds it using the measured branch and call counts. The profile is trained on **your** machine and **your** files, so it never enters the repository. By default it lives in the cache folder; pass `--dir` to put it elsewhere.
+PGO builds `pvi.exe` once with instrumentation and runs it on a real workload. The compiler then rebuilds it using the measured branch and call counts. The profile is trained on **your** machine and **your** files, so it never enters the repository. By default it lives in the cache folder; pass `--dir` to put it elsewhere.
 
 ```powershell
 rustup component add llvm-tools                                         # once
-cargo xtask pgo instrument --dir D:\victory-data\cache\pgo
-C:\vt\pgo-instrumented\x86_64-pc-windows-msvc\release\victory.exe translate --cache <game dir>\shaders.rpf
-cargo xtask pgo build --dir D:\victory-data\cache\pgo
-# optimized: C:\vt\pgo\x86_64-pc-windows-msvc\release\victory.exe
+cargo xtask pgo instrument --dir D:\pvi-data\cache\pgo
+C:\vt\pgo-instrumented\x86_64-pc-windows-msvc\release\pvi.exe translate --cache <game dir>\shaders.rpf
+cargo xtask pgo build --dir D:\pvi-data\cache\pgo
+# optimized: C:\vt\pgo\x86_64-pc-windows-msvc\release\pvi.exe
 ```
 
 For now, training uses `translate` runs. A game run ends its process before the profile can be written, and fixing that is on the [roadmap](#-roadmap).
@@ -348,8 +361,8 @@ Upstream development happens mostly on AMD. Project VI tests on an **RTX 3060 (A
 | Test suite on the RTX 3060 | Upstream `main` (`63bcca4`) | Project VI `main` |
 |---|---|---|
 | All other crates | ✅ pass | ✅ pass |
-| `victory-gpu` | 229 passed, **2 failed**: the heap-cap tests ([#3344](https://github.com/Marvisak/VIctory/issues/3344)) | ✅ **232 passed** |
-| `victory-shader` | 298 passed, 3 failed; **1 crashes the test process** ([#2571](https://github.com/Marvisak/VIctory/issues/2571)) | 300 passed, **2 failed**, no crash |
+| `pvi-gpu` | 229 passed, **2 failed**: the heap-cap tests ([#3344](https://github.com/Marvisak/VIctory/issues/3344)) | ✅ **232 passed** |
+| `pvi-shader` | 298 passed, 3 failed; **1 crashes the test process** ([#2571](https://github.com/Marvisak/VIctory/issues/2571)) | 300 passed, **2 failed**, no crash |
 
 Two upstream PRs fixed this:
 - [#2461](https://github.com/Marvisak/VIctory/issues/2461): view heaps sized to the host's limit;
