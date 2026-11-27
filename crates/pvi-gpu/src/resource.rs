@@ -983,6 +983,11 @@ pub(crate) fn texture_census() -> [[u64; 3]; 2] {
 static RELEASED: std::sync::Mutex<Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Host textures the last [`release_slots`] pass let go of (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) static RELEASED_LAST: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 #[cfg(windows)]
 impl Drop for HostTexture {
     fn drop(&mut self) {
@@ -1739,6 +1744,11 @@ pub(crate) fn evict_unused() {
 /// console reads stale memory.
 #[cfg(windows)]
 pub(crate) fn release_slots() {
+    #[cfg(feature = "diagnostics")]
+    RELEASED_LAST.store(
+        RELEASED.lock().unwrap_or_else(|e| e.into_inner()).len() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     use windows::core::Interface;
     let released = std::mem::take(&mut *RELEASED.lock().unwrap_or_else(|e| e.into_inner()));
     if released.is_empty() {

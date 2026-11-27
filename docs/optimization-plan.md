@@ -20,7 +20,7 @@ Every change in tiers 2–5 needs a before/after: the same scene, a warm cache, 
 
 - [ ] **A benchmark scene:** a fixed spot in the prologue reached by `PVI_KEYS`, timed for N frames. A frame-time CSV plus a memory line (commit, VRAM, and our own accounted bytes) every 10 s.
 - [ ] **An unaccounted-VRAM counter:** DXGI local usage minus (`TEXTURE_BYTES` + twins + placement heaps + buffer copies). It makes leaks visible.
-- [ ] **A buffer-copies counter:** total bytes of host copies of title buffers, arena chunks and `LOOSE`.
+- [x] **A memory-held line** (diag builds, every 5 s, after the video memory line): title memory copies and the windows outside buffers (count and MB), the snapshot pool, texture staging chunks and buffers, and textures released by the last pass.
 - [ ] **Run settings:** `PVI_D3D12_DRED` unset (it costs ~2.5× per frame); `PVI_GPU_TIMING` only for breakdowns (it serialises lists).
 
 ## Tier 1: build and runtime settings (no game needed)

@@ -3416,6 +3416,23 @@ impl Meter {
                         crate::list::UPLOADS[1].load(Ordering::Relaxed) as f64 / 1e6,
                     );
                 }
+                // Where the rest of the commit goes: what the audit
+                // (docs/optimization-plan.md, tier 5) points at, to pick
+                // the memory to trim by numbers.
+                let ([(copies, copy_bytes), (loose, loose_bytes)], pool) =
+                    crate::shadow::held_bytes();
+                let (chunks, buffers) = crate::texture::staging_bytes();
+                tracing::info!(
+                    "memory held: title memory copies {copies} ({:.0} MB) and windows outside \
+                     buffers {loose} ({:.0} MB); snapshot pool {:.0} MB; texture staging chunks \
+                     {:.0} MB and buffers {:.0} MB; textures released last pass {}",
+                    copy_bytes as f64 / 1e6,
+                    loose_bytes as f64 / 1e6,
+                    pool as f64 / 1e6,
+                    chunks as f64 / 1e6,
+                    buffers as f64 / 1e6,
+                    crate::resource::RELEASED_LAST.load(Ordering::Relaxed),
+                );
                 let [gpu, title] =
                     crate::resource::texture_census().map(|r| r.map(|b| b as f64 / 1e6));
                 tracing::info!(

@@ -122,6 +122,18 @@ static BUFFERS: Mutex<Buffers> = Mutex::new(Buffers {
 /// Free staging buffers kept at most.
 const KEPT_BYTES: u64 = 64 << 20;
 
+/// Upload memory staging holds: its chunks, and its buffers of their own
+/// (free and in use) (diagnostics: where system memory goes).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn staging_bytes() -> (u64, u64) {
+    let chunks = CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).all.len() as u64 * CHUNK;
+    let b = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    (
+        chunks,
+        b.free_bytes + b.used.iter().map(|e| e.0).sum::<u64>(),
+    )
+}
+
 /// Called before a submission's uploads: the buffers of the last one are
 /// free again (the oldest dropped past `KEPT_BYTES`).
 pub(crate) fn recycle() {

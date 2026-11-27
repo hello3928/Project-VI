@@ -1158,6 +1158,29 @@ pub(crate) fn for_view(address: u64, len: u64, element: u64) -> Option<(Arc<Shad
 static VIEWS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Host copies of title memory: of title buffers, and of windows outside
+/// them ([`loose`]), each as (how many, bytes); and the snapshot memory the
+/// pool keeps (diagnostics: where system memory goes).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn held_bytes() -> ([(u64, u64); 2], u64) {
+    let sum = |lens: &mut dyn Iterator<Item = u64>| lens.fold((0, 0), |(n, b), l| (n + 1, b + l));
+    let copies = sum(&mut buffers()
+        .values()
+        .filter_map(|e| e.shadow.as_ref().map(|s| s.len)));
+    let loose = sum(&mut LOOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .map(|s| s.len));
+    let pool = POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|v| v.capacity() as u64)
+        .sum();
+    ([copies, loose], pool)
+}
+
 /// Logs [`VIEWS`] per frame over `frames`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn log_views(frames: f64) {
