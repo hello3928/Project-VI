@@ -1320,8 +1320,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         drop(syncing);
         // Textures heap-indexing shaders may read, uploaded first by a list
-        // of ours where their title memory changed.
-        let heaps: Vec<std::sync::Arc<crate::bindless::Viewed>> = runs
+        // of ours where their title memory changed. Each heap once: the lists
+        // of a submission name the same heaps, and each name walked every
+        // texture the heap views again.
+        let mut heaps: Vec<std::sync::Arc<crate::bindless::Viewed>> = runs
             .iter()
             .flat_map(|l| {
                 l.deferred()
@@ -1334,6 +1336,8 @@ impl Host {
                     .collect::<Vec<_>>()
             })
             .collect();
+        let mut named = std::collections::HashSet::new();
+        heaps.retain(|v| named.insert(std::sync::Arc::as_ptr(v)));
         // And textures read through tables, uploaded by the same list.
         let textures: Vec<_> = runs
             .iter()
@@ -2625,11 +2629,15 @@ impl HostList {
                 // Brought up to date before the submission's lists were made.
                 Step::Texture(..) => continue,
                 Step::Heap(viewed) => {
-                    crate::bindless::refresh(viewed, |s, a, l| batch.add(s, a, l));
+                    if batch.walk_heap(std::sync::Arc::as_ptr(viewed) as usize) {
+                        crate::bindless::refresh(viewed, |s, a, l| batch.add(s, a, l));
+                    }
                     continue;
                 }
                 &Step::Memory(heap) => {
-                    crate::memory::prepare(heap, |s, a, l| batch.add(s, a, l));
+                    if batch.walk_memory(heap, crate::shadow::generation()) {
+                        crate::memory::prepare(heap, |s, a, l| batch.add(s, a, l));
+                    }
                     continue;
                 }
             };
@@ -2662,6 +2670,14 @@ struct Batch {
     /// write, by copy (held, so that its address names no other).
     current:
         std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// View heaps whose views were walked for refreshes since the last
+    /// title write, and heaps whose page tables were, with the copies'
+    /// generation then. Every list of a world submission names its heaps:
+    /// walking each again (thousands of copies) only asked for ranges
+    /// `current` passes by. A table is walked again once the copies change,
+    /// since the walk also rewrites the table then.
+    walked_heaps: std::collections::HashSet<usize>,
+    walked_memory: std::collections::HashSet<(usize, u64)>,
 }
 
 impl Batch {
@@ -2696,6 +2712,20 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.current.clear();
+        self.walked_heaps.clear();
+        self.walked_memory.clear();
+    }
+
+    /// Whether the views of the heap `viewed` (its address) are walked now:
+    /// once until title memory is written.
+    fn walk_heap(&mut self, viewed: usize) -> bool {
+        self.walked_heaps.insert(viewed)
+    }
+
+    /// Whether the page table of view heap `heap` is walked now: once until
+    /// title memory is written or the copies change (`generation`).
+    fn walk_memory(&mut self, heap: usize, generation: u64) -> bool {
+        self.walked_memory.insert((heap, generation))
     }
 
     /// Does the refreshes; returns the bytes copied.
@@ -4463,5 +4493,25 @@ mod present_plane_tests {
         );
         // Premultiplied half-blue over opaque red.
         assert_eq!(composite, Some((64, 64, [127, 0, 128, 255])));
+    }
+}
+
+#[cfg(test)]
+mod batch_walks {
+    use super::Batch;
+
+    /// A heap's views are walked once until title memory is written; a page
+    /// table once until then or until the copies change.
+    #[test]
+    fn heaps_are_walked_once_until_title_memory_or_the_copies_change() {
+        let mut batch = Batch::default();
+        assert!(batch.walk_heap(1) && batch.walk_heap(2));
+        assert!(!batch.walk_heap(1), "the next list's step");
+        assert!(batch.walk_memory(1, 7));
+        assert!(!batch.walk_memory(1, 7), "the next list's step");
+        assert!(batch.walk_memory(1, 8), "the copies changed");
+        batch.title_written();
+        assert!(batch.walk_heap(1), "after a title write");
+        assert!(batch.walk_memory(1, 8), "after a title write");
     }
 }
