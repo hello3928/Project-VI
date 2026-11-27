@@ -2341,7 +2341,8 @@ mod tests {
             return; // no host GPU
         };
         // Every index a translated shader can reach exists (clamped below
-        // `HEAP_VIEWS`, `HEAP_SAMPLERS`).
+        // the host's view heap limit, `HEAP_VIEWS` or a capped host's own,
+        // and `HEAP_SAMPLERS`).
         // SAFETY: plain queries of live heaps.
         unsafe {
             assert!(heap.heap.GetDesc().NumDescriptors >= victory_shader::emit::view_heap_limit());
