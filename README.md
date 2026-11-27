@@ -1,138 +1,227 @@
-# VIctory
+<div align="center">
 
-Runs Grand Theft Auto VI (Xbox Series X|S) natively on Windows, from files
-the user supplies.
+<img src="docs/assets/project-vi-logo.png" alt="Project VI" width="560">
 
-The title's x86-64 code runs unchanged inside our process; VIctory supplies
-the platform underneath it and converts the title's data, ahead of time where
-it can (shaders and pipelines too, see Getting started) and on first use
-otherwise. See [docs/architecture.md](docs/architecture.md).
+**Grand Theft Auto VI (Xbox Series X|S), running natively on Windows, from your own dump.**
 
-## Status (2026-11-25)
+Built on [Marvisak/VIctory](https://github.com/Marvisak/VIctory), focused on NVIDIA GPUs, frame rate and memory.
 
-**Not playable yet, because of the framerate: about 1 frame per second in the
-world.** Nothing else keeps the game from working: the title boots, runs its
-menus at its own 30 fps, loads the world, plays the intro cutscene and
-reaches the **prologue**, the mission after it, with the graphics fully
-displayed. 
+[![Status](https://img.shields.io/badge/status-pre--alpha-orange?style=for-the-badge)](#-status)
+[![World FPS](https://img.shields.io/badge/world-~1%E2%80%934.5%20fps-red?style=for-the-badge)](#-performance)
+[![Shaders](https://img.shields.io/badge/shaders-99.7%25%20translated-brightgreen?style=for-the-badge)](#-translation-coverage)
+[![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=for-the-badge)](LICENSE)
 
-| Stage | State |
-|-------|-------|
-| Boot, first-boot screens (accessibility, language, settings, legal) | works, 30 fps |
-| Intro video with sound | works |
-| Start screen, profile and saves | works |
-| Loading into the world (about a minute) | works |
-| The intro cutscene | plays at about 1 fps (0.9-1.0 s a frame, warm cache, quiet machine): textured and lit characters with whole hair, buildings, sky, depth of field, the title card, credits and interface. Missing: ray-traced shadows and indirect light, the local-light shadow mask. Seen in some shots: a pink band over nearer bodies, a stand-in head on a secondary character for a few frames |
-| The prologue | reached; the graphics are fully displayed, at about 1 fps |
+[![Rust](https://img.shields.io/badge/rust-1.98.1-dea584?logo=rust&logoColor=white)](rust-toolchain.toml)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078d4?logo=windows&logoColor=white)](#-getting-started)
+[![D3D12](https://img.shields.io/badge/Direct3D%2012-SM%206.6%20%2B%20mesh%20shaders-76b900)](#requirements)
+[![Upstream](https://img.shields.io/badge/upstream-Marvisak%2FVIctory-181717?logo=github)](https://github.com/Marvisak/VIctory)
 
-In the intro cutscene at 1 fps the opening credits land over other shots than
-on a console: they follow the frame count, the shots follow the clock.
+[Status](#-status) •
+[Coverage](#-translation-coverage) •
+[Performance](#-performance) •
+[Roadmap](#-roadmap) •
+[Getting started](#-getting-started) •
+[Project VI additions](#-what-project-vi-adds) •
+[Contributing](#-contributing)
 
-Tested on one machine: Windows 11, AMD RX 6700 XT (12 GB).
+</div>
 
-> **Warning.** Entering the world on a real GPU hung it in earlier builds,
-> and Windows then reset the display driver (every monitor goes black for a
-> moment). The latest runs, several minutes each in the world, did not, but
-> it is not ruled out; a run can also end on a GPU fault (`crashes.log`). A
-> diagnostics build with `VICTORY_D3D12_WARP=1` renders on the software
-> adapter instead (too slow to reach the world in minutes).
+> [!IMPORTANT]
+> **Not playable yet.** The game boots, runs its menus at 30 fps, loads the world and reaches the prologue with the graphics fully drawn, but the world runs at about **1 to 5 frames per second**, depending on the GPU and the patches applied.
 
-What each part does today and what it still needs:
+> [!NOTE]
+> Project VI contains **no game files** and never will ([asset policy](docs/asset-policy.md)). You need your own dump of the game. This project is not affiliated with Rockstar Games, Take-Two Interactive or Microsoft. *Grand Theft Auto* is a trademark of Take-Two Interactive.
 
-| Subsystem | Today | Needs |
-|-----------|-------|-------|
-| Loader | Runs the title's executable and its DLLs in our process; crash reports name the faulting code and are kept in `crashes.log` | – |
-| Runtime services | One signed-in offline user, licences, packages, saves that survive a kill at any step, text entry dialog | Speech is silent; the dialog and relaunch are untested live |
-| Network | Offline by design: the title cannot reach the network | – |
-| Files and streaming | Archives and streamed data read, zlib and BCPack decoded in parallel | Loading is limited by writes into title memory |
-| Input | XInput pads, keyboard, keyboard stand-in pad | Trigger rumble |
-| Audio | Menu, video and loading sound; XMA voices and Opus streams decode | Reverb is silent; Opus results unverified against the title |
-| GPU: menus | Draws, compute and presentation on host D3D12; only changed title memory is copied | Frame pacing drifts on one screen in release builds |
-| GPU: world | The scene is drawn and presented: mesh pipelines, indirect execution, views the shaders pick from the heap themselves, title memory read by address, depth written from compute, lists that wait for values other queues write, textures made when a shader first reads them, pipelines pre-built or made by worker threads and kept on disk, depth bounds on supporting adapters (synthetic tests) | The title's ray-tracing structures are never built (no ray-traced shadows or indirect light in the intro cutscene); about 1 s a frame; draws of untranslated shaders are dropped; real queries, HDR and scaling are missing |
-| Shaders | Console GPU code recompiled to DXIL, ahead of time (`translate --cache`) or at first use, cached on disk. Menus: all. World: all but under 300 of 24,387 programs | Merged geometry stages (195 programs) and under 100 others; fused multiply-adds follow the host GPU; some compute programs need a GPU with 64-lane waves |
-| Textures | Console tiled layouts and detiling for the modes the title uses | Render-target metadata planes |
-| Series S mode | Menus, loading and the world run with the PC upscaler (`VICTORY_FIDELITYFX_DIR`, about 1 s a frame) | The title's own upscaler DLLs: six of their passes are untranslated, so their picture is wrong |
+---
 
-## Getting started
+## 📊 Status
 
-Requirements: Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with
-shader model 6.6 (and mesh shaders for the world), Rust (pinned in
-`rust-toolchain.toml`).
+*As of 2026-11-27. Upstream `main` is `63bcca4`.*
 
-To install Rust, use rustup (`winget install --id Rustlang.Rustup -e`, or
-the installer from https://rustup.rs). The first `cargo` command in this
-repository then fetches the pinned toolchain. Building needs the MSVC C++
-build tools: Visual Studio or its Build Tools with the "Desktop development
-with C++" workload.
+The title's own x86-64 code runs unchanged inside our process. VIctory supplies the Xbox platform underneath it and converts the title's data for the PC: shaders and pipelines ahead of time where it can, everything else on first use. See [docs/architecture.md](docs/architecture.md).
 
-Keep the build paths short. From a checkout about 170 characters deep, the
-`blake3` dependency's build script fails in `ml64.exe` with
-`A1009: line too long`, even with long paths enabled in Windows, because
-its object files land under `target`. Set `CARGO_TARGET_DIR` to a short
-absolute path (`$env:CARGO_TARGET_DIR = 'C:\vt'`; `victory.exe` is then
-in `C:\vt\release` instead of `target\release`), or check out the
-repository nearer the drive's root.
+### Game progress
 
-A run in the world takes about 33 GB of Windows commit (RAM plus paging
-file) and about 10 GB of video memory. The tested machine has 32 GB of RAM
-and a commit limit of about 80 GB. Check **Committed** under **Task Manager →
-Performance → Memory**. If `crashes.log` reports Windows error 1455, close
-other applications or increase the Windows paging file size, then retry.
+| Stage | State | Notes |
+|---|:---:|---|
+| Boot and first-boot screens (accessibility, language, settings, legal) | ✅ | 30 fps |
+| Intro video with sound | ✅ | |
+| Start screen, profile and saves | ✅ | Saves survive a kill at any step |
+| Loading into the world | ✅ | About a minute from an SSD |
+| Intro cutscene | 🟡 | About 1 fps. Textured, lit characters, buildings, sky, depth of field, credits. Missing: ray-traced shadows and indirect light |
+| Prologue | 🟡 | Reached and fully drawn, at about 1 fps |
+| Playable frame rate (30 fps) | ❌ | See [Performance](#-performance) and [Roadmap](#-roadmap) |
+
+### Subsystems
+
+| Subsystem | State | Works today | Still missing |
+|---|:---:|---|---|
+| Loader | ✅ | The title's exe and DLLs run in-process; crash reports in `crashes.log` | — |
+| Runtime services | 🟡 | Offline user, licences, packages, saves, text entry | Speech is silent; the text dialog and relaunch are untested live |
+| Network | ✅ | Offline by design | — |
+| Files and streaming | 🟡 | Archives and streamed data; zlib and BCPack decoded in parallel | Loading is limited by writes into title memory |
+| Input | 🟡 | XInput pads, keyboard as a pad | Trigger rumble |
+| Audio | 🟡 | Menu, video and loading sound; XMA and Opus decode | Reverb is silent |
+| GPU: menus | ✅ | Draws, compute and presentation on D3D12 | Frame pacing drifts on one screen |
+| GPU: world | 🟡 | Mesh pipelines, indirect execution, bindless heaps, pipelines prebuilt and cached on disk | Ray-tracing structures are never built; about 1 s a frame; real queries, HDR |
+| Shaders | 🟡 | Console GPU code recompiled to DXIL, cached on disk | See [Translation coverage](#-translation-coverage) |
+| Textures | ✅ | Console tiling and detiling for the modes the title uses | Render-target metadata planes |
+| Series S mode | 🟡 | Runs with the PC FidelityFX upscaler | The title's own upscaler DLLs: six passes untranslated |
+
+✅ works  🟡 works with gaps  ❌ not yet
+
+---
+
+## 🧩 Translation coverage
+
+Shaders are the part most likely to break a picture: a program that doesn't translate means its draws are dropped.
+
+### On a 64-lane GPU (AMD)
+
+| Stage | Translated | Coverage |
+|---|---:|---|
+| Menus | all | `████████████████████` 100 % |
+| World (all stages) | all but < 300 of 24,387 | `████████████████████` ≥ 98.8 % |
+
+<sub>Source: upstream README, RX 6700 XT.</sub>
+
+### On a 32-lane GPU (NVIDIA, Intel)
+
+NVIDIA and Intel GPUs run 32 lanes per wave. Some console compute programs assume 64, and those need extra translation work.
+
+| Stage | `main`-based stack | With the wave64 PRs | Coverage with the PRs |
+|---|---:|---:|---|
+| Vertex + pixel | 14,246 / 14,247 | 14,246 / 14,247 | `████████████████████` 99.99 % |
+| Mesh | 8,765 / 8,765 | 8,765 / 8,765 | `████████████████████` 100 % |
+| Compute | 2,597 / 2,682 (96.8 %) | 2,657 / 2,682 | `████████████████████` 99.1 % |
+| **All programs** | **25,608 / 25,694 (99.67 %)** | **25,668 / 25,694** | `████████████████████` **99.90 %** |
+
+- 50 programs are refused in the world on a 32-lane GPU. With the wave64 PRs (#2176 → #2711 → #2925, plus #2999 and #2363), 6 remain. Each of those has open PRs.
+- These numbers were emitted but **not validated**, measured on a Linux/Wine test stack. [Upstream #3502](https://github.com/Marvisak/VIctory/issues/3502) tracks them.
+- A **validated** census on native Windows with an RTX 3060 is on the [roadmap](#-roadmap).
+
+---
+
+## ⚡ Performance
+
+The title caps itself at **30 fps**, so the target is **33.3 ms a frame**. Measured in the world:
+
+| GPU | OS | Build | Frame time | FPS | Source |
+|---|---|---|---:|---:|---|
+| AMD RX 6700 XT 12 GB | Windows 11 | VIctory `main` | 900–1000 ms | ~1.0 | upstream README |
+| Intel Arc B580 12 GB | Windows 11 | `main` + #2958 | 981 ms | 1.0 | [#3425](https://github.com/Marvisak/VIctory/issues/3425) |
+| NVIDIA RTX 5090 32 GB | Linux + Wine | `main` + ~15 perf PRs | 223 ms | 4.5 | [#3425](https://github.com/Marvisak/VIctory/issues/3425) |
+| NVIDIA RTX 4060 Laptop 8 GB | Windows 11 | a community fork, Series S profile, 1080p | ~83 ms (median) | ~12 | [#3505](https://github.com/Marvisak/VIctory/issues/3505) |
+| **NVIDIA RTX 3060 12 GB** | **Windows 11** | **Project VI** | *measuring* | — | Project VI |
+
+<details>
+<summary><b>Where a frame's time goes</b> (RTX 5090, 223 ms)</summary>
+
+<br>
+
+The CPU side and the GPU side still run one after the other, so the CPU work is the bigger target:
+
+| Part | ms / frame | Side |
+|---|---:|---|
+| GPU commands | ~84 | GPU |
+| Preparing submissions (heap mirroring, change checks, uploads) | ~76 | CPU |
+| Copying GPU writes back into title memory | ~58 | CPU |
+
+Source: [#3425](https://github.com/Marvisak/VIctory/issues/3425). That issue also lists the open PRs aimed at each part.
+
+</details>
+
+### Memory
+
+| Resource | Needed in the world |
+|---|---|
+| Windows commit (RAM + paging file) | ~33 GB. With 32 GB of RAM, enlarge the paging file |
+| Video memory | ~10 GB. 8 GB cards slow down as it fills ([#3505](https://github.com/Marvisak/VIctory/issues/3505)) |
+
+---
+
+## 🗺️ Roadmap
+
+### Done (upstream VIctory)
+
+- [x] Boot, first-boot screens, menus at 30 fps, saves
+- [x] Intro video and audio (XMA, Opus)
+- [x] Load the world, play the intro cutscene, reach the prologue
+- [x] Ahead-of-time shader translation and pipeline prebuilds, cached on disk
+
+### Project VI: now
+
+- [x] Toolchain and test baseline on an RTX 3060 (Ampere, Windows 11)
+- [x] `cargo xtask pgo`: profile-guided builds trained on your own machine ([details](#-profile-guided-builds-pgo))
+- [ ] **NVIDIA heap cap.** NVIDIA allows 1,000,000 descriptors, and VIctory asks for 2,097,152. Test and merge the best fix (#2461, #2628, #3419, #3300)
+- [ ] **Validated 32-lane shader census** on native Windows: `translate --validate --pipelines`
+- [ ] **Native Windows frame budget** on the RTX 3060, in the same form as #3425
+- [ ] **PGO trained on game runs**, which needs the profile written before the title's process ends
+
+### Project VI: next
+
+- [ ] **Wave64 compute on 32-lane GPUs** (#2176 → #2711 → #2925)
+- [ ] **Video memory growth** over long sessions ([#3505](https://github.com/Marvisak/VIctory/issues/3505)): find what grows and fix it
+- [ ] **CPU-side frame time:** copy-back, change checks, heap mirroring, lock contention
+- [ ] Merge the measured-best upstream perf PRs into `main`
+
+### Later
+
+- [ ] Ray-traced shadows and indirect light: the title's BVH builder (#614, #3277)
+- [ ] Merged geometry stages (195 programs)
+- [ ] Audio reverb (#2483), trigger rumble (#2095), HDR (#212), real GPU queries (#3138)
+- [ ] **30 fps in the world**
+
+---
+
+## 🚀 Getting started
+
+### Requirements
+
+| | |
+|---|---|
+| OS | Windows 10 or 11, x64 |
+| CPU | AVX2 |
+| GPU | Direct3D 12, shader model 6.6, mesh shaders (for the world) |
+| Memory | 32 GB RAM plus a large paging file (about 33 GB of commit in the world) |
+| Disk | About 200 GB for the dump, plus a few GB of cache. An SSD is strongly recommended |
+| Tools | Rust (pinned in [`rust-toolchain.toml`](rust-toolchain.toml)), and the MSVC C++ build tools (the "Desktop development with C++" workload) |
+| Game | **Your own dump** of the Xbox Series release |
+
+### Build
 
 ```powershell
-cargo xtask install-hooks                # asset-policy check on every commit
-copy victory.example.toml victory.toml   # then set your paths (outside the repo)
-cargo test --workspace                   # needs no game data
-cargo run -p victory -- config           # check your paths
-```
-
-Run the title:
-
-```powershell
+winget install --id Rustlang.Rustup -e         # once; the pinned toolchain installs itself
+git clone https://github.com/hello3928/Project-VI.git
+cd Project-VI
+$env:CARGO_TARGET_DIR = 'C:\vt'                # keep build paths short (see below)
+cargo xtask install-hooks                      # asset-policy check on every commit
+copy victory.example.toml victory.toml         # then set your paths (outside the repo)
+cargo test --workspace                         # needs no game data
+cargo run -p victory -- config                 # check your paths
 cargo build --release -p victory
-target\release\victory.exe translate --cache --pipelines <game dir>\shaders.rpf <game dir>\<the title's exe> <game dir>\XboxBvhBuilder.dll <game dir>\amd_fidelityfx_upscaler_xbox.dll
-target\release\victory.exe run <game dir>\<the title's exe> --execute
 ```
 
-The `translate --cache` step (minutes; again after a change of the shader
-translator) translates every shader the title can ask for into the cache
-(about 1.3 GB), so a run does not translate them while it plays; without it
-they are translated at first use, and their draws wait. With `--pipelines`
-it then makes every pipeline in the title's shader pack (inside
-`shaders.rpf`) into the host pipeline library (about 27,000 pipelines, 4 MB;
-estimated at 20 minutes on 16 threads, but about 2 pipelines a second after a
-translator change that touches most programs, which is hours), so a run
-compiles none of those either; the library belongs to the GPU and driver it
-was made on. Run again, it skips what is there in seconds; stopped
-early, it keeps what it made. Without it, a run makes the pipelines it needs
-on worker threads and keeps them, so the first runs after a translator
-change are slower and show missing draws for a while.
+> [!TIP]
+> Keep build paths short. From a checkout about 170 characters deep, the `blake3` build script fails in `ml64.exe` with `A1009: line too long`. Setting `CARGO_TARGET_DIR` to something like `C:\vt` avoids it, and `victory.exe` then lands in `C:\vt\release`.
 
-To get into the game, press A (Enter) on each first-boot screen and again on
-the start screen. Loading the world takes about a minute; the intro cutscene
-plays, then the prologue starts.
+### Run
 
-Upscaling (Series S mode): the title upscales with AMD FidelityFX. To run
-it with the PC build on your GPU instead of the console build, get the
-[FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
-and point `VICTORY_FIDELITYFX_DIR` (or `[paths].fidelityfx_dir`) at its
-`Kits/FidelityFX/signedbin` folder, which holds
-`amd_fidelityfx_upscaler_dx12.dll`. Without it, or if that DLL offers no
-upscaler for your GPU (the log says so), the title's own DLLs run.
+```powershell
+C:\vt\release\victory.exe translate --cache --pipelines <game dir>\shaders.rpf <game dir>\<the title's exe> <game dir>\XboxBvhBuilder.dll <game dir>\amd_fidelityfx_upscaler_xbox.dll
+C:\vt\release\victory.exe run <game dir>\<the title's exe> --execute
+```
 
-The window caption shows the framerate. Saves, settings and `crashes.log`
-are kept under the data folder (default `%LOCALAPPDATA%\victory\data`), derived
-data under the cache folder.
+- **`translate --cache`** translates every shader the title can ask for into the cache, about 1.3 GB. It takes minutes, and you run it again after any change to the translator.
+- **`--pipelines`** then builds the roughly 27,000 host pipelines (4 MB). The result belongs to the GPU and driver it was made on. Stopping early keeps what it made.
+- **In the game:** press A (Enter) on each first-boot screen and on the start screen. The world loads in about a minute.
 
-Set `VICTORY_WINDOW_MAX=1920x1080` before launching to limit the title's
-top-level window to that bounding box. Smaller windows keep their size,
-larger windows keep their proportions, and the monitor's work area still
-limits them. This scales the displayed image; it does not change the
-console render resolution or the swap-chain buffers. With the variable
-unset, window sizing is unchanged.
+<details>
+<summary><b>Controls, window size and upscaling</b></summary>
 
-Input: XInput pads. With none connected the keyboard is a pad while the
-title's window has focus:
+<br>
+
+With no XInput pad connected, the keyboard acts as a pad while the title's window has focus:
 
 | Keys | Pad |
 |------|-----|
@@ -143,7 +232,16 @@ title's window has focus:
 | F / H | stick clicks |
 | Esc, Tab | Menu, View |
 
-## Commands
+- **Window size:** `VICTORY_WINDOW_MAX=1920x1080` limits the window to that box. It scales the displayed image only, not the render resolution.
+- **Upscaling (Series S mode):** to run the PC build of AMD FidelityFX instead of the console one, point `VICTORY_FIDELITYFX_DIR` (or `[paths].fidelityfx_dir`) at the [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)'s `Kits/FidelityFX/signedbin` folder.
+- **Files:** the window caption shows the frame rate. Saves, settings and `crashes.log` live in `%LOCALAPPDATA%\victory\data`; derived data lives in the cache folder.
+
+</details>
+
+<details>
+<summary><b>Commands</b></summary>
+
+<br>
 
 ```
 victory inspect <exe|dll> [--imports] [--exports]
@@ -157,39 +255,36 @@ victory run <exe> [--execute] [--unimplemented trap|zero] [--strict]
 victory config
 ```
 
-`translate --jobs N` requires a positive worker count. Omit it to use the
-default worker count.
+Logging: `VICTORY_LOG=victory_loader=trace,info` (a release build logs info and above).
 
-Logging: `VICTORY_LOG=victory_loader=trace,info` (a release build logs
-info and above).
+</details>
 
-### Windows shader-test validator
+<details>
+<summary><b>Shader-test validator (<code>dxil.dll</code>)</b></summary>
 
-The shader tests use `dxil.dll` to validate Shader Model 6.6 containers.
-An older Windows SDK validator can load successfully but reject them with
-`Unknown shader model 'ps_6_6'`. If this happens, use a current x64 validator
-from [Microsoft's DirectX Shader Compiler releases](https://github.com/microsoft/DirectXShaderCompiler/releases)
-or a current Windows SDK. Set its path for the test session:
+<br>
+
+The shader tests validate shader model 6.6 containers with `dxil.dll`. An older Windows SDK validator can load but then reject them with `Unknown shader model 'ps_6_6'`. In that case, use a current one from [DirectX Shader Compiler releases](https://github.com/microsoft/DirectXShaderCompiler/releases):
 
 ```powershell
 $env:VICTORY_DXIL = 'C:\tools\dxc\bin\x64\dxil.dll'
 cargo test -p victory-shader --lib --locked -- --test-threads=1
 ```
 
-Without this override, the validator loader selects the newest installed
-Windows SDK's `bin/<version>/x64/dxil.dll`, then falls back to the DLL search
-path when no SDK copy is found. This is a test/offline-validation dependency;
-the translated shaders do not require it at runtime.
+Without the override, the newest installed Windows SDK's `bin/<version>/x64/dxil.dll` is used. The translated shaders don't need it at runtime.
 
-## Debugging
+</details>
 
-A release build has no debugging aids. Build them in with
+<details>
+<summary><b>Debugging: the diagnostics build and its switches</b></summary>
+
+<br>
 
 ```powershell
-cargo build --profile diag -p victory --features diagnostics   # target\diag\victory.exe
+cargo build --profile diag -p victory --features diagnostics   # C:\vt\diag\victory.exe
 ```
 
-The on/off switches below (`...=1`) are off when unset or set to `0`.
+The on/off switches (`...=1`) are off when unset or set to `0`.
 
 | Variable | Effect |
 |----------|--------|
@@ -202,42 +297,85 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
 | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
-| `VICTORY_CAPTURE_WORLD=<list>` | with `VICTORY_CAPTURE`, also saves (and with `VICTORY_DUMP_TARGETS` dumps) the frames at these offsets from the first frame that ran 500 draws (the world's first; its number depends on how fast the title loaded) |
-| `VICTORY_DUMP_WRITERS=<hash>,...` | with the two above, also the textures a pipeline containing a listed shader hash writes, the first frame it runs, and for its buffers a log line (dwords changed, dwords not zero) |
-| `VICTORY_PEEK=<hex address>[:<bytes>],...` | in listed frames, those bytes of title memory logged after each submission. Listed frames also log targets of 16 texels or fewer as values, each table view's view words and whether its host slot is null, the host copy of every buffer of 64 bytes or fewer a draw reads (at submission and after its list), and each 1D or 3D texture a dispatch writes, read back right after it |
+| `VICTORY_CAPTURE_WORLD=<list>` | with `VICTORY_CAPTURE`, also the frames at these offsets from the world's first frame (the first to run 500 draws) |
+| `VICTORY_DUMP_WRITERS=<hash>,...` | with the two above, also the textures a pipeline containing a listed shader hash writes |
+| `VICTORY_PEEK=<hex address>[:<bytes>],...` | in listed frames, those bytes of title memory logged after each submission, plus small targets, table views and buffers |
 | `VICTORY_D3D12_DEBUG=1` | host debug layer |
-| `VICTORY_D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
+| `VICTORY_D3D12_GBV=1` | with the above, GPU-based validation (slow) |
 | `VICTORY_D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight |
-| `VICTORY_SKIP_PIPELINES=<hash>,...` | skip host pipeline creation and omit draws and dispatches, including indirect ones, when the pipeline contains a listed 16-digit shader hash |
-| `VICTORY_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands; a device removal names the list it happened in and lists all its commands |
-| `VICTORY_TRACE_SHADERS=<hash>,...` | with `VICTORY_D3D12_DRED`, every draw and dispatch of a listed shader logged with what it binds (user data, heap slots, root views and their first dwords; the first 500, and all of them in listed capture frames); the records of its indirect executions are read back and logged in every frame (records with work, the first four, the frame) |
+| `VICTORY_SKIP_PIPELINES=<hash>,...` | skip pipelines containing a listed shader hash, and the draws and dispatches that use them |
+| `VICTORY_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
+| `VICTORY_TRACE_SHADERS=<hash>,...` | with `VICTORY_D3D12_DRED`, every draw and dispatch of a listed shader logged with what it binds |
 | `VICTORY_D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
-| `VICTORY_PIPELINE_LOG=<file>` | a line per title pipeline created (key, shaders, state), first used, and made or loaded (library name); `translate --cache --pipelines` writes the last kind too |
-| `VICTORY_PREBUILD_KEYS=<file>` | `translate --cache --pipelines` makes nothing and lists each pack record's key, shaders and state (or why it is skipped) |
-| `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
-| `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
+| `VICTORY_PIPELINE_LOG=<file>` | a line per title pipeline created, first used, and made or loaded |
+| `VICTORY_PREBUILD_KEYS=<file>` | `translate --cache --pipelines` makes nothing and lists each pack record's key, shaders and state |
+| `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 |
+| `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays |
 | `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
 
-Every build appends unhandled exceptions, panics, and host GPU failures to
-`crashes.log` in the title's data folder.
+Every build appends unhandled exceptions, panics and host GPU failures to `crashes.log` in the data folder.
 
-For a startup breakpoint (`0x80000003`), run the diagnostics build with
-`VICTORY_CRASH_BREAKPOINTS=1`. Keep the console output along with the new
-`crashes.log` entries. A host DLL refusal includes the caller stack in the
-console output. The refusal is expected for DLLs outside the host policy,
-including `rpcrt4.dll`.
+- **A startup breakpoint (`0x80000003`):** run the diagnostics build with `VICTORY_CRASH_BREAKPOINTS=1`, and keep the console output along with the new `crashes.log` entries.
+- **On Series 1.0.2.1:** a missing `appdata0.rpf` causes a breakpoint at `+0x2237178` before the first window. Restore it from the same package.
+- **Hardware vs. software rendering:** compare a run against one with `VICTORY_D3D12_WARP=1`.
 
-On Series 1.0.2.1, a missing `appdata0.rpf` reproduced the breakpoint at
-`+0x2237178` before the first window. Restore the archive from the same
-package beside the title executable. `run --execute` checks that it can
-read the RPF9 header before starting this build.
+</details>
 
-To compare hardware and software rendering, repeat with
-`VICTORY_D3D12_WARP=1` and check the console for
-`host device on the software adapter (WARP)` to confirm the WARP device was
-created. Compare the exception's module and offset, stack frames, and
-preceding messages across the two runs.
+---
 
-## License
+## 🛠️ What Project VI adds
+
+### 🔥 Profile-guided builds (PGO)
+
+PGO builds `victory.exe` once with instrumentation and runs it on a real workload. The compiler then rebuilds it using the measured branch and call counts. The profile is trained on **your** machine and **your** files, so it never enters the repository. By default it lives in the cache folder; pass `--dir` to put it elsewhere.
+
+```powershell
+rustup component add llvm-tools                                         # once
+cargo xtask pgo instrument --dir D:\victory-data\cache\pgo
+C:\vt\pgo-instrumented\x86_64-pc-windows-msvc\release\victory.exe translate --cache <game dir>\shaders.rpf
+cargo xtask pgo build --dir D:\victory-data\cache\pgo
+# optimized: C:\vt\pgo\x86_64-pc-windows-msvc\release\victory.exe
+```
+
+For now, training uses `translate` runs. A game run ends its process before the profile can be written, and fixing that is on the [roadmap](#-roadmap).
+
+### 🟩 NVIDIA testing
+
+Upstream development happens mostly on AMD. Project VI tests on an **RTX 3060 (Ampere, Windows 11)** and keeps track of which NVIDIA fixes work.
+
+| Test suite on `main` (`63bcca4`) | Result |
+|---|---|
+| All crates except the two below | ✅ pass |
+| `victory-gpu` | 229 passed, **2 failed**: the heap-cap tests (#3344) |
+| `victory-shader` | 298 passed, **3 failed** (#1835, #3261); **1 crashes the test process** (#2571) |
+
+The three Windows 10-only failures from #3344 **pass on Windows 11**.
+
+---
+
+## 🤝 Contributing
+
+1. **Never commit anything from the game:** no files, dumps, shader disassembly or screenshots. Read the [asset policy](docs/asset-policy.md). `cargo xtask install-hooks` checks every commit against it.
+2. Before opening a PR, run what CI runs:
+   ```powershell
+   cargo clippy --workspace --all-targets --locked -- -D warnings
+   cargo test --workspace --locked
+   ```
+3. Post performance claims with the GPU, driver, commit and medians of at least three runs.
+4. Changes that would help everyone belong upstream too: [Marvisak/VIctory](https://github.com/Marvisak/VIctory).
+
+### Keeping up with upstream
+
+```powershell
+git remote add upstream https://github.com/Marvisak/VIctory.git   # once
+git fetch upstream
+git merge upstream/main
+```
+
+---
+
+## 📜 License and credits
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+Project VI is built entirely on **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its contributors, who did nearly all of the work described here. The figures from other people's hardware are credited to the issues they come from.
