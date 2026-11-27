@@ -29,7 +29,7 @@ extern "system" fn create_device(
 #[cfg(windows)]
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    pvi_loader::log_crash(&format!("VIctory: host GPU failure: {what}"));
+    pvi_loader::log_crash(&format!("Project VI: host GPU failure: {what}"));
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     pvi_core::write_pgo_profile();
     // SAFETY: ends our own process.

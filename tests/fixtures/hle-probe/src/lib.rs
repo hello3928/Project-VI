@@ -14,7 +14,7 @@ unsafe extern "system" {
 
 #[link(name = "pvi-probe-missing", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn VIctoryProbeNotImplemented(x: u64) -> u64;
+    fn PviProbeNotImplemented(x: u64) -> u64;
 }
 
 // A DLL the "title" ships; the test supplies a renamed copy of version.dll.
@@ -26,7 +26,7 @@ unsafe extern "system" {
 // Delay-loaded (see build.rs): bound through the delay-load table.
 #[link(name = "pvi-probe-delayed", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn VIctoryProbeDelayed() -> u32;
+    fn PviProbeDelayed() -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -67,13 +67,13 @@ pub extern "system" fn probe_title() -> u32 {
 /// A delay-loaded console API.
 #[unsafe(no_mangle)]
 pub extern "system" fn probe_delayed() -> u32 {
-    unsafe { VIctoryProbeDelayed() }
+    unsafe { PviProbeDelayed() }
 }
 
 /// Nobody implements this one: it must land in an unimplemented-import stub.
 #[unsafe(no_mangle)]
 pub extern "system" fn probe_missing() -> u64 {
-    unsafe { VIctoryProbeNotImplemented(42) }
+    unsafe { PviProbeNotImplemented(42) }
 }
 
 static TLS_THREAD_STARTS: AtomicU32 = AtomicU32::new(0);

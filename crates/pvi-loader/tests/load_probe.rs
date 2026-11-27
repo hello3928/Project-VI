@@ -69,7 +69,7 @@ impl ImportResolver for TestResolver {
                 Some(fake_xgameruntime_initialize as *const () as usize)
             }
             ("kernel32.dll", "GetTickCount") => Some(fake_get_tick_count as *const () as usize),
-            ("pvi-probe-delayed.dll", "VIctoryProbeDelayed") => {
+            ("pvi-probe-delayed.dll", "PviProbeDelayed") => {
                 Some(fake_delayed as *const () as usize)
             }
             _ => None,
@@ -159,7 +159,7 @@ fn loads_binds_and_calls_probe() {
     assert_eq!(report.hle, 3);
     assert!(report.host > 0);
     assert_eq!(report.missing.len(), 1);
-    assert_eq!(report.missing[0].symbol, "VIctoryProbeNotImplemented");
+    assert_eq!(report.missing[0].symbol, "PviProbeNotImplemented");
 
     let call = |name: &str| -> usize { image.export(name).unwrap_or_else(|| panic!("{name}")) };
     // SAFETY: the exports have the signatures declared in the fixture and

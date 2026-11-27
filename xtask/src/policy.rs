@@ -35,7 +35,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ),
     (
         "docs/assets/project-vi-logo.png",
-        "Project VI's logo: the fork's own artwork, nothing from any game (fork owner's decision, 2026-11-27)",
+        "Project VI's logo: the project's own artwork, nothing from any game (owner's decision, 2026-11-27)",
     ),
 ];
 

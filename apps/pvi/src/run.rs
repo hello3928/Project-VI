@@ -130,7 +130,7 @@ pub fn run(
     let absent = absent_title_dlls(&imported, &mapped, &wanted);
     if !absent.is_empty() {
         let message = format!(
-            "{} not in {}, and neither the host nor VIctory provides {}: the package is \
+            "{} not in {}, and neither the host nor Project VI provides {}: the package is \
              incomplete; copy every file of the package next to the executable",
             absent.join(", "),
             title_dir.display(),
@@ -268,7 +268,7 @@ fn watch(base: usize, size: usize) {
                 // SAFETY: four bytes inside the mapped image, checked above.
                 let value = unsafe { ((base + rva) as *const u32).read_volatile() };
                 if *seen != Some(value) {
-                    eprintln!("VIctory: title+{rva:#x} = {value:#x}");
+                    eprintln!("Project VI: title+{rva:#x} = {value:#x}");
                     *seen = Some(value);
                 }
             }

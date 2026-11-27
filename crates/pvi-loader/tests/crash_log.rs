@@ -27,7 +27,7 @@ fn first_chance_breakpoint_logging() {
             }
         }
 
-        // SAFETY: register after VIctory's vectored handler. This synthetic
+        // SAFETY: register after Project VI's vectored handler. This synthetic
         // breakpoint is continuable and the handler needs no extra data.
         unsafe {
             assert!(!AddVectoredExceptionHandler(0, Some(handle_breakpoint)).is_null());

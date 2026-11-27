@@ -312,7 +312,7 @@ fn make_stand_in(
     icon: usize,
 ) -> HWND {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    const CLASS: PCWSTR = w!("VIctory.title");
+    const CLASS: PCWSTR = w!("ProjectVI.title");
     // SAFETY: registers our class (again is harmless) and creates a window
     // of it; `text` is NUL-terminated.
     unsafe {

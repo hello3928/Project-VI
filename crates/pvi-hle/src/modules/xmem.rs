@@ -938,7 +938,7 @@ fn refusal_message(
     refusal: std::fmt::Arguments<'_>,
     info: Option<&PERFORMANCE_INFORMATION>,
 ) -> String {
-    let mut message = format!("VIctory: {refusal}.\n");
+    let mut message = format!("Project VI: {refusal}.\n");
     if let Some(info) = info {
         use std::fmt::Write;
 
