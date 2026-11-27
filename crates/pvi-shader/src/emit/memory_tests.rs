@@ -196,6 +196,8 @@ fn program() -> HostShader {
         prims: Vec::new(),
         mesh_stride: 0,
         view_marks: false,
+        host_wave32: false,
+        wave32_approx: false,
     })
     .expect("lower");
     assert!(l.memory && l.memory_writes && l.view_addresses);
@@ -467,6 +469,8 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         prims: Vec::new(),
         mesh_stride: 0,
         view_marks: false,
+        host_wave32: false,
+        wave32_approx: false,
     })
     .expect("lower");
     assert!(
@@ -621,6 +625,8 @@ fn writes_through_views_mark_their_pages() {
         prims: Vec::new(),
         mesh_stride: 0,
         view_marks: true,
+        host_wave32: false,
+        wave32_approx: false,
     })
     .expect("lower");
     assert!(l.view_marks && !l.memory, "marks without the page table");
@@ -752,6 +758,8 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
             prims: Vec::new(),
             mesh_stride: 0,
             view_marks: true,
+            host_wave32: false,
+            wave32_approx: false,
         })
         .expect("lower")
     };
@@ -889,6 +897,8 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
         prims: Vec::new(),
         mesh_stride: 0,
         view_marks: false,
+        host_wave32: false,
+        wave32_approx: false,
     })
     .expect("lower");
     assert!(l.memory && l.memory_writes);
@@ -1104,6 +1114,8 @@ fn lower_coalescing_program(per_lane: bool) -> Result<lower::Lowered, String> {
         prims: Vec::new(),
         mesh_stride: 0,
         view_marks: true,
+        host_wave32: false,
+        wave32_approx: false,
     };
     let result = if per_lane {
         lower::per_lane_marks(|| lower::lower(&parts))
