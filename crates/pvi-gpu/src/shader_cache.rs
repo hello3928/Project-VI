@@ -100,21 +100,29 @@ fn key(
     *h.finalize().as_bytes()
 }
 
-/// The translation of a console shader container, from the cache when
-/// there is one, and whether it came from there.
-pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
+/// The settings this host's translations are made with, as the title gets
+/// them: `pvi translate` checks its programs with the same ones.
+pub fn emit_options() -> pvi_shader::emit::Options {
     // The translation depends on it (a view index clamped below a capped
     // heap's end), and so does the cache key.
     crate::descriptor::host::probe_view_limit();
-    // Settles the translation settings (the host's wave size) first.
-    let build = build();
-    // Writes through views mark their pages: copy-backs compare only those
-    // (`crate::shadow::copy_back_marks`).
-    let options = pvi_shader::emit::Options {
+    pvi_shader::emit::Options {
+        // Writes through views mark their pages: copy-backs compare only
+        // those (`crate::shadow::copy_back_marks`).
         view_marks: true,
+        // 64-lane console waves as two 32-lane halves where the host has no
+        // 64-lane waves.
         host_wave32: crate::host::host_wave32(),
         wave32_approx: crate::host::wave32_approx(),
-    };
+    }
+}
+
+/// The translation of a console shader container, from the cache when
+/// there is one, and whether it came from there.
+pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
+    // Settles the translation settings (the host's wave size) first.
+    let build = build();
+    let options = emit_options();
     let translate =
         |c: &[u8]| pvi_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
     match CACHE.get() {
