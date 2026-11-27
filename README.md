@@ -160,7 +160,7 @@ Source: [#3425](https://github.com/Marvisak/VIctory/issues/3425). That issue als
 - [ ] **Two NVIDIA shader-test failures** no PR fixes: the stride read by element, and gathers at a level
 - [ ] **Validated 32-lane shader census** on native Windows: `translate --validate --pipelines`
 - [ ] **Native Windows frame budget** on the RTX 3060, in the same form as [#3425](https://github.com/Marvisak/VIctory/issues/3425)
-- [ ] **PGO trained on game runs**, which needs the profile written before the title's process ends
+- [x] **PGO trained on game runs:** the profile is written before the title's process ends
 
 ### Project VI: next
 
@@ -349,13 +349,15 @@ PGO builds `pvi.exe` once with instrumentation and runs it on a real workload. T
 
 ```powershell
 rustup component add llvm-tools                                         # once
-cargo xtask pgo instrument --dir D:\pvi-data\cache\pgo
-C:\vt\pgo-instrumented\x86_64-pc-windows-msvc\release\pvi.exe translate --cache <game dir>\shaders.rpf
-cargo xtask pgo build --dir D:\pvi-data\cache\pgo
+cargo xtask pgo instrument
+$pgo = 'C:\vt\pgo-instrumented\x86_64-pc-windows-msvc\release\pvi.exe'
+& $pgo translate --cache <game dir>\shaders.rpf                         # train the shader translator
+& $pgo run <game dir>\<the title's exe> --execute                       # and the game: play a few minutes
+cargo xtask pgo build
 # optimized: C:\vt\pgo\x86_64-pc-windows-msvc\release\pvi.exe
 ```
 
-For now, training uses `translate` runs. A game run ends its process before the profile can be written, and fixing that is on the [roadmap](#-roadmap).
+Both kinds of run train the profile. A game run writes its profile right before the process ends, even though the game ends it with `TerminateProcess`. An instrumented build runs noticeably slower, which doesn't matter for training. Train on the scenes you want fast: the profile follows what ran.
 
 ### 🟩 NVIDIA testing
 

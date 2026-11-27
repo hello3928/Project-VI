@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+pvi-core.workspace = true
 pvi-gpu.workspace = true
 pvi-loader.workspace = true
 pvi-pe.workspace = true

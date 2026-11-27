@@ -29,7 +29,7 @@ Every change in tiers 2–5 needs a before/after: the same scene, a warm cache, 
 |---|---|---|---|
 | 1.1 | Release: fat LTO, `codegen-units = 1`; diag: thin LTO | 5–15% CPU *est.* on the cross-crate frame path | **done**, not yet measured in game |
 | 1.2 | `target-cpu=x86-64-v3` (AVX2 is already required); `xtask pgo` adds its flags through `--config`, so they join this one instead of replacing it | auto-vectorised byte loops | **done**, not yet measured in game |
-| 1.3 | PGO trained on game runs: write the profile before the process is terminated | +5–15% CPU *est.* | `xtask pgo` exists |
+| 1.3 | PGO trained on game runs: write the profile before the process is terminated | +5–15% CPU *est.* | **done:** `pvi_core::write_pgo_profile` runs before every self-termination in instrumented builds; tested in an instrumented test build. The gain is not yet measured in game |
 | 1.4 | Opt out of EcoQoS execution-speed throttling | keeps title threads off E-cores | **done** |
 
 What 1.1 and 1.2 measured (RTX 3060 machine, Ryzen 5 5600, 3 runs each):
@@ -45,7 +45,7 @@ What 1.1 and 1.2 measured (RTX 3060 machine, Ryzen 5 5600, 3 runs each):
 Measured by several testers. Take each one in order, re-measure, and keep it only if it helps on our machine.
 
 1. **Correctness on NVIDIA**, needed to reach a lit world on a 32-lane card: [#3147](https://github.com/Marvisak/VIctory/issues/3147), [#2723](https://github.com/Marvisak/VIctory/issues/2723), [#2703](https://github.com/Marvisak/VIctory/issues/2703). [#2461](https://github.com/Marvisak/VIctory/issues/2461) is already in.
-2. [#2958](https://github.com/Marvisak/VIctory/issues/2958): one lane per wave sets the shared mark bit. Faster on four vendors: 871→673, 411→283, 4,734→1,299 ms.
+2. **Merged:** [#2958](https://github.com/Marvisak/VIctory/issues/2958): one lane per wave sets the shared mark bit. Faster on four vendors: 871→673, 411→283, 4,734→1,299 ms. Its GPU test (coalesced marks equal per-lane marks) passes on an RTX 3060; not yet measured in game here.
 3. [#3312](https://github.com/Marvisak/VIctory/issues/3312) → [#3318](https://github.com/Marvisak/VIctory/issues/3318): buffer copies, page tables and bitmaps in VRAM, with async read-back. 553→~315 ms. Watch for device removal and the VRAM budget.
 4. [#2472](https://github.com/Marvisak/VIctory/issues/2472) → [#3197](https://github.com/Marvisak/VIctory/issues/3197) plus the read-mark rule `aef55c74`: batched indirect clamps. 316→223 ms; GPU 155→65 ms.
 5. [#3289](https://github.com/Marvisak/VIctory/issues/3289): a refresh takes whole 64 KiB pages. 700→400 ms (4060 Ti).

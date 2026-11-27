@@ -493,6 +493,9 @@ mod host {
     }
 
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
+        // Most likely the title ending itself; for another process the
+        // write costs nothing in an ordinary build.
+        pvi_core::write_pgo_profile();
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
     }

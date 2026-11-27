@@ -44,7 +44,13 @@ pub fn run(root: &Path, cmd: Pgo) -> Result<()> {
                     .with_context(|| format!("clearing old profiles in {}", raw.display()))?;
             }
             std::fs::create_dir_all(&raw)?;
-            let flags = [format!("-Cprofile-generate={}", raw.display())];
+            // `pvi_pgo`: title runs write the profile before they end the
+            // process (`pvi_core::write_pgo_profile`).
+            let flags = [
+                format!("-Cprofile-generate={}", raw.display()),
+                "--cfg".to_owned(),
+                "pvi_pgo".to_owned(),
+            ];
             let exe = build(root, "pgo-instrumented", &flags)?;
             println!("instrumented {}", exe.display());
             println!("profiles     {}", raw.display());

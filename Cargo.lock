@@ -406,6 +406,7 @@ version = "0.1.0"
 dependencies = [
  "miniz_oxide",
  "opus-pure",
+ "pvi-core",
  "pvi-formats",
  "pvi-gpu",
  "pvi-loader",

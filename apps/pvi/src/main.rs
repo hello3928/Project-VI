@@ -199,6 +199,9 @@ fn main() -> Result<()> {
         } => {
             let code = run::run(&exe, unimplemented, strict, execute, console)?;
             if code != 0 {
+                // `exit` runs no exit handlers on Windows, the profile
+                // runtime's write among them.
+                pvi_core::write_pgo_profile();
                 // Preserve all 32 bits of the Windows process status.
                 std::process::exit(code as i32);
             }
