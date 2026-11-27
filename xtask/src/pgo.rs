@@ -6,8 +6,9 @@
 //! the profile. Profiles are derived from running the user's files, so they
 //! live in the cache folder and never in the repository (rule #1).
 //!
-//! The flags go through `RUSTFLAGS` with an explicit `--target`, so they
-//! reach only the target's crates, not build scripts or proc macros.
+//! The flags are added to the target's `rustflags` with an explicit
+//! `--target`, so they reach only the target's crates, not build scripts or
+//! proc macros.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,7 +44,7 @@ pub fn run(root: &Path, cmd: Pgo) -> Result<()> {
                     .with_context(|| format!("clearing old profiles in {}", raw.display()))?;
             }
             std::fs::create_dir_all(&raw)?;
-            let flags = format!("-Cprofile-generate={}", raw.display());
+            let flags = [format!("-Cprofile-generate={}", raw.display())];
             let exe = build(root, "pgo-instrumented", &flags)?;
             println!("instrumented {}", exe.display());
             println!("profiles     {}", raw.display());
@@ -78,10 +79,10 @@ pub fn run(root: &Path, cmd: Pgo) -> Result<()> {
             );
             // A function changed since training is built without its
             // profile; say so instead of failing.
-            let flags = format!(
-                "-Cprofile-use={} -Cllvm-args=-pgo-warn-mismatch",
-                merged.display()
-            );
+            let flags = [
+                format!("-Cprofile-use={}", merged.display()),
+                "-Cllvm-args=-pgo-warn-mismatch".to_owned(),
+            ];
             let exe = build(root, "pgo", &flags)?;
             println!("optimized    {}", exe.display());
             Ok(())
@@ -91,8 +92,23 @@ pub fn run(root: &Path, cmd: Pgo) -> Result<()> {
 
 /// `cargo build --release -p pvi` into its own target folder, so the
 /// plain release build is not rebuilt each time.
-fn build(root: &Path, name: &str, flags: &str) -> Result<PathBuf> {
+///
+/// The flags go in through `--config`, which cargo joins with the
+/// repository's own `rustflags` (`.cargo/config.toml`: the target CPU), so a
+/// PGO build is the release build plus the profile. `RUSTFLAGS` would replace
+/// them instead, so it is cleared for the child.
+fn build(root: &Path, name: &str, flags: &[String]) -> Result<PathBuf> {
     let target_dir = target_dir(root).join(name);
+    // TOML literal strings: no escapes, so Windows paths go in as they are.
+    ensure!(
+        flags.iter().all(|f| !f.contains('\'')),
+        "a profile path containing ' cannot be passed to cargo"
+    );
+    let list = flags
+        .iter()
+        .map(|f| format!("'{f}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args([
             "build",
@@ -103,9 +119,11 @@ fn build(root: &Path, name: &str, flags: &str) -> Result<PathBuf> {
             "--target",
             TARGET,
         ])
+        .arg("--config")
+        .arg(format!("target.{TARGET}.rustflags = [{list}]"))
         .arg("--target-dir")
         .arg(&target_dir)
-        .env("RUSTFLAGS", flags)
+        .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .current_dir(root)
         .status()

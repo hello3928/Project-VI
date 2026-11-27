@@ -142,6 +142,9 @@ Source: [#3425](https://github.com/Marvisak/VIctory/issues/3425). That issue als
 
 ## 🗺️ Roadmap
 
+> [!TIP]
+> Frame rate and memory work has its own ranked plan: **[docs/optimization-plan.md](docs/optimization-plan.md)**. It covers build settings, proven upstream PRs, our own CPU and GPU rewrites, and memory leaks, each with its measured or estimated effect.
+
 ### Done (upstream VIctory)
 
 - [x] Boot, first-boot screens, menus at 30 fps, saves

@@ -58,9 +58,16 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# Whole-program optimization: the hot paths cross crates (gpu ↔ shader ↔
+# hle), and one codegen unit lets LLVM inline across all of them. Slower to
+# build; `diag` below keeps iteration fast.
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p pvi --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+lto = "thin"
+codegen-units = 16
