@@ -66,7 +66,7 @@ Measured by several testers. Take each one in order, re-measure, and keep it onl
 
 | | Change | Where (`pvi-gpu/src`) | *est.* win | Risk |
 |---|---|---|---|---|
-| 3.1 | Dedupe heap and memory steps per submission; later, walk only dirty copies | host.rs, bindless.rs, memory.rs | 8–15 ms | low |
+| 3.1 | **Done:** each heap's views and page table are walked once per submission until title memory is written (a page table again when the copies change, since the walk rewrites it), and the upload walk takes each heap once. Not yet measured in game (`StepHeapUs`, `StepMemoryUs`, `UploadsUs`). Later: walk only dirty copies | host.rs | 8–15 ms | low |
 | 3.2 | Copy-back rewrite: skip the title read on unchanged pages; write only differing 4 KiB sub-pages; open guards in runs; a reused buffer; workers | shadow.rs, watch.rs | 51 → 20–25 ms | low–med |
 | 3.3 | Two-phase refresh: guard everything under one `GUARDS` hold, then copy in parallel with no lock | host.rs, watch.rs | 24 → 8 ms | medium |
 | 3.4 | A fault-safe user-mode memcpy instead of `ReadProcessMemory`/`WriteProcessMemory` (#1215 measured 1,713→85 ms copy-back) | host.rs:2810 | 15–30 ms | medium |
@@ -94,8 +94,8 @@ Measured by several testers. Take each one in order, re-measure, and keep it onl
 | | Change | Where | *est.* saving | Risk |
 |---|---|---|---|---|
 | 5.1 | **Leak, done:** heap slots still viewing a texture the title released get null views at the next per-frame pass (`resource::release_slots`), so its VRAM goes. Reproduced by `a_slot_viewing_a_released_texture_lets_it_go`, which failed before the fix. Not yet measured in game: confirm on a 10-minute VRAM curve, and time the extra heap walk on frames that release textures | resource.rs | the creep | medium |
-| 5.2 | **Leak:** drop slot-held buffer copies on unregister; release `PLACED_TEXTURES` and `LOOSE` entries | descriptor/host.rs, bindless.rs, resource.rs:2164, shadow.rs:1104 | growth | medium |
-| 5.3 | Pipeline library memory-mapped, serialized into a mapped file, saved less often | pipeline/library.rs | 1.7–2.7 GB + the save spike | low–med |
+| 5.2 | **Leak:** drop slot-held buffer copies on unregister; release `PLACED_TEXTURES` and `LOOSE` entries. Looked at, not fixed yet: (a) a replaced `PLACED_TEXTURES` entry keeps its old title resource, but `texture_at` hands out raw pointers without a reference, used by several threads at once, so releasing the old one can free it under another thread; it needs reference-counted handles first. Eviction already reclaims the old host texture when it's fed from title memory. (b) `LOOSE` 4 MiB windows are never freed, and overlapping windows of different lengths copy the same bytes twice; count them in a game run before choosing a fix | descriptor/host.rs, bindless.rs, resource.rs (`texture_at`), shadow.rs (`loose`) | growth | medium |
+| 5.3 | **Done:** the pipeline library is mapped from its file, not read into RAM, and each save is serialized straight into a new version's mapped file, named in `host-pipelines.current` (Windows can't replace a mapped file); older versions go at the next start. Not yet measured in game: commit with a full NVIDIA library, before and after | pipeline/library.rs, pipeline/mapped.rs | 1.7–2.7 GB + the save spike | low–med |
 | 5.4 | Trim pools when idle: staging, snapshots, per-list scratch, spare lists | texture.rs, shadow.rs, host.rs, list.rs | ~1–2 GB | low |
 | 5.5 | Our own descriptor heap sized to what it holds | descriptor/host.rs, memory.rs | 150–250 MB | medium |
 | 5.6 | Lazy depth-twin planes; drop idle twins | twin.rs | ~300 MB | medium |

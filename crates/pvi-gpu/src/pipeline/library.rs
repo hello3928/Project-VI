@@ -33,7 +33,9 @@
 //! world), and loads that waited on it stalled every worker for as long.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use super::mapped::Mapped;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -53,10 +55,33 @@ pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 
+/// The bytes a library is made from: a saved library file mapped
+/// ([`Mapped`]: no commit, paged in as read), or bytes in memory (none, or
+/// tests).
+enum Blob {
+    Mapped(Mapped),
+    Owned(Vec<u8>),
+}
+
+impl Blob {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Blob::Mapped(m) => m.bytes(),
+            Blob::Owned(v) => v,
+        }
+    }
+}
+
+impl From<Vec<u8>> for Blob {
+    fn from(v: Vec<u8>) -> Blob {
+        Blob::Owned(v)
+    }
+}
+
 struct Library {
     library: ID3D12PipelineLibrary1,
     /// The blob the library was made from: it must outlive the library.
-    _blob: Vec<u8>,
+    _blob: Blob,
     /// Pipelines stored since the last save.
     added: u64,
     /// Title pipelines the pre-build put in the library or found there, by
@@ -127,7 +152,17 @@ impl Drop for Held<'_> {
 /// Pipelines being loaded, or made and stored.
 static NAMES: Names = Names::new();
 
-const LIBRARY_FILE: &str = "host-pipelines.bin";
+/// The library is saved as a new version each time
+/// (`host-pipelines.<version>.bin`, [`VERSION_DIGITS`] digits, so names sort
+/// by age), and `CURRENT_FILE` names the last one. A file a view maps
+/// cannot be replaced or deleted on Windows, so the running library's file
+/// stays as it is until a later start, which deletes the older versions.
+const LIBRARY_PREFIX: &str = "host-pipelines.";
+const LIBRARY_SUFFIX: &str = ".bin";
+const VERSION_DIGITS: usize = 20;
+const CURRENT_FILE: &str = "host-pipelines.current";
+/// The one library file earlier builds saved, read when no version is named.
+const LEGACY_FILE: &str = "host-pipelines.bin";
 const EARLY_FILE: &str = "early-pipelines.txt";
 const PREBUILT_FILE: &str = "prebuilt-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
@@ -139,12 +174,15 @@ fn library() -> Option<&'static Shared> {
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
             let read = |file| DIR.get().and_then(|d| std::fs::read(d.join(file)).ok());
-            let blob = read(LIBRARY_FILE).unwrap_or_default();
-            let tag = tag(&blob);
+            let blob = DIR
+                .get()
+                .and_then(|d| current(d))
+                .map_or(Blob::Owned(Vec::new()), Blob::Mapped);
+            let tag = tag(blob.bytes());
             let mut library = open(&device, blob);
             // The pre-build's list, if it was saved with these bytes.
             if let (Some(l), Some(list)) = (library.as_mut(), read(PREBUILT_FILE))
-                && !l._blob.is_empty()
+                && !l._blob.bytes().is_empty()
             {
                 l.prebuilt = listed(&list, &tag);
             }
@@ -159,9 +197,63 @@ fn library() -> Option<&'static Shared> {
         .as_ref()
 }
 
+/// The saved library in `dir`, mapped: the version [`CURRENT_FILE`] names,
+/// else the file earlier builds saved. Older versions are deleted (one
+/// another process still maps stays, and goes at a later start).
+fn current(dir: &Path) -> Option<Mapped> {
+    let named = std::fs::read_to_string(dir.join(CURRENT_FILE))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|n| is_version(n));
+    if let Some(current) = &named {
+        remove_older(dir, current);
+    }
+    Mapped::open(&dir.join(named.as_deref().unwrap_or(LEGACY_FILE))).ok()
+}
+
+/// Whether `name` is a library version's file name (and nothing else, so a
+/// damaged `CURRENT_FILE` cannot name a path elsewhere).
+fn is_version(name: &str) -> bool {
+    name.strip_prefix(LIBRARY_PREFIX)
+        .and_then(|v| v.strip_suffix(LIBRARY_SUFFIX))
+        .is_some_and(|v| v.len() == VERSION_DIGITS && v.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Deletes the versions older than `current`, and the file earlier builds
+/// saved, from `dir`. Failures are left for a later start.
+fn remove_older(dir: &Path, current: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if (is_version(name) && name < current) || name == LEGACY_FILE {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The file name of a new library version: the time in microseconds,
+/// past every name this process gave before.
+fn new_version() -> String {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64);
+    let v = now.max(LAST.load(Ordering::Relaxed) + 1);
+    LAST.fetch_max(v, Ordering::Relaxed);
+    format!(
+        "{LIBRARY_PREFIX}{v:0width$}{LIBRARY_SUFFIX}",
+        width = VERSION_DIGITS
+    )
+}
+
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
-fn open(device: &ID3D12Device1, blob: Vec<u8>) -> Option<Library> {
+fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
         // SAFETY: the bytes outlive the library (kept beside it).
         unsafe {
@@ -170,12 +262,14 @@ fn open(device: &ID3D12Device1, blob: Vec<u8>) -> Option<Library> {
                 .cast()
         }
     };
-    if !blob.is_empty() {
+    if !blob.bytes().is_empty() {
         let started = std::time::Instant::now();
-        match make(&blob) {
+        match make(blob.bytes()) {
             Ok(library) => {
                 let ms = started.elapsed().as_millis() as u64;
-                tracing::info!(bytes = blob.len(), ms, "host pipeline library loaded");
+                let bytes = blob.bytes().len();
+                let mapped = matches!(blob, Blob::Mapped(_));
+                tracing::info!(bytes, mapped, ms, "host pipeline library loaded");
                 return Some(Library {
                     library,
                     _blob: blob,
@@ -194,7 +288,7 @@ fn open(device: &ID3D12Device1, blob: Vec<u8>) -> Option<Library> {
     let library = make(&[]).ok()?;
     Some(Library {
         library,
-        _blob: Vec::new(),
+        _blob: Blob::Owned(Vec::new()),
         added: 0,
         prebuilt: HashSet::new(),
         prebuilt_changed: false,
@@ -336,41 +430,50 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
-    let (blob, prebuilt) = {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        tracing::warn!(error = %e, "host pipeline library not saved");
+        return;
+    }
+    let (version, size, prebuilt) = {
         let mut l = library.state.lock().unwrap_or_else(|e| e.into_inner());
         if l.added == 0 && !l.prebuilt_changed && !USED_CHANGED.swap(false, Ordering::Relaxed) {
             return;
         }
         // SAFETY: a plain size query on a live library.
         let size = unsafe { l.library.GetSerializedSize() };
-        let Some(mut bytes) = zeroed(size) else {
-            // Left for a later save: the pipelines stay counted as added.
-            tracing::warn!(
-                bytes = size,
-                "no memory to serialise the host pipeline library; saved later"
-            );
-            return;
+        // Serialised straight into a new version's file, mapped: no buffer
+        // of the library's size (1.7 GB on NVIDIA) in memory. On failure the
+        // pipelines stay counted as added, for a later save.
+        let version = new_version();
+        let path = dir.join(&version);
+        let fail = |what: &str, e: &dyn std::fmt::Display| {
+            let _ = std::fs::remove_file(&path);
+            tracing::warn!(bytes = size, error = %e, "host pipeline library not saved: {what}");
+        };
+        let mut file = match Mapped::create(&path, size) {
+            Ok(file) => file,
+            Err(e) => return fail("no room for its file", &e),
         };
         // SAFETY: a buffer of the size the library asks for.
-        let bytes = unsafe { l.library.Serialize(&mut bytes) }.map(|()| bytes);
-        match bytes {
-            Ok(bytes) => {
-                l.added = 0;
-                l.prebuilt_changed = false;
-                // Kept beside the bytes it holds for (also when a run adds
-                // pipelines).
-                let prebuilt = (!l.prebuilt.is_empty()).then(|| list(&tag(&bytes), &l.prebuilt));
-                (bytes, prebuilt)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "host pipeline library not serialised");
-                return;
-            }
+        if let Err(e) = unsafe { l.library.Serialize(file.bytes_mut()) } {
+            drop(file);
+            return fail("not serialised", &e);
         }
+        // Kept beside the bytes it holds for (also when a run adds
+        // pipelines).
+        let prebuilt = (!l.prebuilt.is_empty()).then(|| list(&tag(file.bytes()), &l.prebuilt));
+        let flushed = file.flush();
+        drop(file);
+        if let Err(e) = flushed {
+            return fail("not written", &e);
+        }
+        l.added = 0;
+        l.prebuilt_changed = false;
+        (version, size, prebuilt)
     };
     let used = used().as_ref().map(Used::list).unwrap_or_default();
-    let written = std::fs::create_dir_all(dir)
-        .and_then(|()| write_atomically(&dir.join(LIBRARY_FILE), &blob))
+    // The new version is named only once its bytes are in its file.
+    let written = write_atomically(&dir.join(CURRENT_FILE), version.as_bytes())
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()))
         .and_then(|()| match &prebuilt {
             Some(list) => write_atomically(&dir.join(PREBUILT_FILE), list.as_bytes()),
@@ -380,7 +483,8 @@ pub(crate) fn save(now: bool) {
     let (shaders_cached, shaders_translated) = crate::shader_cache::counts();
     match written {
         Ok(()) => tracing::info!(
-            bytes = blob.len(),
+            bytes = size,
+            file = version.as_str(),
             early = used.len(),
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -393,17 +497,6 @@ pub(crate) fn save(now: bool) {
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
     }
-}
-
-/// `n` zero bytes, or `None` when the host has no memory for them. The
-/// library is about 1.7 GB on NVIDIA (each pipeline's machine code), and an
-/// infallible allocation of that size aborted the whole process mid-run
-/// ("memory allocation of 2650101862 bytes failed", RTX 4050 Laptop).
-fn zeroed(n: usize) -> Option<Vec<u8>> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).ok()?;
-    v.resize(n, 0);
-    Some(v)
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -533,11 +626,59 @@ pub(crate) fn note_used(key: &str) {
 mod tests {
     use super::*;
 
-    /// A size the host cannot give is refused, not fatal; others are zeros.
+    /// Versions are named so that names sort by age, never twice alike;
+    /// nothing else passes for one.
     #[test]
-    fn a_save_buffer_the_host_cannot_give_is_refused() {
-        assert!(zeroed(usize::MAX / 2).is_none());
-        assert_eq!(zeroed(100).as_deref(), Some(&[0u8; 100][..]));
+    fn library_versions_sort_by_age_and_nothing_else_is_one() {
+        let (a, b) = (new_version(), new_version());
+        assert!(is_version(&a) && is_version(&b));
+        assert!(a < b, "{a} then {b}");
+        for name in [
+            LEGACY_FILE,
+            CURRENT_FILE,
+            "host-pipelines.123.bin",
+            "host-pipelines.0000000000000000000x.bin",
+            "../host-pipelines.00000000000000000001.bin",
+            "host-pipelines.00000000000000000001.bin.tmp-1-0",
+        ] {
+            assert!(!is_version(name), "{name}");
+        }
+    }
+
+    /// The version `CURRENT_FILE` names is the library; older versions and
+    /// the file earlier builds saved go, newer ones (another process's
+    /// save) stay.
+    #[test]
+    fn the_named_version_is_the_library_and_older_ones_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let version = |n: u64| format!("{LIBRARY_PREFIX}{n:020}{LIBRARY_SUFFIX}");
+        std::fs::write(d.join(LEGACY_FILE), b"legacy").unwrap();
+        for (n, bytes) in [(1, b"one"), (2, b"two"), (3, b"new")] {
+            std::fs::write(d.join(version(n)), bytes).unwrap();
+        }
+        std::fs::write(d.join(CURRENT_FILE), version(2)).unwrap();
+        assert_eq!(current(d).expect("a library").bytes(), b"two");
+        assert!(!d.join(version(1)).exists(), "older");
+        assert!(!d.join(LEGACY_FILE).exists(), "earlier builds'");
+        assert!(d.join(version(3)).exists(), "newer");
+    }
+
+    /// With no version named, the file earlier builds saved is the library;
+    /// a damaged name is no version, and names nothing outside `dir`.
+    #[test]
+    fn without_a_named_version_the_earlier_file_is_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert!(current(d).is_none(), "nothing saved");
+        std::fs::write(d.join(LEGACY_FILE), b"legacy").unwrap();
+        assert_eq!(current(d).unwrap().bytes(), b"legacy");
+        std::fs::write(d.join(CURRENT_FILE), "../elsewhere.bin").unwrap();
+        assert_eq!(current(d).unwrap().bytes(), b"legacy");
+        assert!(
+            d.join(LEGACY_FILE).exists(),
+            "kept while no version is named"
+        );
     }
 
     #[test]
@@ -740,11 +881,25 @@ mod tests {
                     blob
                 }
             }
+            /// Serialised into a file through a view and mapped again, as
+            /// `save` and the next start do.
+            fn saved(&self, path: &Path) -> Mapped {
+                // SAFETY: a size query, then a buffer of that size; nothing
+                // is stored meanwhile.
+                unsafe {
+                    let mut file = Mapped::create(path, self.2.GetSerializedSize()).unwrap();
+                    self.2.Serialize(file.bytes_mut()).unwrap();
+                    file.flush().unwrap();
+                }
+                Mapped::open(path).unwrap()
+            }
         }
-        let first = open(&device, Vec::new()).expect("an empty library");
+        let first = open(&device, Vec::new().into()).expect("an empty library");
         let made = Shared(device.clone(), root.clone(), first.library.clone());
         (0..N).for_each(|i| made.store(i, &codes[i]));
-        let again = open(&device, made.serialized()).expect("the library again");
+        let dir = tempfile::tempdir().unwrap();
+        let mapped = made.saved(&dir.path().join("library.bin"));
+        let again = open(&device, Blob::Mapped(mapped)).expect("the library again");
         let shared = Shared(device, root, again.library.clone());
         let stores = Mutex::new(());
         std::thread::scope(|s| {
@@ -872,10 +1027,10 @@ mod tests {
             return; // no host GPU here
         };
         let library =
-            open(&device, b"not a pipeline library".repeat(16)).expect("an empty library");
+            open(&device, b"not a pipeline library".repeat(16).into()).expect("an empty library");
         // SAFETY: a plain query on a live library.
         assert!(unsafe { library.library.GetSerializedSize() } > 0);
-        assert!(library._blob.is_empty());
+        assert!(library._blob.bytes().is_empty());
     }
 
     #[test]
