@@ -976,12 +976,23 @@ pub(crate) fn texture_census() -> [[u64; 3]; 2] {
     bytes
 }
 
+/// Host textures let go since the last [`release_slots`] pass, each held
+/// until then so its address names no other resource when the pass looks
+/// for the heap slots still viewing it.
+#[cfg(windows)]
+static RELEASED: std::sync::Mutex<Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>> =
+    std::sync::Mutex::new(Vec::new());
+
 #[cfg(windows)]
 impl Drop for HostTexture {
     fn drop(&mut self) {
         if let Some(p) = self.placement.take() {
             crate::placement::free(self.texture.clone(), p);
         }
+        RELEASED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(self.texture.clone());
         TEXTURES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         TEXTURE_BYTES.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
         if *self.used.get_mut() {
@@ -1692,7 +1703,8 @@ fn evictable(t: &HostTexture) -> bool {
 }
 
 /// Once per presented frame, before a submission (`Host::execute`, one at a
-/// time, the last one has run): gives up host textures fed from title memory
+/// time, the last one has run): lets go of the textures the title released
+/// ([`release_slots`]), then gives up host textures fed from title memory
 /// that the title has not used for [`IDLE_MS`], and past [`BUDGET_HIGH`] of
 /// the card's budget the least recently used ones until [`BUDGET_LOW`].
 #[cfg(windows)]
@@ -1703,6 +1715,7 @@ pub(crate) fn evict_unused() {
     if LAST.swap(frame, Relaxed) == frame {
         return;
     }
+    release_slots();
     let over = crate::host::video_memory().map_or(0, |[(used, budget), _]| {
         // Free space in the heaps of textures takes the card's memory but
         // is not in use: new textures go there first.
@@ -1714,6 +1727,25 @@ pub(crate) fn evict_unused() {
         }
     });
     evict(frame, now_ms(), over);
+}
+
+/// Heap slots still viewing host textures let go since the last pass get
+/// null views and hold them no more ([`crate::descriptor::evict`], as for
+/// textures given up), so their video memory goes once the GPU work in
+/// flight has run. Without it a slot the title did not rewrite after
+/// releasing its texture held the texture for good, uncounted
+/// (`TEXTURE_BYTES` already let it go) and out of eviction's reach
+/// (Marvisak/VIctory#3505). A slot read again views null: zeros, where the
+/// console reads stale memory.
+#[cfg(windows)]
+pub(crate) fn release_slots() {
+    use windows::core::Interface;
+    let released = std::mem::take(&mut *RELEASED.lock().unwrap_or_else(|e| e.into_inner()));
+    if released.is_empty() {
+        return;
+    }
+    let raws = released.iter().map(|t| t.as_raw() as usize).collect();
+    crate::descriptor::evict(&raws);
 }
 
 /// A host texture and the title textures (resource objects) holding it.
@@ -2662,6 +2694,60 @@ mod tests {
         assert_eq!(slot::<Release>(target, 0x10)(target), 0);
         assert!(t.upgrade().is_none(), "freed with its title texture");
         assert_eq!(slot::<Release>(read, 0x10)(read), 0);
+        assert_eq!(slot::<Release>(h, 0x10)(h), 0);
+    }
+
+    /// A heap slot still viewing a texture the title released lets the host
+    /// texture go at the next pass (`release_slots`): before, the slot held
+    /// its video memory until the title happened to rewrite it, out of
+    /// reach of eviction, which only sees textures title resources hold
+    /// (video memory growing over a session, Marvisak/VIctory#3505).
+    #[cfg(windows)]
+    #[test]
+    fn a_slot_viewing_a_released_texture_lets_it_go() {
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        let null = std::ptr::null();
+        let h = heap(1 << 20);
+        let mut read = null;
+        assert_eq!(
+            create_placed(
+                null,
+                h,
+                0,
+                &texture(64, 64, 28, 1),
+                0,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut read
+            ),
+            S_OK
+        );
+        // A shader-visible view heap of 4 slots; slot 0 views the texture.
+        let heap_desc: [u32; 8] = [0, 4, 1, 0, 0, 0, 0, 0];
+        let mut title_heap = null;
+        let iid = crate::object::guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
+        assert_eq!(
+            crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut title_heap),
+            S_OK
+        );
+        let title_heap = crate::descriptor::heap(title_heap);
+        crate::descriptor::create_srv(null, read, null.cast(), title_heap.start);
+        let host = title_heap.host().expect("a host view heap");
+        assert!(host.mirror(0, title_heap.start, true).is_some());
+        assert!(host.kept(0), "made for the draw");
+        let made_copy = std::sync::Arc::downgrade(&made(resource(read)).expect("a host texture"));
+
+        assert_eq!(slot::<Release>(read, 0x10)(read), 0);
+        assert!(made_copy.upgrade().is_none(), "the title let it go");
+        release_slots();
+        assert!(!host.kept(0), "the slot holds it no more");
         assert_eq!(slot::<Release>(h, 0x10)(h), 0);
     }
 

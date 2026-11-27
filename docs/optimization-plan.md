@@ -93,7 +93,7 @@ Measured by several testers. Take each one in order, re-measure, and keep it onl
 
 | | Change | Where | *est.* saving | Risk |
 |---|---|---|---|---|
-| 5.1 | **Leak:** null the descriptor slots that keep released textures alive (VRAM creep, #3505, #3334) | descriptor/host.rs, resource.rs | the creep | medium |
+| 5.1 | **Leak, done:** heap slots still viewing a texture the title released get null views at the next per-frame pass (`resource::release_slots`), so its VRAM goes. Reproduced by `a_slot_viewing_a_released_texture_lets_it_go`, which failed before the fix. Not yet measured in game: confirm on a 10-minute VRAM curve, and time the extra heap walk on frames that release textures | resource.rs | the creep | medium |
 | 5.2 | **Leak:** drop slot-held buffer copies on unregister; release `PLACED_TEXTURES` and `LOOSE` entries | descriptor/host.rs, bindless.rs, resource.rs:2164, shadow.rs:1104 | growth | medium |
 | 5.3 | Pipeline library memory-mapped, serialized into a mapped file, saved less often | pipeline/library.rs | 1.7–2.7 GB + the save spike | low–med |
 | 5.4 | Trim pools when idle: staging, snapshots, per-list scratch, spare lists | texture.rs, shadow.rs, host.rs, list.rs | ~1–2 GB | low |
