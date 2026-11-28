@@ -591,6 +591,29 @@ impl Gpu {
         Ok(done)
     }
 
+    /// The host GPU address of title memory `at..at + bytes` in a mapping
+    /// a title buffer has opened as a heap, and the mapping's placed
+    /// buffer, for a recording at `epoch` to read where no title resource
+    /// holds the memory (the console reads any GPU address; Grand Theft
+    /// Auto VI draws its menus from vertex and index data in such memory).
+    /// The mapping is counted once more and released at once: the caller
+    /// keeps the placed buffer, which keeps the heap and the memory, until
+    /// the recording has run ([`Gpu::keep`]). `None` when no open mapping
+    /// holds all of it: a mapping is not opened for this alone.
+    pub(crate) fn mapped_memory(
+        &self,
+        epoch: u64,
+        at: u64,
+        bytes: u64,
+    ) -> Option<(u64, ID3D12Resource)> {
+        let section = self.sections.use_existing(at, bytes)?;
+        let address = section.gpu_address(at);
+        let placed = section.resource().clone();
+        self.release_section(&section, epoch);
+        drop(section);
+        Some((address?, placed))
+    }
+
     /// Textures uploaded by the GPU detiling pass so far.
     #[cfg(test)]
     pub(crate) fn detiled_on_gpu(&self) -> u64 {

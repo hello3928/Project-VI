@@ -234,6 +234,58 @@ fn a_heap_released_under_its_open_host_heap_gives_its_section_back() {
     release(device, 1);
 }
 
+/// Memory beside a title buffer, in the mapping its heap opened, is read
+/// through that mapping's placed buffer, which is not counted as one more
+/// user; once no buffer keeps the mapping open, it is not read at all.
+#[test]
+fn memory_no_buffer_holds_is_read_through_the_open_mapping_around_it() {
+    let _serial = serial();
+    let Some(device) = device() else {
+        return;
+    };
+    let owner = DeviceRef::new(device);
+    let gpu = owner.gpu();
+    let heap = heap_of_two_pages(device);
+    let (made, buffer) = place(device, heap, 0);
+    assert_eq!(made, S_OK);
+    let first = method::<Address>(buffer, 0x58)(buffer);
+    let beside = first + KIB_64 + 256;
+    let users = gpu.sections().counts().users;
+    let (at_first, placed) = gpu
+        .mapped_memory(0, first, 16)
+        .expect("the buffer's mapping is open");
+    let (at_beside, _) = gpu
+        .mapped_memory(0, beside, 64)
+        .expect("the memory beside it is in the same mapping");
+    assert_eq!(at_beside - at_first, KIB_64 + 256, "the title's layout");
+    let key = gpu.resources().at_address(first).map(|(key, _)| key);
+    let home = key.and_then(|key| gpu.resources().buffer(key));
+    assert_eq!(
+        home.map(|h| h.gpu_address(0)),
+        Some(at_first),
+        "the buffer's own home"
+    );
+    assert_eq!(
+        gpu.sections().counts().users,
+        users,
+        "not counted as a user"
+    );
+    assert!(
+        gpu.mapped_memory(0, first + 2 * KIB_64, 16).is_none(),
+        "past the mapping"
+    );
+    drop(placed);
+    release(buffer, 1);
+    release(heap, 1);
+    gpu.retire();
+    assert!(
+        gpu.mapped_memory(0, beside, 64).is_none(),
+        "no buffer keeps the mapping open"
+    );
+    drop(owner);
+    release(device, 1);
+}
+
 /// Title texture descriptions a PC's D3D12 refuses as they are, which the
 /// console makes: format, resource flags (console bits included),
 /// samples. Full-screen 2560 x 1440, as the title makes its targets.

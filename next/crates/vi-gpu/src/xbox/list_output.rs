@@ -13,7 +13,11 @@
 //!
 //! **What we do.** Buffer addresses are title GPU addresses: each is found
 //! in the resource table and becomes its home's host address (a copied
-//! home is copied in at submission). Target handles name the title's
+//! home is copied in at submission). The console reads any address, and
+//! the title draws from memory no resource of its holds (its menus' vertex
+//! and index data lie in a heap's memory beside its buffers): such an
+//! address becomes one in the mapping a title buffer has opened as a heap
+//! around it, whose placed buffer the recording keeps. Target handles name the title's
 //! target records, whose textures are moved to the target state in the
 //! list (`crate::xbox::textures`) and viewed through the ring of host
 //! target views (`crate::xbox::targets`); a target the GPU draws into is
@@ -28,6 +32,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_VERTEX_BUFFER_VIEW,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
 
 use crate::breadcrumbs::{CommandKind, ShaderHashes};
 use crate::submit::Recording;
@@ -81,7 +86,9 @@ fn gpu_of<'a>(this: This) -> &'a Gpu {
 }
 
 /// The host GPU address of title GPU address `address`, `bytes` long, for
-/// `recording` to read, noting a copied home for submission.
+/// `recording` to read: in the title buffer that holds it (a copied home
+/// noted for submission), else in the open mapping that holds it
+/// ([`mapped_address`]).
 fn host_address(
     gpu: &Gpu,
     recording: &Recording,
@@ -89,13 +96,37 @@ fn host_address(
     address: u64,
     bytes: u64,
 ) -> Option<u64> {
-    let (key, offset) = gpu.resources().at_address(address)?;
-    let home = gpu.use_buffer(key, recording.stamp().lists)?;
-    if offset.checked_add(bytes)? > home.bytes() {
-        return None;
+    let in_buffer = gpu
+        .resources()
+        .at_address(address)
+        .and_then(|(key, offset)| {
+            let home = gpu.use_buffer(key, recording.stamp().lists)?;
+            if offset.checked_add(bytes)? > home.bytes() {
+                return None;
+            }
+            draw.touch_copied(key, &home);
+            Some(home.gpu_address(offset))
+        });
+    in_buffer.or_else(|| mapped_address(gpu, recording, draw, address, bytes))
+}
+
+/// The host GPU address of title memory no title buffer holds, in a
+/// mapping a title buffer has opened as a heap
+/// (`crate::xbox::gpu::Gpu::mapped_memory`); the mapping's placed buffer
+/// is kept for `recording` once.
+fn mapped_address(
+    gpu: &Gpu,
+    recording: &Recording,
+    draw: &mut DrawState,
+    address: u64,
+    bytes: u64,
+) -> Option<u64> {
+    let stamp = recording.stamp();
+    let (at, placed) = gpu.mapped_memory(stamp.epoch, address, bytes.max(1))?;
+    if draw.keeps_mapping(placed.as_raw().addr()) {
+        gpu.keep(stamp, placed);
     }
-    draw.touch_copied(key, &home);
-    Some(home.gpu_address(offset))
+    Some(at)
 }
 
 /// `IASetIndexBuffer(view)`.

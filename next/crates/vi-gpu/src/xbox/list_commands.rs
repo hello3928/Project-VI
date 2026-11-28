@@ -55,6 +55,10 @@ pub(crate) const MAX_TOUCHED: usize = 4_096;
 /// The most fence signals one list's bottom-of-pipe writes ask for.
 pub(crate) const MAX_LIST_SIGNALS: usize = 8;
 
+/// The most mappings one recording notes as kept for it; past them, each
+/// further use keeps its mapping again.
+pub(crate) const MAX_LIST_MAPPINGS: usize = 8;
+
 /// The fence signals a list asks for, made by its queue after it.
 pub(crate) type Signals = [Option<(Arc<Mirror>, u64)>; MAX_LIST_SIGNALS];
 
@@ -83,6 +87,9 @@ pub(crate) struct DrawState {
     untouched: u32,
     /// Fence values the list's bottom-of-pipe writes set.
     signals: Signals,
+    /// The placed buffers of mappings this recording reads outside any
+    /// title resource, kept for it already (as addresses; 0 is free).
+    mappings: [usize; MAX_LIST_MAPPINGS],
 }
 
 impl DrawState {
@@ -108,6 +115,21 @@ impl DrawState {
         self.textures.clear();
         self.untouched = 0;
         self.signals = Signals::default();
+        self.mappings = [0; MAX_LIST_MAPPINGS];
+    }
+
+    /// Whether the mapping whose placed buffer is at `placed` must be kept
+    /// for this recording: true the first time (it is noted), false after;
+    /// true every time once [`MAX_LIST_MAPPINGS`] are noted.
+    pub(crate) fn keeps_mapping(&mut self, placed: usize) -> bool {
+        debug_assert!(placed != 0, "a placed buffer has an address");
+        if self.mappings.contains(&placed) {
+            return false;
+        }
+        if let Some(free) = self.mappings.iter_mut().find(|m| **m == 0) {
+            *free = placed;
+        }
+        true
     }
 
     /// Asks for `mirror`'s fence to reach `value` after the list; false
@@ -131,7 +153,9 @@ impl DrawState {
         self.cursor = Cursor::default();
         self.host_heaps_set = false;
         self.bound_set = None;
+        self.mappings = [0; MAX_LIST_MAPPINGS];
     }
+
     /// Notes that the list uses buffer `key`, whose home is `home`: a
     /// copied home is copied in when the list is submitted; a section home
     /// needs nothing.
@@ -496,4 +520,26 @@ pub(crate) const fn fill(table: &mut [*const (); crate::xbox::object::TABLE_SLOT
     table[80] = dispatch_x as *const (); // 0x280 (0x270 + 2 slots)
     table[131] = pipe_sync as *const (); // 0x418 top of pipe (0x408 + 2)
     table[132] = pipe_sync as *const (); // 0x420 bottom of pipe (0x410 + 2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recording_keeps_each_mapping_once_until_its_notes_are_full() {
+        let mut draw = DrawState::new();
+        assert!(draw.keeps_mapping(0x1000), "first use");
+        assert!(!draw.keeps_mapping(0x1000), "kept already");
+        for placed in 1..MAX_LIST_MAPPINGS {
+            assert!(draw.keeps_mapping(0x1000 + placed * 0x100));
+        }
+        let past = 0x9000;
+        assert!(draw.keeps_mapping(past), "past the notes");
+        assert!(draw.keeps_mapping(past), "and again: it is not noted");
+        draw.new_recording();
+        assert!(draw.keeps_mapping(0x1000), "a new recording keeps it again");
+        draw.clear();
+        assert!(draw.keeps_mapping(0x1000), "and so does a reset list");
+    }
 }
