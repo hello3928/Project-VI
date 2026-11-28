@@ -43,6 +43,8 @@ struct Tally {
     refused_by_stage: BTreeMap<String, BTreeMap<String, usize>>,
     emit_by_stage: BTreeMap<String, Duration>,
     slowest: Vec<(Duration, u64, String)>,
+    slow_compiles: Vec<(Duration, u64, String)>,
+    done: usize,
     dxc_errors: BTreeMap<String, usize>,
     validator_errors: BTreeMap<String, usize>,
     times: Vec<Duration>,
@@ -207,6 +209,9 @@ fn note_emit(tally: &Mutex<Tally>, key: &str, p: &NativeProgram, t: Duration) {
     g.slowest.truncate(SLOWEST);
 }
 
+/// Compiles between progress lines.
+const PROGRESS_EVERY: usize = 2000;
+
 /// Counts one compile's outcome.
 #[allow(
     clippy::many_single_char_names,
@@ -219,6 +224,14 @@ fn count_compile(
     elapsed: Duration,
     t: &Translation,
 ) {
+    g.slow_compiles
+        .push((elapsed, t.interface.source_hash, key.clone()));
+    g.slow_compiles.sort_by_key(|s| std::cmp::Reverse(s.0));
+    g.slow_compiles.truncate(SLOWEST);
+    g.done += 1;
+    if g.done.is_multiple_of(PROGRESS_EVERY) {
+        eprintln!("hlsl census: progress {} compiled", g.done);
+    }
     match r {
         Ok(c) => {
             *g.compiled.entry(key.clone()).or_default() += 1;
@@ -274,11 +287,13 @@ fn report(t: &mut Tally, wall: Duration, programs: usize) {
     for (k, d) in &t.emit_by_stage {
         eprintln!("hlsl census: {k}: emission {:.1} s", d.as_secs_f64());
     }
-    for (d, h, k) in &t.slowest {
-        eprintln!(
-            "hlsl census: slow emission {h:016x} ({k}): {:.2} s",
-            d.as_secs_f64()
-        );
+    for (what, list) in [("emission", &t.slowest), ("compile", &t.slow_compiles)] {
+        for (d, h, k) in list {
+            eprintln!(
+                "hlsl census: slow {what} {h:016x} ({k}): {:.2} s",
+                d.as_secs_f64()
+            );
+        }
     }
     for (m, title) in [
         (&t.dxc_errors, "dxc error"),
