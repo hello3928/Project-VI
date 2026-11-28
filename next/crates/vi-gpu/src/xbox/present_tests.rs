@@ -455,3 +455,89 @@ fn a_tiled_title_texture_is_detiled_and_again_when_its_memory_changes() {
     }
     release(device, 1);
 }
+
+type CreatePlaced = extern "system" fn(
+    This,
+    This,
+    u64,
+    *const ResourceDesc,
+    u32,
+    *const core::ffi::c_void,
+    *const GUID,
+    *mut This,
+) -> Hresult;
+
+/// A 64 x 32 RGBA8 texture placed at `offset` of `heap`.
+fn placed_texture(device: This, heap: This, offset: u64) -> This {
+    let desc = ResourceDesc {
+        dimension: 3,
+        width: u64::from(WIDTH),
+        height: HEIGHT,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28,
+        sample_count: 1,
+        ..ResourceDesc::default()
+    };
+    let mut out = core::ptr::null_mut();
+    let made = method::<CreatePlaced>(device, 0xe8)(
+        device,
+        heap,
+        offset,
+        &raw const desc,
+        0,
+        core::ptr::null(),
+        &iid::<ID3D12Resource>(),
+        &raw mut out,
+    );
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// A texture in memory a title buffer has opened as a heap is detiled by
+/// the GPU pass, first and after its memory changes.
+#[test]
+fn a_texture_beside_a_buffer_is_detiled_on_the_gpu() {
+    let _serial = serial();
+    let Some(device) = device() else {
+        return;
+    };
+    let heap = crate::xbox::resource::tests::heap_of_two_pages(device);
+    let (made, buffer) = crate::xbox::resource::tests::place(device, heap, 0);
+    assert_eq!(made, S_OK);
+    let title = placed_texture(device, heap, crate::xbox::layout::KIB_64);
+    // SAFETY: a live resource of the test's.
+    let body = unsafe { crate::xbox::resource::resource(title) };
+    let (queue, allocator, list, fence) = crate::xbox::queue::tests::objects(device);
+    // SAFETY: as above.
+    let gpu = unsafe { crate::xbox::queue::body(queue) }.device().gpu();
+    let host = gpu.resources().texture(body.key()).unwrap();
+    let surface = crate::xbox::layout::surface(body.desc()).unwrap();
+    let layout = vi_formats::Layout::new(&surface).unwrap();
+    let pattern: Vec<u8> = (0..WIDTH * HEIGHT * 4)
+        .map(|i| u8::try_from(i * 7 % 251).unwrap())
+        .collect();
+    let tiled = crate::xbox::resource::tests::title_bytes(
+        body.address(),
+        usize::try_from(layout.size()).unwrap(),
+    );
+    layout.tile_surface(tiled, &pattern).unwrap();
+    let before = gpu.detiled_on_gpu();
+    use_once(queue, &host);
+    if gpu.detiled_on_gpu() == before {
+        eprintln!("skipped: no DXC for the detiling pass");
+    } else {
+        assert_eq!(read_back(queue, &host), pattern, "detiled on the GPU");
+        tiled.fill(0);
+        gpu.presented();
+        use_once(queue, &host);
+        assert_eq!(gpu.detiled_on_gpu(), before + 2, "again on the GPU");
+        let zeros = read_back(queue, &host).iter().all(|&b| b == 0);
+        assert!(zeros, "uploaded again");
+    }
+    drop(host);
+    for object in [list, allocator, fence, queue, title, buffer, heap] {
+        release(object, 1);
+    }
+    release(device, 1);
+}

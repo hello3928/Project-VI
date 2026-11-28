@@ -2,8 +2,9 @@
 //! (`docs/architecture.md`, "The central decision"). The title's texture
 //! lives in its own memory in the console's tiled layout, which a PC GPU
 //! cannot sample, so it gets a host texture of the same shape, and its
-//! bytes are detiled into it on the CPU with `vi-formats` (a GPU compute
-//! detile replaces this later).
+//! bytes are detiled into it: by the GPU pass (`crate::detile`, in
+//! `on_gpu`) when its memory lies in a section a title buffer has opened
+//! as a heap, else on the CPU with `vi-formats` through a staging buffer.
 //!
 //! **When it is detiled.** A texture is uploaded before a command uses it
 //! when its title memory may have changed since the last upload: it is
@@ -37,6 +38,8 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DE
 use crate::error::{GpuError, Result};
 use crate::shader::shader_hash;
 use crate::submit::reclaim::Lists;
+
+mod on_gpu;
 
 /// The most subresources an upload covers.
 pub const MAX_SUBRESOURCES: usize = 256;

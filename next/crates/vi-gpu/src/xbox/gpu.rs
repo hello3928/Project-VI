@@ -20,19 +20,22 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use vi_core::RateLimited;
-use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12Device, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12DescriptorHeap, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
+};
 
-use crate::binding::RootSignatures;
 use crate::binding::page_table::PageTable;
 use crate::binding::ring::UserDataRing;
+use crate::binding::{RootSignatures, StageSet};
 use crate::breadcrumbs::ShaderHashes;
 use crate::buffer::{BufferHome, HostBuffer};
 use crate::descriptor::{
     CacheKind, DescriptorCache, MAX_HOST_SAMPLER_SLOTS, SlotCounts, TableMemory,
 };
+use crate::detile::Detiler;
 use crate::device::{Caps, HostDevice};
 use crate::error::Result;
 use crate::section::{SectionBuffer, SectionCounts, SectionHeaps};
@@ -184,6 +187,11 @@ pub(crate) struct Gpu {
     copied: RateLimited,
     /// `PVI_CAPTURE`'s worker (`crate::xbox::capture`).
     capture: Option<capture::Worker>,
+    /// The GPU detiling pass, compiled at its first use (`None`: it
+    /// could not be, and textures are detiled on the CPU).
+    detiler: OnceLock<Option<Detiler>>,
+    /// Textures uploaded by it so far.
+    detiles: AtomicU64,
 }
 
 /// What the binding of draws counts, each logged at most once a second.
@@ -278,6 +286,8 @@ impl Gpu {
                 "a title buffer is not in memory that opens as a heap; it is copied in",
             ),
             capture: capture::Worker::from_env(),
+            detiler: OnceLock::new(),
+            detiles: AtomicU64::new(0),
         })
     }
 
@@ -515,6 +525,65 @@ impl Gpu {
         }
         let lists = users | viewers | self.pool().in_flight();
         self.resources().entomb(Stamp::new(epoch, lists), home);
+    }
+
+    /// Records the upload of `texture` into `list`, the list of the
+    /// recording `stamp` names, by the GPU detiling pass (`crate::detile`)
+    /// from the section its title memory lies in; whether it did (if not,
+    /// the texture is uploaded on the CPU).
+    ///
+    /// Only a section a title buffer has opened already is used, counted
+    /// once more for the upload and released at once after; its placed
+    /// buffer, which keeps the heap and the memory, and the buffer of rows
+    /// are kept until the list has run. A section is not opened for a
+    /// texture alone: memory freed while a heap is open on it is not
+    /// given back (`docs/textures.md`), and a texture's home outlives the
+    /// title's free of its memory.
+    ///
+    /// # Errors
+    /// What the pass's upload fails with.
+    pub(crate) fn upload_on_gpu(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        stamp: Stamp,
+        texture: &HostTexture,
+    ) -> Result<bool> {
+        if !texture.detiles_on_gpu() {
+            return Ok(false);
+        }
+        let detiler = self.detiler.get_or_init(|| {
+            Detiler::new(&self.device)
+                .inspect_err(|error| tracing::warn!(%error, "textures are detiled on the CPU"))
+                .ok()
+        });
+        let Some(detiler) = detiler.as_ref() else {
+            return Ok(false);
+        };
+        let (at, bytes) = texture.title();
+        let Some(section) = self.sections.use_existing(at, bytes) else {
+            return Ok(false);
+        };
+        let restore = Some(self.roots.get(StageSet::Compute));
+        let uploaded = texture.upload_on_gpu(&self.device, list, detiler, &section, restore);
+        let placed = section.resource().clone();
+        self.release_section(&section, stamp.epoch);
+        drop(section);
+        let rows = uploaded?;
+        let done = rows.is_some();
+        if let Some(rows) = rows {
+            self.keep(stamp, rows);
+            self.keep(stamp, placed);
+            if self.detiles.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::info!("a title texture was detiled on the GPU");
+            }
+        }
+        Ok(done)
+    }
+
+    /// Textures uploaded by the GPU detiling pass so far.
+    #[cfg(test)]
+    pub(crate) fn detiled_on_gpu(&self) -> u64 {
+        self.detiles.load(Ordering::Relaxed)
     }
 
     /// One title buffer less uses `buffer`'s mapping; the last one unmaps
