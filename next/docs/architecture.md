@@ -83,6 +83,16 @@ The cost is compile time: tens of minutes for the title's ~26,000 programs on a 
 
 The pipeline is fixed: decode → SSA IR → control-flow structuring (lane masks become per-lane conditions) → resource tracing → HLSL. Each stage is its own module with its own tests, and no file holds more than one stage.
 
+### Ahead of time first, just in time as the fallback
+
+The title's CPU code needs no translation: it is x86-64 and runs natively. Shaders and pipelines do, and a DXC compile plus a pipeline build takes tens of milliseconds, more than a 33 ms frame can spare. So:
+
+1. **Ahead of time** (`translate --cache --pipelines`, before playing): every shader in the title's pack is translated and compiled, and every pipeline whose state is known is built, into the cache and the pipeline library.
+2. **Just in time, never on the render thread**: a shader or pipeline the cache does not have (built by the title at run time, or a render state first seen in the game) is compiled on worker threads. Its draws are skipped until it is ready, a frame or two, and the title never waits for a compile.
+3. **Learning**: every pipeline built in the game is recorded, and the next ahead-of-time build includes it, so later sessions compile almost nothing in the game.
+
+Skipped draws are counted per frame (rate-limited), so a miss shows up in the diagnostics instead of as a stutter.
+
 ### Console APIs: one module per API family, each with its contract
 
 `vi-hle` implements the console's system APIs (kernel, memory, threads, files, time, audio, input, the GDK runtime). Every exported function is listed in one table with its module and its status (implemented, host pass-through, stub). Each module starts with the contract it implements, in its own words, and says what is unknown and what it does then.
