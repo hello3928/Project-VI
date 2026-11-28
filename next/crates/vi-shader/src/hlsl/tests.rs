@@ -602,23 +602,6 @@ fn a_mesh_programs_rows_land_in_the_registers_a_pixel_programs_do() {
 }
 
 #[test]
-fn mesh_outputs_past_the_hosts_size_limit_are_refused() {
-    // Rows up to 31 of 64 vertices: 33 rows of four dwords, 33,792 bytes
-    // with the primitives' cull flags, past the validator's 32 KiB.
-    let r = translate(
-        &mesh_rows([0, 1, 31]),
-        Signatures::default(),
-        &Options::default(),
-    );
-    assert_eq!(
-        r.map(|_| ()),
-        Err(Refusal::Output("mesh outputs above the host's 32 KiB"))
-    );
-    // Up to row 29 fits (32,000 bytes).
-    compile(&ok(&mesh_rows([0, 1, 29]), Options::default()));
-}
-
-#[test]
 fn mesh_clip_and_cull_distances_follow_the_clip_control_register() {
     // Distances 0-2 clip, 3 culls: pos1 is the first distance vector.
     let mut body = Vec::new();

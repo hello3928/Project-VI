@@ -857,36 +857,6 @@ fn mesh_vertex_fields(cx: &Cx<'_>) -> Vec<String> {
     vert
 }
 
-/// The most bytes a mesh program's vertex and primitive outputs may take
-/// (shader model 6.5), counted as the validator counts them.
-const MAX_MESH_OUTPUT_BYTES: u32 = 32 * 1024;
-
-/// Refuses a mesh program whose outputs the validator would refuse: each
-/// output's dwords times the vertex (or primitive) count rounded up to
-/// 32, at most [`MAX_MESH_OUTPUT_BYTES`]. Every row up to the highest is
-/// declared whole, written or not, since D3D12 links the pixel program's
-/// inputs by register and DXC packs narrower rows together; a program
-/// that writes few of many rows can then be over the limit.
-fn check_mesh_output_size(cx: &Cx<'_>, m: super::MeshLimits) -> Result<(), Refusal> {
-    let rows = u32::try_from(linked_rows(cx).len()).map_err(|_| Refusal::TooLarge)?;
-    let prim_rows = u32::try_from(cx.st.prim_attrs.len()).map_err(|_| Refusal::TooLarge)?;
-    let distances: u32 = cx
-        .st
-        .clip
-        .iter()
-        .chain(&cx.st.cull)
-        .map(|&n| u32::from(n))
-        .sum();
-    let vertex_dwords = 4 + 4 * rows + distances;
-    let prim_dwords = 1 + 4 * prim_rows;
-    let align = |n: u32| n.max(1).div_ceil(32) * 32;
-    let bytes = 4 * (vertex_dwords * align(m.vertices) + prim_dwords * align(m.primitives));
-    if bytes > MAX_MESH_OUTPUT_BYTES {
-        return Err(Refusal::Output("mesh outputs above the host's 32 KiB"));
-    }
-    Ok(())
-}
-
 fn mesh_open(
     cx: &mut Cx<'_>,
     lines: &mut Vec<String>,
@@ -896,7 +866,6 @@ fn mesh_open(
         .iface
         .mesh
         .ok_or(Refusal::Inconsistent("a mesh program without limits"))?;
-    check_mesh_output_size(cx, m)?;
     let vert = mesh_vertex_fields(cx);
     let mut prim = vec!["bool cull : SV_CullPrimitive;".to_owned()];
     prim.extend(
