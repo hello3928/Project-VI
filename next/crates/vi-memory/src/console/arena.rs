@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use crate::console::gaps::Gap;
 use crate::console::sections::Sections;
 use crate::console::{MAX_RESERVATIONS, Reservation};
 use crate::error::{MemoryError, Result};
@@ -160,10 +161,15 @@ impl Arena {
                 return Ok(());
             };
             let section = sections.get(view.section).map(Arc::clone);
+            // The parts of a view reaching outside the range show nothing
+            // until they are mapped again (`gaps`).
+            let outside = view.at.get() < at.get() || view.at.get() + view.len > at.get() + len;
+            let gap = outside.then(|| Gap::open(view.at, view.len));
             self.space.unmap(view.at)?;
             if let Some(section) = section {
                 self.map_outside(sections, &section, view, at, len)?;
             }
+            drop(gap);
             sections.remove_mapped(view.section, view.len);
         }
         debug_assert!(

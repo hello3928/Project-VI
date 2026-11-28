@@ -388,3 +388,30 @@ fn page_writes_past_the_pages_or_to_unknown_numbers_are_refused() {
     drop(one);
     assert_empty(&memory);
 }
+
+#[test]
+fn a_fault_in_a_cut_is_retried_where_memory_stays_and_passed_on_where_it_went() {
+    // Alone: other tests' gaps would push this one out of the ring.
+    let _alone = ARENAS.write().unwrap_or_else(PoisonError::into_inner);
+    let mut memory = ConsoleMemory::new(SMALL).unwrap();
+    let at = memory
+        .allocate(3 * PAGE_SIZE, 0, Placement::Anywhere, 0)
+        .unwrap();
+    // One view cut in its middle: a gap over all of it.
+    memory.unmap(page(at, 1), PAGE_SIZE).unwrap();
+    let retried = retried_faults();
+    assert!(gaps::should_retry(at.get(), true), "an end that stays");
+    assert!(
+        gaps::should_retry(page(at, 2).get() + 8, false),
+        "the other end"
+    );
+    assert!(
+        !gaps::should_retry(page(at, 1).get(), true),
+        "the unmapped middle"
+    );
+    assert_eq!(retried_faults(), retried + 2);
+    assert!(memory.stats().retried_faults >= retried + 2);
+    memory.release(at).unwrap();
+    assert!(!gaps::should_retry(at.get(), false), "released");
+    assert_empty(&memory);
+}

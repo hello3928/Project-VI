@@ -561,20 +561,30 @@ mod tests {
 
     #[test]
     fn the_loader_lock_is_taken_again_by_its_owner_and_waited_for_by_others() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let lock = LoaderLock::default();
         let outer = lock.enter().unwrap();
         let inner = lock.enter().unwrap();
+        // Set just before the owner's last release: a thread that gets the
+        // lock sees it set unless it got the lock while it was held. This
+        // does not depend on when the other thread starts running.
+        let released = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let other = scope.spawn(|| {
-                let start = Instant::now();
-                let held = lock.enter().map(|_| start.elapsed());
-                held.unwrap()
+                let held = lock.enter().unwrap();
+                let saw = released.load(Ordering::SeqCst);
+                drop(held);
+                saw
             });
             std::thread::sleep(Duration::from_millis(50));
             drop(inner);
             std::thread::sleep(Duration::from_millis(20));
+            released.store(true, Ordering::SeqCst);
             drop(outer);
-            assert!(other.join().unwrap() >= Duration::from_millis(60));
+            assert!(
+                other.join().unwrap(),
+                "the other thread got the lock while its owner held it"
+            );
         });
         assert_eq!(lock.owner.lock().unwrap().1, 0);
     }
