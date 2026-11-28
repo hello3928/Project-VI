@@ -1,6 +1,6 @@
 //! A title thread keeps using its pages while another thread changes the
-//! mappings next to them, or maps the same pages over them again: on the
-//! console that thread never notices. Here the change briefly leaves those
+//! mappings next to them (unmapping them, mapping other pages there, or
+//! the same pages again): on the console that thread never notices. Here the change briefly leaves those
 //! addresses empty, and the fault handler of `vi_memory::console` waits
 //! the gap out, so the user's accesses succeed.
 //!
@@ -19,13 +19,17 @@ const PAGES: usize = 16;
 const USED: usize = 12;
 /// The page whose mapping the changer cuts out of the view.
 const CUT: usize = 2;
+/// The page beside the one the writer uses, replaced in turn.
+const BESIDE: usize = USED + 1;
+/// Pages mapped in place of `CUT` and `BESIDE` for a moment.
+const SPARE: usize = 2;
 /// Rounds of changes.
 const ROUNDS: usize = 1_000;
 
 const LIMITS: Limits = Limits {
     high_bytes: 64 << 20,
     low_bytes: 64 << 20,
-    physical_pages: PAGES,
+    physical_pages: PAGES + SPARE,
 };
 
 #[test]
@@ -33,6 +37,8 @@ fn a_thread_using_its_pages_never_sees_them_go_while_the_pages_around_them_are_r
     let mut memory = ConsoleMemory::new(LIMITS).unwrap();
     let mut pages = [PageNumber::new(0); PAGES];
     memory.allocate_pages(&mut pages).unwrap();
+    let mut spare = [PageNumber::new(0); SPARE];
+    memory.allocate_pages(&mut spare).unwrap();
     let len = PAGES as u64 * PAGE_SIZE;
     let at = memory
         .reserve(None, len, 0, Placement::Anywhere, 0)
@@ -40,6 +46,7 @@ fn a_thread_using_its_pages_never_sees_them_go_while_the_pages_around_them_are_r
     memory.map_pages(at, &pages).unwrap();
     let used = usize::try_from(at.get() + USED as u64 * PAGE_SIZE).unwrap();
     let cut = TitleAddress::new(at.get() + CUT as u64 * PAGE_SIZE);
+    let beside = TitleAddress::new(at.get() + BESIDE as u64 * PAGE_SIZE);
     let (stop, writes) = (AtomicBool::new(false), AtomicU64::new(0));
     let start = Barrier::new(2);
     std::thread::scope(|scope| {
@@ -61,6 +68,13 @@ fn a_thread_using_its_pages_never_sees_them_go_while_the_pages_around_them_are_r
             memory.map_pages(at, &pages).unwrap();
             // One page of it again: the view is cut around it.
             memory.map_pages(cut, &pages[CUT..=CUT]).unwrap();
+            // One page unmapped, another mapped there, then its own again.
+            memory.unmap(cut, PAGE_SIZE).unwrap();
+            memory.map_pages(cut, &spare[..1]).unwrap();
+            memory.map_pages(cut, &pages[CUT..=CUT]).unwrap();
+            // The page beside the writer's replaced, and put back.
+            memory.map_pages(beside, &spare[1..]).unwrap();
+            memory.map_pages(beside, &pages[BESIDE..=BESIDE]).unwrap();
         }
         stop.store(true, Ordering::Relaxed);
     });
@@ -72,4 +86,5 @@ fn a_thread_using_its_pages_never_sees_them_go_while_the_pages_around_them_are_r
     assert_ne!(u64::from_le_bytes(out), 0, "the writes landed in the page");
     memory.release(at).unwrap();
     memory.free_pages(&pages).unwrap();
+    memory.free_pages(&spare).unwrap();
 }
