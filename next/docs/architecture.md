@@ -106,7 +106,7 @@ Skipped draws are counted per frame (rate-limited), so a miss shows up in the di
 
 ### Threads and locks
 
-Title threads are host threads, as now. Our own work runs on a fixed set of threads: one submission thread, a worker pool for shader compiles and texture detiling, and a file I/O pool for DirectStorage. Nothing of ours is called from a fault handler, and no lock is held across a system call. Data that many threads read and few write is copied on write, not locked.
+Title threads are host threads, as now. Our own work runs on a fixed set of threads: one submission thread, a worker pool for shader compiles and texture detiling, and a file I/O pool for DirectStorage. Nothing of ours is called from a fault handler, with one exception for now: Windows cannot cut a mapped view in place, so a remap inside a view unmaps it and maps the parts that stay back, and a title thread touching those parts in between faults. A vectored handler in `vi-memory` (`console::gaps`) waits out such a fault and retries it; it takes no lock, allocates nothing, and passes on every fault outside a recorded gap. Remaps that never leave a gap replace it once they are measured. No lock is held across a system call. Data that many threads read and few write is copied on write, not locked.
 
 ### Errors, logs and limits
 
