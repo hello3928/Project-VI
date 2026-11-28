@@ -1,0 +1,290 @@
+//! The state the exports share: the title's handle table, its virtual
+//! drives, the hooks other crates install, and the shutdown signal.
+//!
+//! The process has one [`Runtime`], made on first use ([`runtime`]); it is
+//! the crate's only global. Every export reads it and passes it on, and
+//! everything below the exports takes a `&Runtime`, so tests make their own
+//! and count what they open without seeing other tests' handles.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+
+use vi_core::RateLimited;
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+
+use crate::error::HleError;
+use crate::files::crt::Crt;
+use crate::files::drives::DriveMap;
+use crate::handles::{HandleTable, MAX_TITLE_HANDLES, TitleHandle};
+use crate::objects::{KernelObject, Kinds, ObjectKind};
+use crate::threads::{CoreMap, TitleThreads};
+
+/// Called with a title buffer's address and length before the host writes
+/// into it on the title's behalf (a file read), so memory the GPU caches
+/// (textures) can be marked as changed.
+pub type WriteObserver = fn(address: usize, len: usize);
+
+/// A hook was installed a second time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the {0} hook is already installed")]
+pub struct AlreadyInstalled(pub &'static str);
+
+/// How full the handle table is, for the diagnostics line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    /// Title handles open now.
+    pub open_handles: usize,
+    /// The most open at once.
+    pub peak_handles: usize,
+    /// The ceiling.
+    pub max_handles: usize,
+}
+
+/// A title handle could not be made because the table is full.
+static TABLE_FULL: RateLimited =
+    RateLimited::new("the title handle table is full; a create failed");
+
+/// The state the exports share.
+#[derive(Debug)]
+pub struct Runtime {
+    handles: HandleTable<KernelObject>,
+    drives: RwLock<Arc<DriveMap>>,
+    title_threads: OnceLock<Arc<dyn TitleThreads>>,
+    write_observer: OnceLock<WriteObserver>,
+    shutdown: AtomicBool,
+    cores: CoreMap,
+    crt: OnceLock<Option<Crt>>,
+}
+
+/// The process's runtime, made on first use with no drives mounted.
+pub fn runtime() -> &'static Runtime {
+    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(Runtime::new)
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Runtime {
+    /// A runtime with [`MAX_TITLE_HANDLES`] handle slots and no drives.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_handle_capacity(MAX_TITLE_HANDLES)
+    }
+
+    /// A runtime with `capacity` handle slots (at most
+    /// [`MAX_TITLE_HANDLES`]) and no drives.
+    #[must_use]
+    pub fn with_handle_capacity(capacity: usize) -> Self {
+        Self {
+            handles: HandleTable::with_capacity(capacity),
+            drives: RwLock::new(Arc::new(DriveMap::empty())),
+            title_threads: OnceLock::new(),
+            write_observer: OnceLock::new(),
+            shutdown: AtomicBool::new(false),
+            cores: CoreMap::for_host(),
+            crt: OnceLock::new(),
+        }
+    }
+
+    /// Replaces the virtual drives; calls already translating a path finish
+    /// with the old ones.
+    pub fn set_drives(&self, drives: DriveMap) {
+        let mut current = self.drives.write().unwrap_or_else(PoisonError::into_inner);
+        *current = Arc::new(drives);
+    }
+
+    /// The virtual drives now.
+    #[must_use]
+    pub fn drives(&self) -> Arc<DriveMap> {
+        let current = self.drives.read().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&current)
+    }
+
+    /// Installs what every title thread created from now on runs around
+    /// the title's code (its static TLS, through [`crate::AttachImages`]).
+    ///
+    /// # Errors
+    ///
+    /// [`AlreadyInstalled`] on a second call; the first stays.
+    pub fn set_title_threads(&self, setup: Arc<dyn TitleThreads>) -> Result<(), AlreadyInstalled> {
+        self.title_threads
+            .set(setup)
+            .map_err(|_| AlreadyInstalled("title thread"))
+    }
+
+    /// The title thread setup, if installed.
+    #[must_use]
+    pub fn title_threads(&self) -> Option<Arc<dyn TitleThreads>> {
+        self.title_threads.get().cloned()
+    }
+
+    /// Installs the observer of host writes into title memory.
+    ///
+    /// # Errors
+    ///
+    /// [`AlreadyInstalled`] on a second call; the first observer stays.
+    pub fn set_write_observer(&self, observer: WriteObserver) -> Result<(), AlreadyInstalled> {
+        self.write_observer
+            .set(observer)
+            .map_err(|_| AlreadyInstalled("write observer"))
+    }
+
+    /// Tells the observer, if any, that the host is about to write `len`
+    /// bytes at `address` for the title.
+    pub(crate) fn will_write(&self, address: usize, len: usize) {
+        if let Some(observer) = self.write_observer.get() {
+            observer(address, len);
+        }
+    }
+
+    /// Ends every title wait in progress or to come with
+    /// `ERROR_SHUTDOWN_IN_PROGRESS`.
+    pub fn shut_down(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
+    /// Whether [`Runtime::shut_down`] was called.
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    /// The map from console processors to host processors.
+    #[must_use]
+    pub const fn cores(&self) -> &CoreMap {
+        &self.cores
+    }
+
+    /// The handle table's counters.
+    #[must_use]
+    pub fn stats(&self) -> Stats {
+        Stats {
+            open_handles: self.handles.open_count(),
+            peak_handles: self.handles.peak(),
+            max_handles: self.handles.capacity(),
+        }
+    }
+
+    /// The handle table.
+    pub(crate) const fn handles(&self) -> &HandleTable<KernelObject> {
+        &self.handles
+    }
+
+    /// The host C runtime's functions, resolved on first use.
+    pub(crate) fn crt(&self) -> Option<&Crt> {
+        self.crt.get_or_init(Crt::resolve).as_ref()
+    }
+
+    /// Gives `object` a title handle. On failure the object, and the host
+    /// handle it owns, is released.
+    pub(crate) fn adopt(&self, object: KernelObject) -> Result<HANDLE, HleError> {
+        match self.handles.insert(object) {
+            Ok(handle) => Ok(handle.raw() as HANDLE),
+            Err(error) => {
+                TABLE_FULL.hit();
+                Err(error.into())
+            }
+        }
+    }
+
+    /// The host handle `handle` stands for: a title handle of one of
+    /// `kinds`, or a host value, passed through.
+    pub(crate) fn host_ref(&self, handle: HANDLE, kinds: Kinds) -> Result<HostRef, HleError> {
+        let Some(title) = TitleHandle::from_raw(handle as usize) else {
+            return Ok(HostRef::Host(handle));
+        };
+        let object = self.handles.get(title)?;
+        if !kinds.contains(object.kind()) {
+            return Err(HleError::WrongKind {
+                found: object.kind(),
+            });
+        }
+        Ok(HostRef::Title(object))
+    }
+
+    /// Calls `call` with the host handle `handle` stands for, kept alive for
+    /// the call; `failure`, with the error as the last error, if `handle`
+    /// is a title handle that is stale or not one of `kinds`.
+    pub(crate) fn with_host<R>(
+        &self,
+        handle: HANDLE,
+        kinds: Kinds,
+        failure: R,
+        call: impl FnOnce(HANDLE) -> R,
+    ) -> R {
+        match self.host_ref(handle, kinds) {
+            Ok(host) => call(host.raw()),
+            Err(error) => crate::boundary::fail(error.win32(), failure),
+        }
+    }
+
+    /// Gives the host handle `raw`, just made by a create call, a title
+    /// handle of `kind`, keeping the create call's last error
+    /// (`ERROR_ALREADY_EXISTS` for a named object that existed). A null or
+    /// `INVALID_HANDLE_VALUE` `raw` (the create failed) is returned as is.
+    pub(crate) fn adopt_created(&self, kind: ObjectKind, raw: HANDLE) -> HANDLE {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return raw;
+        }
+        let created = crate::boundary::last_error();
+        // SAFETY: a handle the host just made for this call, owned by no one
+        // else.
+        let object = unsafe { KernelObject::adopt(kind, raw) };
+        match self.adopt(object) {
+            Ok(handle) => {
+                crate::boundary::set_last_error(created);
+                handle
+            }
+            Err(error) => {
+                let failed = if kind == ObjectKind::File {
+                    INVALID_HANDLE_VALUE
+                } else {
+                    std::ptr::null_mut()
+                };
+                crate::boundary::fail(error.win32(), failed)
+            }
+        }
+    }
+
+    /// Closes title handle `title` if it is one of `kinds`; the host object
+    /// is released when no call in progress still uses it.
+    pub(crate) fn close(&self, title: TitleHandle, kinds: Kinds) -> Result<(), HleError> {
+        let mut found = None;
+        let closed = self.handles.close_if(title, |object| {
+            found = Some(object.kind());
+            kinds.contains(object.kind())
+        })?;
+        match (closed, found) {
+            (Some(object), _) => {
+                drop(object);
+                Ok(())
+            }
+            (None, Some(found)) => Err(HleError::WrongKind { found }),
+            (None, None) => Err(HleError::InvalidParameter),
+        }
+    }
+}
+
+/// A host handle for the length of one call: either a title object, kept
+/// alive by the reference, or a host value passed through.
+#[derive(Debug)]
+pub(crate) enum HostRef {
+    /// A title handle's object.
+    Title(Arc<KernelObject>),
+    /// A value that is not a title handle, for the host to judge.
+    Host(HANDLE),
+}
+
+impl HostRef {
+    /// The host handle.
+    pub(crate) fn raw(&self) -> HANDLE {
+        match self {
+            Self::Title(object) => object.raw(),
+            Self::Host(raw) => *raw,
+        }
+    }
+}

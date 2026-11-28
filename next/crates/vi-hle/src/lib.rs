@@ -1,2 +1,59 @@
 //! The console's system APIs (kernel, memory, threads, files, time, audio,
 //! input, the GDK runtime), one module per API family.
+//!
+//! The title's code calls these through its import table. Every function
+//! this crate provides is in one sorted static table ([`registry`]) with
+//! its status (implemented, host pass-through, stub);
+//! [`resolve`] binds an import against it and, for DLLs the
+//! [`HostPolicy`] allows, against the host. [`HleResolver`] is that lookup
+//! as `vi-image`'s import resolver.
+//!
+//! * [`time`]: the performance counter, tick counts and the clock.
+//! * [`sync`]: events, semaphores, mutexes, waits, closing handles.
+//! * [`threads`]: title threads, their priority and affinity, and the
+//!   [`TitleThreads`] extension point through which `vi-image` sets up
+//!   each title thread's TLS.
+//! * [`files`]: virtual drives, file handles, the C runtime's file calls.
+//! * [`memory`]: the seam with `vi-memory`, which owns title memory.
+//!
+//! Objects the title holds handles to live in a bounded, generation-checked
+//! table ([`handles`]) owned by the process's [`Runtime`], its only global.
+//! Every export runs behind a panic guard ([`boundary`]): nothing unwinds
+//! into title code.
+
+mod binding;
+mod boundary;
+pub mod error;
+pub mod files;
+pub mod handles;
+mod host;
+pub mod memory;
+pub mod objects;
+pub mod registry;
+pub mod runtime;
+pub mod sync;
+mod table;
+pub mod threads;
+pub mod time;
+
+pub use binding::HleResolver;
+pub use error::HleError;
+pub use files::drives::{Access, DriveError, DriveMap};
+pub use handles::{HandleError, HandleTable, MAX_TITLE_HANDLES, TitleHandle};
+pub use host::HostPolicy;
+pub use registry::{
+    Class, Export, Group, Resolution, Status, Symbol, TABLE, resolve, resolve_with,
+};
+pub use runtime::{AlreadyInstalled, Runtime, Stats, WriteObserver, runtime};
+pub use threads::{AttachImages, CoreMap, TitleThreads};
+
+/// Mounts the title's virtual drives ([`DriveMap::for_title`]) in the
+/// process's runtime.
+///
+/// # Errors
+///
+/// As [`DriveMap::for_title`]; the drives are unchanged.
+pub fn install_drives(config: &vi_core::Config, title_folder: &str) -> Result<(), DriveError> {
+    runtime().set_drives(DriveMap::for_title(config, title_folder)?);
+    Ok(())
+}
