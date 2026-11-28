@@ -20,7 +20,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use vi_core::RateLimited;
 use windows::Win32::Graphics::Direct3D12::{
@@ -70,6 +70,10 @@ pub(crate) const HASH_BUDGET: u64 = 32 << 20;
 
 /// The most staging buffers waiting for the GPU.
 pub(crate) const MAX_KEPT: usize = 4_096;
+
+/// The most copied buffers whose homes one look at the resource table
+/// takes for a copy in.
+const COPY_BATCH: usize = 64;
 
 /// What the device's host state holds, for the diagnostics line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,6 +201,11 @@ pub(crate) struct Gpu {
     detiler: OnceLock<Option<Detiler>>,
     /// Textures uploaded by it so far.
     detiles: AtomicU64,
+    /// Held shared while copied buffers' bytes are copied in, which is
+    /// done with the resource table's lock let go; taken whole before
+    /// title memory is freed ([`Gpu::free_title_memory`]), so no copy
+    /// reads memory freed under it.
+    copying: RwLock<()>,
 }
 
 /// What the binding of draws counts, each logged at most once a second.
@@ -294,6 +303,7 @@ impl Gpu {
             capture: capture::Worker::from_env(),
             detiler: OnceLock::new(),
             detiles: AtomicU64::new(0),
+            copying: RwLock::new(()),
         })
     }
 
@@ -624,6 +634,9 @@ impl Gpu {
     /// buffer's home keeps its mapping's heap open for the GPU after the
     /// title lets go of it.
     pub(crate) fn free_title_memory(&self, memory: crate::xbox::hle::TitleAllocation) {
+        // Copies in under way end first; later ones no longer find the
+        // released resource in the table.
+        drop(self.copying.write().unwrap_or_else(PoisonError::into_inner));
         let (at, bytes) = (memory.address(), memory.bytes());
         self.sections.free_when_closed(at, bytes, Box::new(memory));
     }
@@ -747,12 +760,27 @@ impl Gpu {
     }
 
     /// Copies the title's bytes of `keys` into their homes, for those that
-    /// are copies, before a submission that reads them.
+    /// are copies, before a submission that reads them. The homes are
+    /// taken from the resource table [`COPY_BATCH`] at a time and copied
+    /// with its lock let go, so the lists being recorded meanwhile do not
+    /// wait for the copy.
     pub(crate) fn copy_in(&self, keys: &[ResourceKey]) {
         let _timed = crate::timing::COPY_IN.start();
-        let resources = self.resources();
-        for &key in keys {
-            resources.copy_in(key);
+        let _copying = self.copying.read().unwrap_or_else(PoisonError::into_inner);
+        for batch in keys.chunks(COPY_BATCH) {
+            let mut homes: [Option<Arc<HostBuffer>>; COPY_BATCH] = [const { None }; COPY_BATCH];
+            {
+                let resources = self.resources();
+                for (home, &key) in homes.iter_mut().zip(batch) {
+                    *home = resources.copied_home(key);
+                }
+            }
+            for home in homes.iter().flatten() {
+                // SAFETY: the resource was live in the table just now, and
+                // its title memory is freed only once `copying` is taken
+                // whole (`free_title_memory`), which this hold keeps out.
+                let _ = unsafe { home.copy_in(0, home.bytes()) };
+            }
         }
     }
 
