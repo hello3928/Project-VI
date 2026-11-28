@@ -1,9 +1,9 @@
 //! A title thread keeps using its pages while another thread changes the
-//! mappings next to them (unmapping them, mapping other pages there, or
-//! the same pages again): on the console that thread never notices. Here
-//! every physical page is a view of its own, so none of these changes
-//! touches the writer's page, and no fault handler is registered to hide
-//! it if one did.
+//! mappings next to them (unmapping them one at a time or a run at once,
+//! mapping other pages there, or the same pages again): on the console
+//! that thread never notices. Here every physical page is a view of its
+//! own, so none of these changes touches the writer's page, and no fault
+//! handler is registered to hide it if one did.
 //!
 //! This test is its own process: a fault of the writer's ends the
 //! process, and with it the test.
@@ -79,6 +79,10 @@ fn a_thread_using_its_pages_never_sees_them_go_while_the_pages_around_them_are_r
             // The page beside the writer's replaced, and put back.
             memory.map_pages(beside, &spare[1..]).unwrap();
             memory.map_pages(beside, &pages[BESIDE..=BESIDE]).unwrap();
+            // The pages up to the writer's unmapped in one call, their
+            // placeholders joined next to its view, and mapped again.
+            memory.unmap(at, USED as u64 * PAGE_SIZE).unwrap();
+            memory.map_pages(at, &pages[..USED]).unwrap();
         }
         stop.store(true, Ordering::Relaxed);
     });

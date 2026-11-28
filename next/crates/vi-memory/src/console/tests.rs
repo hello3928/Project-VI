@@ -289,6 +289,33 @@ fn mapping_pages_replaces_what_the_range_showed() {
 }
 
 #[test]
+fn unmapped_pages_leave_one_placeholder_per_run_and_a_replaced_page_its_own() {
+    let (mut memory, _arenas) = memory();
+    let regions = |memory: &ConsoleMemory| memory.high.space().region_count();
+    let empty = regions(&memory);
+    let numbers = pages(&mut memory, 7);
+    let at = reserve(&mut memory, 6);
+    assert_eq!(at, memory.high.space().base(), "the arena's first range");
+    memory.map_pages(at, &numbers[..6]).unwrap();
+    // Six page views and the rest of the arena.
+    assert_eq!(regions(&memory), 7);
+    memory.map_pages(page(at, 2), &numbers[6..]).unwrap();
+    assert_eq!(regions(&memory), 7, "the new page took the old one's place");
+    memory.unmap(page(at, 1), 4 * PAGE_SIZE).unwrap();
+    assert_eq!(
+        regions(&memory),
+        4,
+        "a view, one placeholder, a view, the rest"
+    );
+    assert_eq!((byte_at(&memory, at), memory.stats().views), (0, 2));
+    memory.unmap(at, 6 * PAGE_SIZE).unwrap();
+    assert_eq!(regions(&memory), empty);
+    memory.release(at).unwrap();
+    memory.free_pages(&numbers).unwrap();
+    assert_empty(&memory);
+}
+
+#[test]
 fn a_decommit_unmaps_only_the_whole_pages_in_its_range() {
     let (mut memory, _arenas) = memory();
     let at = memory
