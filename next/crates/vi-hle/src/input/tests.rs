@@ -1,4 +1,5 @@
 use std::sync::Mutex as StdMutex;
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 use super::objects::{GameInput, INPUTS, READINGS, Reading, slots::method};
 use super::*;
@@ -37,7 +38,21 @@ impl InputSource for FakeSource {
     }
 }
 
-fn hub() -> (Arc<InputHub>, FakeSource) {
+/// Tests that make hubs hold this for reading; the tests that count live
+/// readings or input objects hold it for writing, so no other test's hub
+/// is made or dropped while they count.
+static CENSUS: RwLock<()> = RwLock::new(());
+
+/// A hub and its fake host, with the census held for reading. The guard
+/// comes first so that it drops last, after the hub.
+fn hub() -> (RwLockReadGuard<'static, ()>, Arc<InputHub>, FakeSource) {
+    let census = CENSUS.read().unwrap_or_else(PoisonError::into_inner);
+    let (hub, fake) = new_hub();
+    (census, hub, fake)
+}
+
+/// A hub and its fake host, for a test that holds the census itself.
+fn new_hub() -> (Arc<InputHub>, FakeSource) {
     let fake = FakeSource::default();
     let hub = Arc::new(InputHub::new(Box::new(fake.clone())));
     hub.poll();
@@ -114,7 +129,7 @@ fn pad(buttons: u32, left_x: f32) -> Option<PadState> {
 fn pads_connect_report_and_disconnect() {
     let _serial = SERIAL.lock().unwrap();
     LOG.lock().unwrap().clear();
-    let (hub, fake) = hub();
+    let (_census, hub, fake) = hub();
     register(&hub, KIND_GAMEPAD, 2);
     assert_eq!(log(), [(KEY_PAD, 3, 0)]);
     fake.0.lock().unwrap().pads[1] = pad(buttons::A, 0.5);
@@ -154,7 +169,7 @@ fn pads_connect_report_and_disconnect() {
 
 #[test]
 fn keys_feed_the_keyboard_and_the_key_pad() {
-    let (hub, fake) = hub();
+    let (_census, hub, fake) = hub();
     fake.0.lock().unwrap().keys = vec![b'W', 0x0D, b'L', b'C'];
     hub.poll();
     let keys = held(hub.current(KIND_KEYBOARD, None)).unwrap();
@@ -182,7 +197,7 @@ fn keys_feed_the_keyboard_and_the_key_pad() {
 
 #[test]
 fn an_idle_receiver_is_not_a_pad_until_it_reports_input() {
-    let (hub, fake) = hub();
+    let (_census, hub, fake) = hub();
     fake.0.lock().unwrap().pads[0] = Some(PadState::default());
     hub.poll();
     assert_eq!(hub.status(0), 0);
@@ -200,7 +215,7 @@ fn an_idle_receiver_is_not_a_pad_until_it_reports_input() {
 
 #[test]
 fn readings_are_walked_across_devices_in_time_order() {
-    let (hub, fake) = hub();
+    let (_census, hub, fake) = hub();
     let key_pad = held(hub.current(KIND_GAMEPAD, Some(KEY_PAD))).unwrap();
     let no_keys = held(hub.current(KIND_KEYBOARD, Some(KEYBOARD))).unwrap();
     std::thread::sleep(Duration::from_millis(2));
@@ -229,7 +244,7 @@ fn readings_are_walked_across_devices_in_time_order() {
 
 #[test]
 fn history_is_bounded_and_old_references_are_refused() {
-    let (hub, fake) = hub();
+    let (_census, hub, fake) = hub();
     fake.0.lock().unwrap().pads[0] = pad(1, 0.0);
     hub.poll();
     let oldest = held(hub.current(KIND_GAMEPAD, Some(0))).unwrap();
@@ -249,7 +264,7 @@ fn history_is_bounded_and_old_references_are_refused() {
 fn asynchronous_enumeration_waits_for_a_poll_and_unregistering_stops_callbacks() {
     let _serial = SERIAL.lock().unwrap();
     LOG.lock().unwrap().clear();
-    let (hub, fake) = hub();
+    let (_census, hub, fake) = hub();
     let token = register(&hub, KIND_GAMEPAD, ASYNC_ENUMERATION);
     assert!(log().is_empty());
     hub.poll();
@@ -262,7 +277,7 @@ fn asynchronous_enumeration_waits_for_a_poll_and_unregistering_stops_callbacks()
 
 #[test]
 fn rumble_reaches_xinput_pads_only() {
-    let (hub, fake) = hub();
+    let (_census, hub, fake) = hub();
     hub.rumble(2, [0.5, 1.0, 1.0, 1.0]);
     hub.rumble(KEY_PAD, [1.0; 4]);
     hub.rumble(2, [0.0; 4]);
@@ -274,9 +289,10 @@ fn rumble_reaches_xinput_pads_only() {
 
 #[test]
 fn readings_are_released_with_the_hub() {
+    let _census = CENSUS.write().unwrap_or_else(PoisonError::into_inner);
     let before = READINGS.alive();
     {
-        let (hub, fake) = hub();
+        let (hub, fake) = new_hub();
         fake.0.lock().unwrap().keys = vec![b'A'];
         hub.poll();
         assert!(READINGS.alive() >= before + 3);
@@ -296,7 +312,8 @@ fn the_game_input_object_hands_out_readings_through_its_methods() {
     type Release = unsafe extern "system" fn(*mut GameInput) -> u32;
     type Pad = unsafe extern "system" fn(*const Reading, *mut PadState) -> u8;
     type ReadingRelease = unsafe extern "system" fn(*mut Reading) -> u32;
-    let (hub, _fake) = hub();
+    let _census = CENSUS.write().unwrap_or_else(PoisonError::into_inner);
+    let (hub, _fake) = new_hub();
     let before = INPUTS.alive();
     let object = GameInput::create(Arc::clone(&hub));
     assert_eq!(INPUTS.alive(), before + 1);
@@ -330,7 +347,7 @@ fn devices_are_found_by_id() {
         *const [u8; 32],
         *mut *const objects::Device,
     ) -> HRESULT;
-    let (hub, _fake) = hub();
+    let (_census, hub, _fake) = hub();
     let object = GameInput::create(hub);
     let find: Find = method::<_, 22>(object.cast(), 16);
     let mut id = [0_u8; 32];
