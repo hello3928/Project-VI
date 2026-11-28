@@ -1,0 +1,604 @@
+//! Synthetic programs run on the GPU ([`super::gpu_host`]) and compared
+//! with a CPU model of what the console computes: float edge cases
+//! (legacy multiplies, NaN in min/max, saturating conversions, rounding),
+//! integer bit operations, lane exchanges on a 32-lane wave, EXEC-masked
+//! branches and loops, and group-shared memory.
+//!
+//! Each program loads a, b, c per lane from title memory (offsets 0, 256,
+//! 512), starts v5 at c, runs its body and stores v5 at 768.
+
+use super::gpu_host::{TITLE_BASE, TITLE_BYTES, host};
+use super::tests::{
+    DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, compile, compute, ds, lanes_program, ok,
+    vop1_dpp,
+};
+use super::{HostWave, Options};
+use crate::asm::{self, Asm, EXEC, LITERAL, VCC, int, op, v};
+use crate::isa::WaveSize;
+
+const LANES: usize = 64;
+
+/// What the console computes for one lane from (a, b, c, lane); `None`
+/// where the result is not checked.
+type Model = fn(u32, u32, u32, usize) -> Option<u32>;
+
+fn floats() -> Vec<u32> {
+    let base: [f32; 32] = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        1.5,
+        2.5,
+        -2.5,
+        3.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        1e30,
+        -1e30,
+        3e9,
+        -3e9,
+        5e9,
+        -5e9,
+        123.456,
+        -0.75,
+        65504.0,
+        1e-30,
+        7.0,
+        0.1,
+        2_147_483_648.0,
+        -2_147_483_904.0,
+        4_294_967_296.0,
+        1e10,
+        -1e-3,
+        0.999_999_9,
+        -7.5,
+        1024.5,
+    ];
+    (0..LANES)
+        .map(|i| base[i % 32].to_bits() ^ if i >= 32 { 0x8000_0000 } else { 0 })
+        .collect()
+}
+
+fn ints(seed: u64) -> Vec<u32> {
+    let mut x = seed;
+    let mut out: Vec<u32> = vec![0, 1, 0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF, 31, 32, 33];
+    while out.len() < LANES {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        out.push(u32::try_from(x >> 32).unwrap_or(0));
+    }
+    out
+}
+
+fn f(x: u32) -> f32 {
+    f32::from_bits(x)
+}
+
+/// Flushes a denormal result to zero, as the console's float mode does.
+fn ftz(x: f32) -> u32 {
+    if x.is_subnormal() {
+        x.to_bits() & 0x8000_0000
+    } else {
+        x.to_bits()
+    }
+}
+
+fn same(got: u32, want: u32) -> bool {
+    let nan = |x: u32| f(x).is_nan();
+    got == want || (nan(got) && nan(want)) || (f(got) == 0.0 && f(want) == 0.0)
+}
+
+/// Runs `body` on the GPU over inputs and compares with `model`.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "a, b, c are the sources, as the programs name them"
+)]
+fn check(
+    name: &str,
+    body: &[u32],
+    wave: WaveSize,
+    inputs: &[Vec<u32>; 3],
+    model: Model,
+    options: Options,
+) {
+    let Some(host) = host() else {
+        eprintln!("{name}: no GPU host; skipped");
+        return;
+    };
+    let p = compute(
+        lanes_program(body),
+        wave,
+        u32::try_from(LANES).unwrap_or(0),
+        512,
+    );
+    let t = ok(&p, options);
+    let Some(dxil) = compile(&t) else {
+        eprintln!("{name}: no DXC; skipped");
+        return;
+    };
+    let mut memory = vec![0u32; TITLE_BYTES / 4];
+    for (k, input) in inputs.iter().enumerate() {
+        memory[64 * k..64 * k + LANES].copy_from_slice(input);
+    }
+    let mut h = host
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ran = h.run(&dxil, &[TITLE_BASE, 0], &mut memory, 1);
+    assert!(ran.is_ok(), "{name}: {ran:?}");
+    for i in 0..LANES {
+        let (a, b, c) = (inputs[0][i], inputs[1][i], inputs[2][i]);
+        if let Some(want) = model(a, b, c, i) {
+            let got = memory[192 + i];
+            assert!(
+                same(got, want),
+                "{name} lane {i}: a {a:#x} b {b:#x} c {c:#x}: got {got:#x}, want {want:#x}\n{}",
+                t.source
+            );
+        }
+    }
+}
+
+fn valu(name: &str, body: &[u32], inputs: &[Vec<u32>; 3], model: Model) {
+    check(
+        name,
+        body,
+        WaveSize::Wave32,
+        inputs,
+        model,
+        Options::default(),
+    );
+}
+
+fn min_num(a: f32, b: f32, min: bool) -> f32 {
+    match (a.is_nan(), b.is_nan()) {
+        (true, _) => b,
+        (_, true) => a,
+        _ if min => a.min(b),
+        _ => a.max(b),
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the cast saturates, as the console does"
+)]
+fn cvt_u32(x: f32) -> u32 {
+    if x.is_nan() || x <= 0.0 {
+        0
+    } else if x >= 4_294_967_296.0 {
+        u32::MAX
+    } else {
+        x as u32
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the cast saturates, as the console does"
+)]
+fn cvt_i32(x: f32) -> u32 {
+    if x.is_nan() {
+        0
+    } else {
+        (x.clamp(-2_147_483_648.0, 2_147_483_647.0) as i32).cast_unsigned()
+    }
+}
+
+#[test]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the models take the low dword, as the hardware does"
+)]
+fn float_ops_match_the_console_on_the_gpu() {
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    let ins = || [fa.clone(), fb.clone(), ints(9)];
+    valu(
+        "v_mul_legacy_f32",
+        &[asm::vop2(0x07, 5, v(2), 3)],
+        &ins(),
+        |a, b, _, _| {
+            Some(if f(a) == 0.0 || f(b) == 0.0 {
+                0
+            } else {
+                ftz(f(a) * f(b))
+            })
+        },
+    );
+    valu(
+        "v_min_f32",
+        &[asm::vop2(0x0f, 5, v(2), 3)],
+        &ins(),
+        |a, b, _, _| Some(min_num(f(a), f(b), true).to_bits()),
+    );
+    valu(
+        "v_max_f32",
+        &[asm::vop2(0x10, 5, v(2), 3)],
+        &ins(),
+        |a, b, _, _| Some(min_num(f(a), f(b), false).to_bits()),
+    );
+}
+
+#[test]
+fn float_conversions_match_the_console_on_the_gpu() {
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    let ins = || [fa.clone(), fb.clone(), ints(9)];
+    valu(
+        "v_cvt_u32_f32",
+        &[asm::vop1(0x07, 5, v(2))],
+        &ins(),
+        |a, _, _, _| Some(cvt_u32(f(a))),
+    );
+    valu(
+        "v_cvt_i32_f32",
+        &[asm::vop1(0x08, 5, v(2))],
+        &ins(),
+        |a, _, _, _| Some(cvt_i32(f(a))),
+    );
+    valu(
+        "v_rndne_f32",
+        &[asm::vop1(0x23, 5, v(2))],
+        &ins(),
+        |a, _, _, _| Some(f(a).round_ties_even().to_bits()),
+    );
+    valu(
+        "v_fract_f32",
+        &[asm::vop1(0x20, 5, v(2))],
+        &ins(),
+        |a, _, _, _| {
+            let x = f(a);
+            Some((x - x.floor()).min(f(0x3F7F_FFFF)).to_bits())
+        },
+    );
+}
+
+#[test]
+fn float_class_matches_the_console_on_the_gpu() {
+    let class = [
+        floats(),
+        ints(3).into_iter().map(|x| x & 0x3FF).collect(),
+        ints(4),
+    ];
+    let body = [
+        asm::vopc(0x88, v(2), 3),
+        asm::vop1(op::V_MOV_B32, 6, int(1)),
+        asm::vop2(op::V_CNDMASK_B32, 5, int(0), 6),
+    ];
+    valu("v_cmp_class_f32", &body, &class, |a, b, _, _| {
+        let x = f(a);
+        let c = match () {
+            () if x.is_nan() => u32::from(a & 0x40_0000 != 0),
+            () if x.is_infinite() => {
+                if x < 0.0 {
+                    2
+                } else {
+                    9
+                }
+            }
+            () if x == 0.0 => {
+                if a >> 31 != 0 {
+                    5
+                } else {
+                    6
+                }
+            }
+            () if x.is_subnormal() => {
+                if x < 0.0 {
+                    4
+                } else {
+                    7
+                }
+            }
+            () => {
+                if x < 0.0 {
+                    3
+                } else {
+                    8
+                }
+            }
+        };
+        Some(b >> c & 1)
+    });
+}
+
+#[test]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the models take the low dword or byte, as the hardware does"
+)]
+fn integer_ops_match_the_console_on_the_gpu() {
+    let ins = || [ints(1), ints(2), ints(3)];
+    valu(
+        "v_bfe_u32",
+        &asm::vop3(0x148, 5, [v(2), v(3), v(4)]),
+        &ins(),
+        |a, b, c, _| {
+            let (o, w) = (b & 31, c & 31);
+            Some(if w == 0 {
+                0
+            } else {
+                (a >> o) & ((1u64 << w) - 1) as u32
+            })
+        },
+    );
+    valu(
+        "v_bfe_i32",
+        &asm::vop3(0x149, 5, [v(2), v(3), v(4)]),
+        &ins(),
+        |a, b, c, _| {
+            let (o, w) = (b & 31, (c & 31).min(32 - (b & 31)));
+            Some(if c.trailing_zeros() >= 5 {
+                0
+            } else {
+                (((a >> o) << (32 - w)).cast_signed() >> (32 - w)).cast_unsigned()
+            })
+        },
+    );
+    valu(
+        "v_alignbit_b32",
+        &asm::vop3(0x14e, 5, [v(2), v(3), v(4)]),
+        &ins(),
+        |a, b, c, _| Some(((u64::from(a) << 32 | u64::from(b)) >> (c & 31)) as u32),
+    );
+    valu(
+        "v_mul_hi_u32",
+        &asm::vop3(0x16a, 5, [v(2), v(3), 0]),
+        &ins(),
+        |a, b, _, _| Some(((u64::from(a) * u64::from(b)) >> 32) as u32),
+    );
+    valu(
+        "v_lshl_add_u32",
+        &asm::vop3(0x346, 5, [v(2), v(3), v(4)]),
+        &ins(),
+        |a, b, c, _| Some((a << (b & 31)).wrapping_add(c)),
+    );
+}
+
+#[test]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the models take the low dword or byte, as the hardware does"
+)]
+fn integer_bytes_match_the_console_on_the_gpu() {
+    let ins = || [ints(1), ints(2), ints(3)];
+    valu(
+        "v_ffbh_u32",
+        &[asm::vop1(0x39, 5, v(2))],
+        &ins(),
+        |a, _, _, _| Some(if a == 0 { u32::MAX } else { a.leading_zeros() }),
+    );
+    valu(
+        "v_cvt_f32_ubyte1",
+        &[asm::vop1(0x12, 5, v(2))],
+        &ins(),
+        |a, _, _, _| Some(f32::from((a >> 8) as u8).to_bits()),
+    );
+    let sel = [
+        ints(5),
+        ints(6),
+        ints(7).into_iter().map(|x| x & 0x0B0B_0B0B).collect(),
+    ];
+    valu(
+        "v_perm_b32",
+        &asm::vop3(0x344, 5, [v(2), v(3), v(4)]),
+        &sel,
+        |a, b, s, _| {
+            let c = u64::from(a) << 32 | u64::from(b);
+            let mut r = 0u32;
+            for i in 0..4 {
+                let k = (s >> (8 * i)) & 0xFF;
+                let byte = match k {
+                    0..=7 => (c >> (8 * k)) as u32 & 0xFF,
+                    8 => (b >> 15 & 1) * 0xFF,
+                    9 => (b >> 31 & 1) * 0xFF,
+                    10 => (a >> 15 & 1) * 0xFF,
+                    11 => (a >> 31 & 1) * 0xFF,
+                    12 => 0,
+                    _ => 0xFF,
+                };
+                r |= byte << (8 * i);
+            }
+            Some(r)
+        },
+    );
+}
+
+#[test]
+fn lane_exchanges_match_the_console_on_a_32_lane_wave() {
+    let ins = || [ints(11), ints(12), ints(13)];
+    let quad = vop1_dpp(op::V_MOV_B32, 5, 2, 0xB1, true);
+    check(
+        "dpp quad_perm",
+        &quad,
+        WaveSize::Wave32,
+        &ins(),
+        |_, _, _, i| Some(ints(11)[i ^ 1]),
+        Options::default(),
+    );
+    let shr = vop1_dpp(op::V_MOV_B32, 5, 2, 0x111, false);
+    check(
+        "dpp row_shr:1",
+        &shr,
+        WaveSize::Wave32,
+        &ins(),
+        |_, _, c, i| {
+            Some(if i.trailing_zeros() >= 4 {
+                c
+            } else {
+                ints(11)[i - 1]
+            })
+        },
+        Options::default(),
+    );
+    let swz = ds(DS_SWIZZLE_B32, 5, 2, 0, 0x1F | 1 << 10);
+    check(
+        "ds_swizzle xor 1",
+        &swz,
+        WaveSize::Wave32,
+        &ins(),
+        |_, _, _, i| Some(ints(11)[i ^ 1]),
+        Options::default(),
+    );
+}
+
+#[test]
+fn lane_reads_match_the_console_on_a_32_lane_wave() {
+    let ins = || [ints(11), ints(12), ints(13)];
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 4, LITERAL))
+        .w(0x7654_3210)
+        .w(asm::sop1(op::S_MOV_B32, 6, LITERAL))
+        .w(0xFEDC_BA98)
+        .i(&asm::vop3(0x378, 5, [v(2), 4, 6]));
+    check(
+        "v_permlanex16_b32",
+        &a.words(),
+        WaveSize::Wave32,
+        &ins(),
+        |_, _, _, i| Some(ints(11)[i ^ 16]),
+        Options::default(),
+    );
+    let mbcnt = asm::vop3(0x365, 5, [int(-1), int(0), 0]);
+    check(
+        "v_mbcnt_lo",
+        &mbcnt,
+        WaveSize::Wave32,
+        &ins(),
+        |_, _, _, i| Some(u32::try_from(i & 31).unwrap_or(0)),
+        Options::default(),
+    );
+    let first = [
+        asm::vop1(op::V_READFIRSTLANE_B32, 4, v(2)),
+        asm::vop1(op::V_MOV_B32, 5, 4),
+    ];
+    check(
+        "v_readfirstlane_b32",
+        &first,
+        WaveSize::Wave32,
+        &ins(),
+        |_, _, _, i| Some(ints(11)[i & !31]),
+        Options::default(),
+    );
+}
+
+/// `while (v2 != 0) { v5 += 1; v2 >>= 1; }` with EXEC narrowed per lane.
+fn bit_length_loop() -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B64, 6, EXEC))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(0)))
+        .label("loop")
+        .w(asm::vopc(0xc5, int(0), 2))
+        .w(asm::sop2(op::S_AND_B64, EXEC, EXEC, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::vop2(0x25, 5, int(1), 5))
+        .w(asm::vop2(0x16, 2, int(1), 2))
+        .branch(0x02, "loop")
+        .label("end")
+        .w(asm::sop1(op::S_MOV_B64, EXEC, 6));
+    a.words()
+}
+
+#[test]
+fn exec_masked_flow_matches_the_console_on_the_gpu() {
+    let ins = || [floats(), floats().into_iter().rev().collect(), ints(21)];
+    let fa = floats();
+    let fb: Vec<u32> = floats().into_iter().rev().collect();
+    let _ = (&fa, &fb);
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 6, VCC))
+        .w(asm::sop2(op::S_XOR_B64, 6, EXEC, 6))
+        .branch(op::S_CBRANCH_EXECZ, "else")
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)))
+        .label("else")
+        .w(asm::sop1(op::S_OR_SAVEEXEC_B64, 6, 6))
+        .w(asm::sop2(op::S_XOR_B64, EXEC, EXEC, 6))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::vop1(op::V_MOV_B32, 5, int(2)))
+        .label("end")
+        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 6));
+    let split = Options::default();
+    let model: Model = |a, b, _, _| Some(if f(a) < f(b) { 1 } else { 2 });
+    check(
+        "if/else, split wave64",
+        &a.words(),
+        WaveSize::Wave64,
+        &ins(),
+        model,
+        split,
+    );
+    let wide = Options {
+        host_wave: HostWave::Lanes64,
+        ..Options::default()
+    };
+    let _ = wide;
+    let bits = [ints(31), ints(32), ints(33)];
+    check(
+        "divergent loop",
+        &bit_length_loop(),
+        WaveSize::Wave64,
+        &bits,
+        |a, _, _, _| Some(32 - a.leading_zeros()),
+        split,
+    );
+}
+
+/// The bit-length loop with a scalar counter (s8) read after the loop:
+/// the wave's count, its longest lane's.
+fn loop_counter() -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 6, EXEC))
+        .w(asm::sop1(op::S_MOV_B32, 8, int(0)))
+        .label("loop")
+        .w(asm::vopc(0xc5, int(0), 2))
+        .w(asm::sop2(0x0e, EXEC, EXEC, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::sop2(op::S_ADD_U32, 8, 8, int(1)))
+        .w(asm::vop2(0x16, 2, int(1), 2))
+        .branch(0x02, "loop")
+        .label("end")
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 6))
+        .w(asm::vop1(op::V_MOV_B32, 5, 8));
+    a.words()
+}
+
+#[test]
+fn a_scalar_left_by_a_divergent_loop_is_the_waves_last_iteration() {
+    let bits = [ints(51), ints(52), ints(53)];
+    let model: Model = |_, _, _, i| {
+        let wave = &ints(51)[i & !31..(i & !31) + 32];
+        wave.iter().map(|a| 32 - a.leading_zeros()).max()
+    };
+    check(
+        "loop exit scalar",
+        &loop_counter(),
+        WaveSize::Wave32,
+        &bits,
+        model,
+        Options::default(),
+    );
+}
+
+#[test]
+fn group_shared_memory_matches_the_console_on_the_gpu() {
+    let mut a = Asm::new();
+    a.i(&ds(DS_WRITE_B32, 0, 1, 2, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .w(asm::vop2(0x25, 6, int(4), 1))
+        .w(asm::vop2(0x1b, 6, LITERAL, 6))
+        .w(0xFF)
+        .i(&ds(DS_READ_B32, 5, 6, 0, 0));
+    let ins = || [ints(41), ints(42), ints(43)];
+    check(
+        "lds neighbour",
+        &a.words(),
+        WaveSize::Wave32,
+        &ins(),
+        |_, _, _, i| Some(ints(41)[(i + 1) % LANES]),
+        Options::default(),
+    );
+}

@@ -38,6 +38,14 @@ mod text;
 mod valu;
 mod valu_ops;
 
+#[cfg(all(test, feature = "dxc"))]
+mod census_tests;
+#[cfg(all(test, feature = "dxc"))]
+#[allow(unsafe_code, reason = "the D3D12 test host calls D3D12")]
+mod gpu_host;
+#[cfg(all(test, feature = "dxc"))]
+mod gpu_tests;
+
 #[cfg(test)]
 mod tests;
 
