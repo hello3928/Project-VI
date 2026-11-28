@@ -1,0 +1,482 @@
+//! Per-lane booleans as reduced ordered binary decision diagrams: equal
+//! functions are equal nodes, so implication is a test for `FALSE`.
+//!
+//! Variables are [`Atom`]s, ordered by when they are first named. Every
+//! operation walks the diagrams with an explicit task stack and a step
+//! bound; the node table has a ceiling, past which operations fail with
+//! [`TooComplex`] rather than grow. The operation caches evict by clearing
+//! when they reach their ceiling.
+
+use std::collections::HashMap;
+
+use crate::cfg::BlockId;
+use crate::ir::ValueId;
+
+/// The most nodes one program's diagrams may have.
+pub const MAX_NODES: usize = 1 << 20;
+/// The most steps one operation may take.
+const MAX_STEPS: usize = 1 << 22;
+/// Cache entries kept before a cache is cleared.
+const MAX_CACHE: usize = 1 << 20;
+
+/// A per-lane boolean: a node of [`Bools`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Bool(u32);
+
+impl Bool {
+    /// False in every lane.
+    pub const FALSE: Bool = Bool(0);
+    /// True in every lane.
+    pub const TRUE: Bool = Bool(1);
+
+    fn index(self) -> usize {
+        usize::try_from(self.0).unwrap_or(usize::MAX)
+    }
+}
+
+/// What a variable stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Atom {
+    /// The lane's own result of the vector compare (or carry) that writes
+    /// the mask whose low dword is this value, before EXEC masks it.
+    Lane(ValueId),
+    /// The same for a compare of uniform operands: equal in every lane.
+    UniformLane(ValueId),
+    /// An SCC value from scalar arithmetic or a scalar compare.
+    Scc(ValueId),
+    /// Whether the mask whose low dword is this value is zero, where the
+    /// mask is not derived from EXEC or a compare (a wave-wide value).
+    Zero(ValueId),
+    /// Some lane of the wave has its bit set in the mask tested by the
+    /// branch ending this block.
+    WaveAny(BlockId),
+    /// The lane's bit of a mask the pass does not see into (loaded,
+    /// computed with arithmetic, a constant other than all or none).
+    Opaque(ValueId),
+    /// A mask merged at a loop header that the loop changes.
+    LoopPhi(ValueId),
+    /// `s_wqm`: the lane is a helper, outside the mask but in a quad with
+    /// a lane inside it.
+    Helper(ValueId),
+    /// `value == constant`, from an equality compare; uniform when the
+    /// value is scalar.
+    Equal {
+        /// The value compared.
+        value: ValueId,
+        /// The constant.
+        constant: u32,
+        /// The value is the same in every lane.
+        uniform: bool,
+    },
+}
+
+impl Atom {
+    /// Whether the atom is the same in every lane of a wave.
+    #[must_use]
+    pub fn is_uniform(self) -> bool {
+        matches!(
+            self,
+            Atom::UniformLane(_)
+                | Atom::Scc(_)
+                | Atom::Zero(_)
+                | Atom::WaveAny(_)
+                | Atom::Equal { uniform: true, .. }
+        )
+    }
+}
+
+/// A node: `if atom then hi else lo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Node {
+    /// The variable's index in [`Bools::atoms`].
+    pub var: u32,
+    /// The function where the atom is false.
+    pub lo: Bool,
+    /// The function where the atom is true.
+    pub hi: Bool,
+}
+
+/// The diagrams grew past [`MAX_NODES`] or an operation past its steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooComplex;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BinOp {
+    And,
+    Or,
+    Xor,
+}
+
+/// The diagrams of one program.
+#[derive(Debug, Clone)]
+pub struct Bools {
+    /// Nodes 0 and 1 are the constants (their `var` is `u32::MAX`).
+    nodes: Vec<Node>,
+    unique: HashMap<(u32, Bool, Bool), Bool>,
+    cache: HashMap<(BinOp, Bool, Bool), Bool>,
+    exists: HashMap<Bool, Bool>,
+    atoms: Vec<Atom>,
+    ids: HashMap<Atom, u32>,
+}
+
+impl Default for Bools {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const TERMINAL: u32 = u32::MAX;
+
+enum Task {
+    Visit(Bool, Bool),
+    Make(u32, Bool, Bool),
+}
+
+impl Bools {
+    /// Empty diagrams: only the constants.
+    #[must_use]
+    pub fn new() -> Self {
+        let terminal = |b| Node {
+            var: TERMINAL,
+            lo: b,
+            hi: b,
+        };
+        Bools {
+            nodes: vec![terminal(Bool::FALSE), terminal(Bool::TRUE)],
+            unique: HashMap::new(),
+            cache: HashMap::new(),
+            exists: HashMap::new(),
+            atoms: Vec::new(),
+            ids: HashMap::new(),
+        }
+    }
+
+    /// Nodes in use, including the constants.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether only the constants exist.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.len() <= 2
+    }
+
+    /// The atoms, by variable index.
+    #[must_use]
+    pub fn atoms(&self) -> &[Atom] {
+        &self.atoms
+    }
+
+    /// The node of `b`; `None` for the constants.
+    #[must_use]
+    pub fn node(&self, b: Bool) -> Option<Node> {
+        self.nodes
+            .get(b.index())
+            .copied()
+            .filter(|n| n.var != TERMINAL)
+    }
+
+    /// The function that is `atom`.
+    ///
+    /// # Errors
+    ///
+    /// [`TooComplex`] at the node ceiling.
+    pub fn atom(&mut self, atom: Atom) -> Result<Bool, TooComplex> {
+        let var = if let Some(&v) = self.ids.get(&atom) {
+            v
+        } else {
+            let v = u32::try_from(self.atoms.len()).map_err(|_| TooComplex)?;
+            self.atoms.push(atom);
+            self.ids.insert(atom, v);
+            v
+        };
+        self.make(var, Bool::FALSE, Bool::TRUE)
+    }
+
+    fn var(&self, b: Bool) -> u32 {
+        self.nodes.get(b.index()).map_or(TERMINAL, |n| n.var)
+    }
+
+    fn make(&mut self, var: u32, lo: Bool, hi: Bool) -> Result<Bool, TooComplex> {
+        if lo == hi {
+            return Ok(lo);
+        }
+        if let Some(&b) = self.unique.get(&(var, lo, hi)) {
+            return Ok(b);
+        }
+        if self.nodes.len() >= MAX_NODES {
+            return Err(TooComplex);
+        }
+        let b = Bool(u32::try_from(self.nodes.len()).map_err(|_| TooComplex)?);
+        self.nodes.push(Node { var, lo, hi });
+        self.unique.insert((var, lo, hi), b);
+        Ok(b)
+    }
+
+    /// The cofactors of `b` for variable `var` (both `b` if it does not
+    /// test `var` at its root).
+    fn cofactors(&self, b: Bool, var: u32) -> (Bool, Bool) {
+        match self.nodes.get(b.index()) {
+            Some(n) if n.var == var => (n.lo, n.hi),
+            _ => (b, b),
+        }
+    }
+
+    /// `a op b` when one side decides it.
+    fn shortcut(op: BinOp, a: Bool, b: Bool) -> Option<Bool> {
+        let (t, f) = (Bool::TRUE, Bool::FALSE);
+        match op {
+            BinOp::And if a == f || b == f => Some(f),
+            BinOp::And if a == t => Some(b),
+            BinOp::And if b == t || a == b => Some(a),
+            BinOp::Or if a == t || b == t => Some(t),
+            BinOp::Or if a == f => Some(b),
+            BinOp::Or if b == f || a == b => Some(a),
+            BinOp::Xor if a == b => Some(f),
+            BinOp::Xor if a == f => Some(b),
+            BinOp::Xor if b == f => Some(a),
+            _ => None,
+        }
+    }
+
+    fn apply(&mut self, op: BinOp, a: Bool, b: Bool) -> Result<Bool, TooComplex> {
+        if self.cache.len() >= MAX_CACHE {
+            self.cache.clear();
+        }
+        let mut tasks = vec![Task::Visit(a, b)];
+        let mut results: Vec<Bool> = Vec::new();
+        for _ in 0..MAX_STEPS {
+            let Some(task) = tasks.pop() else {
+                return results.pop().ok_or(TooComplex);
+            };
+            match task {
+                Task::Visit(a, b) => {
+                    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+                    if let Some(r) = Self::shortcut(op, a, b) {
+                        results.push(r);
+                    } else if let Some(&r) = self.cache.get(&(op, a, b)) {
+                        results.push(r);
+                    } else {
+                        let var = self.var(a).min(self.var(b));
+                        let (a0, a1) = self.cofactors(a, var);
+                        let (b0, b1) = self.cofactors(b, var);
+                        tasks.push(Task::Make(var, a, b));
+                        tasks.push(Task::Visit(a1, b1));
+                        tasks.push(Task::Visit(a0, b0));
+                    }
+                }
+                Task::Make(var, a, b) => {
+                    let hi = results.pop().ok_or(TooComplex)?;
+                    let lo = results.pop().ok_or(TooComplex)?;
+                    let r = self.make(var, lo, hi)?;
+                    self.cache.insert((op, a, b), r);
+                    results.push(r);
+                }
+            }
+        }
+        Err(TooComplex)
+    }
+
+    /// `a ∧ b`.
+    ///
+    /// # Errors
+    ///
+    /// [`TooComplex`] at the node ceiling or the step bound.
+    pub fn and(&mut self, a: Bool, b: Bool) -> Result<Bool, TooComplex> {
+        self.apply(BinOp::And, a, b)
+    }
+
+    /// `a ∨ b`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Bools::and`].
+    pub fn or(&mut self, a: Bool, b: Bool) -> Result<Bool, TooComplex> {
+        self.apply(BinOp::Or, a, b)
+    }
+
+    /// `a ⊕ b`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Bools::and`].
+    pub fn xor(&mut self, a: Bool, b: Bool) -> Result<Bool, TooComplex> {
+        self.apply(BinOp::Xor, a, b)
+    }
+
+    /// `¬a`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Bools::and`].
+    pub fn not(&mut self, a: Bool) -> Result<Bool, TooComplex> {
+        self.apply(BinOp::Xor, a, Bool::TRUE)
+    }
+
+    /// `a ⟺ b`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Bools::and`].
+    pub fn iff(&mut self, a: Bool, b: Bool) -> Result<Bool, TooComplex> {
+        let x = self.xor(a, b)?;
+        self.not(x)
+    }
+
+    /// `if c then a else b`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Bools::and`].
+    pub fn select(&mut self, c: Bool, a: Bool, b: Bool) -> Result<Bool, TooComplex> {
+        let then = self.and(c, a)?;
+        let nc = self.not(c)?;
+        let other = self.and(nc, b)?;
+        self.or(then, other)
+    }
+
+    /// Whether `a` implies `b` in every lane.
+    ///
+    /// # Errors
+    ///
+    /// As [`Bools::and`].
+    pub fn implies(&mut self, a: Bool, b: Bool) -> Result<bool, TooComplex> {
+        let nb = self.not(b)?;
+        Ok(self.and(a, nb)? == Bool::FALSE)
+    }
+
+    /// `a` with every atom that differs between lanes quantified away
+    /// (`∃`): what the lane-independent atoms must be for some lane to
+    /// satisfy `a`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Bools::and`].
+    pub fn exists_lane(&mut self, a: Bool) -> Result<Bool, TooComplex> {
+        if self.exists.len() >= MAX_CACHE {
+            self.exists.clear();
+        }
+        let mut tasks: Vec<(Bool, bool)> = vec![(a, false)];
+        let mut results: Vec<Bool> = Vec::new();
+        for _ in 0..MAX_STEPS {
+            let Some((b, made)) = tasks.pop() else {
+                return results.pop().ok_or(TooComplex);
+            };
+            let Some(n) = self.node(b) else {
+                results.push(b);
+                continue;
+            };
+            if !made {
+                if let Some(&r) = self.exists.get(&b) {
+                    results.push(r);
+                    continue;
+                }
+                tasks.push((b, true));
+                tasks.push((n.hi, false));
+                tasks.push((n.lo, false));
+                continue;
+            }
+            let hi = results.pop().ok_or(TooComplex)?;
+            let lo = results.pop().ok_or(TooComplex)?;
+            let uniform = self
+                .atoms
+                .get(usize::try_from(n.var).unwrap_or(usize::MAX))
+                .is_some_and(|a| a.is_uniform());
+            let r = if uniform {
+                self.make(n.var, lo, hi)?
+            } else {
+                self.or(lo, hi)?
+            };
+            self.exists.insert(b, r);
+            results.push(r);
+        }
+        Err(TooComplex)
+    }
+
+    /// Whether `a` tests only atoms that are the same in every lane.
+    #[must_use]
+    pub fn is_uniform(&self, a: Bool) -> bool {
+        let mut stack = vec![a];
+        let mut seen: std::collections::HashSet<Bool> = std::collections::HashSet::new();
+        // Each node is visited once; there are at most `nodes.len()`.
+        for _ in 0..=self.nodes.len() {
+            let Some(b) = stack.pop() else {
+                return true;
+            };
+            let Some(n) = self.node(b) else {
+                continue;
+            };
+            if !seen.insert(b) {
+                continue;
+            }
+            let atom = self.atoms.get(usize::try_from(n.var).unwrap_or(usize::MAX));
+            if !atom.is_some_and(|x| x.is_uniform()) {
+                return false;
+            }
+            stack.push(n.lo);
+            stack.push(n.hi);
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atoms(b: &mut Bools) -> (Bool, Bool, Bool) {
+        (
+            b.atom(Atom::Lane(ValueId(1))).unwrap(),
+            b.atom(Atom::Lane(ValueId(2))).unwrap(),
+            b.atom(Atom::Scc(ValueId(3))).unwrap(),
+        )
+    }
+
+    #[test]
+    fn equal_functions_are_equal_nodes() {
+        let mut b = Bools::new();
+        let (x, y, _) = atoms(&mut b);
+        let xy = b.and(x, y).unwrap();
+        let yx = b.and(y, x).unwrap();
+        assert_eq!(xy, yx);
+        // De Morgan.
+        let nx = b.not(x).unwrap();
+        let ny = b.not(y).unwrap();
+        let or = b.or(nx, ny).unwrap();
+        assert_eq!(b.not(xy).unwrap(), or);
+        // x ⊕ (x ∧ y) = x ∧ ¬y.
+        let left = b.xor(x, xy).unwrap();
+        assert_eq!(left, b.and(x, ny).unwrap());
+        assert_eq!(b.and(x, nx).unwrap(), Bool::FALSE);
+        assert_eq!(b.or(x, nx).unwrap(), Bool::TRUE);
+    }
+
+    #[test]
+    fn implication_and_selection() {
+        let mut b = Bools::new();
+        let (x, y, u) = atoms(&mut b);
+        let xy = b.and(x, y).unwrap();
+        assert!(b.implies(xy, x).unwrap());
+        assert!(!b.implies(x, xy).unwrap());
+        let picked = b.select(u, x, y).unwrap();
+        let ux = b.and(u, x).unwrap();
+        assert!(b.implies(ux, picked).unwrap());
+    }
+
+    #[test]
+    fn quantifying_lanes_keeps_only_uniform_atoms() {
+        let mut b = Bools::new();
+        let (x, _, u) = atoms(&mut b);
+        let xu = b.and(x, u).unwrap();
+        assert_eq!(b.exists_lane(xu).unwrap(), u);
+        let nu = b.not(u).unwrap();
+        let x_nu = b.and(x, nu).unwrap();
+        let e1 = b.exists_lane(xu).unwrap();
+        let e2 = b.exists_lane(x_nu).unwrap();
+        assert_eq!(b.and(e1, e2).unwrap(), Bool::FALSE);
+        assert!(b.is_uniform(u) && !b.is_uniform(xu));
+        assert!(b.is_uniform(Bool::TRUE));
+    }
+}

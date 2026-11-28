@@ -7,7 +7,10 @@
 //!   it carries ([`container::NativeProgram`]);
 //! - [`isa`]: GFX10 instruction words to typed instructions, and their
 //!   text;
-//! - [`cfg`]: basic blocks, reverse post-order and dominators.
+//! - [`cfg`]: basic blocks, reverse post-order and dominators;
+//! - [`ir`]: SSA form over the graph, every register dword a value;
+//! - [`structure`]: EXEC made explicit, the program as one lane runs it;
+//! - [`resource`]: where each descriptor and scalar address comes from.
 //!
 //! Everything here reads untrusted input: sizes and counts are checked
 //! against named limits, and malformed data is an error, never a panic.
@@ -16,9 +19,17 @@
 
 pub mod cfg;
 pub mod container;
+pub mod ir;
 pub mod isa;
+pub mod resource;
+pub mod structure;
+
+#[cfg(test)]
+mod asm;
 
 #[cfg(test)]
 mod oracle_tests;
 #[cfg(test)]
 mod pack_tests;
+#[cfg(test)]
+mod stage_census_tests;
