@@ -1,7 +1,8 @@
 //! The counter line: every [`COUNTER_INTERVAL_MS`], at a submission,
 //! what the device's pools hold (descriptor slots, title resources and
 //! the released ones kept for the GPU, the page table's views, staging
-//! buffers, user-data ring blocks), the process's commit and the
+//! buffers, user-data ring blocks, what became of title textures' host
+//! textures), the process's commit and the
 //! adapter's local video memory in use, so a long run shows whether they
 //! stay flat (`docs/coding-standard.md`, "Counters prove it").
 //!
@@ -65,6 +66,10 @@ impl CounterLine {
             page_views_kept = held.page_views.1,
             slot_tables_kept = held.dying_tables,
             staging = held.staging,
+            textures_exact = held.textures.exact,
+            textures_wider = held.textures.wider,
+            textures_fewer_uses = held.textures.fewer_uses,
+            textures_refused = held.textures.refused,
             ring_blocks = held.ring_blocks.0,
             lists_in_flight = held.lists.in_flight,
             lists_recording = held.lists.recording,

@@ -5,8 +5,73 @@
 //! in two planes), 189 to 191 (as the old runtime found them,
 //! `crates/pvi-gpu/src/resource.rs`). The depth formats become PC's
 //! 32-bit float depth with stencil (20, 21, 22), which hold at least as
-//! much; the others have no host format and pass unchanged, so D3D12
-//! refuses what uses them, and that is logged where it happens.
+//! much. The others pass unchanged, so D3D12 refuses what uses them, and
+//! that is logged where it happens, except as follows.
+//!
+//! **Wider formats.** The console renders to and writes every format; a
+//! PC may not (an RTX 3060 makes `B5G5R5A1` render targets but cannot
+//! write them through unordered access views, and cannot render to
+//! `B4G4R4A4` at all), and has no 10-bit float colour formats. A texture
+//! of such a format is held in a wider host format that holds every value
+//! of the title's ([`WIDER`], `crate::widen`): when the host cannot make
+//! the format at all, or, for a texture the GPU renders to or writes,
+//! cannot both render to it and write it. The rule depends on the format
+//! alone, never on one texture's uses, so render target views and
+//! pipelines name the same wider format ([`target_format`]). Views read
+//! textures in the texture's own format (`crate::xbox::image_views`), so
+//! they follow. Values the title's format would round are kept more
+//! finely, and an alpha of one bit keeps its fraction.
+
+use crate::device::TextureFormats;
+use crate::widen::Widening;
+
+/// Console formats a host texture may hold wider: the console's (as the
+/// host numbers it), the wider host format, and how texels widen.
+const WIDER: [(u32, u32, Widening); 5] = [
+    (85, 28, Widening::B5G6R5),
+    (86, 28, Widening::B5G5R5A1),
+    (115, 28, Widening::B4G4R4A4),
+    (116, 10, Widening::Float7e3),
+    (117, 10, Widening::Float6e4),
+];
+
+/// The wider format host format `format` is held in, and how its texels
+/// widen, on a host whose textures can be `textures`: when the host cannot
+/// make it, or, for a texture rendered to or written (`target`), cannot
+/// both render to it and write it.
+fn wider(format: u32, target: bool, textures: &TextureFormats) -> Option<(u32, Widening)> {
+    let &(_, wide, widening) = WIDER.iter().find(|w| w.0 == format)?;
+    let short = !textures.made(format)
+        || (target && !(textures.rendered(format) && textures.written(format)));
+    short.then_some((wide, widening))
+}
+
+/// The format a host texture of console `format` is made in, on a host
+/// whose textures can be `textures`, and how its texels widen if wider: a
+/// depth texture is typeless ([`resource_format`]); a texture the GPU
+/// renders to or writes (`target`) is wider when [`target_format`] is.
+#[must_use]
+pub(crate) fn texture_format(
+    format: u32,
+    depth: bool,
+    target: bool,
+    textures: &TextureFormats,
+) -> (u32, Option<Widening>) {
+    if depth {
+        return (resource_format(format, true), None);
+    }
+    let host = host_format(format);
+    wider(host, target, textures).map_or((host, None), |(wide, how)| (wide, Some(how)))
+}
+
+/// The format a render target view, or a pipeline's render target, of
+/// console `format` takes on a host whose textures can be `textures`: the
+/// wider format the textures it renders to are held in, if any.
+#[must_use]
+pub(crate) fn target_format(format: u32, textures: &TextureFormats) -> u32 {
+    let host = host_format(format);
+    wider(host, true, textures).map_or(host, |(wide, _)| wide)
+}
 
 /// The host format number for the console's `format`.
 #[must_use]
@@ -71,5 +136,62 @@ mod tests {
         assert_eq!(host_format(120), 22);
         assert_eq!(host_format(28), 28);
         assert!(is_integer(30) && !is_integer(28));
+    }
+
+    /// What an RTX 3060 (driver 616.92) reports of the formats this
+    /// module widens: `B5G6R5` and `B5G5R5A1` are made and rendered to,
+    /// not written; `B4G4R4A4` is only made; the 10-bit floats are not
+    /// formats at all. Everything else, every way.
+    fn like_an_rtx_3060() -> TextureFormats {
+        TextureFormats::ALL
+            .without(85, false, false, true)
+            .without(86, false, false, true)
+            .without(115, false, true, true)
+            .without(116, true, true, true)
+            .without(117, true, true, true)
+    }
+
+    #[test]
+    fn targets_of_formats_the_host_cannot_render_to_and_write_are_wider() {
+        let host = like_an_rtx_3060();
+        assert_eq!(
+            texture_format(86, false, true, &host),
+            (28, Some(Widening::B5G5R5A1))
+        );
+        assert_eq!(
+            texture_format(115, false, true, &host),
+            (28, Some(Widening::B4G4R4A4))
+        );
+        assert_eq!(
+            texture_format(86, false, false, &host),
+            (86, None),
+            "only sampled"
+        );
+        assert_eq!(
+            texture_format(116, false, false, &host),
+            (10, Some(Widening::Float7e3))
+        );
+        assert_eq!(
+            texture_format(117, false, true, &host),
+            (10, Some(Widening::Float6e4))
+        );
+        assert_eq!(texture_format(28, false, true, &host), (28, None));
+        assert_eq!(
+            texture_format(118, true, true, &host),
+            (19, None),
+            "depth: typeless"
+        );
+        let ideal = TextureFormats::ALL;
+        assert_eq!(texture_format(86, false, true, &ideal), (86, None));
+    }
+
+    #[test]
+    fn render_target_views_and_pipelines_name_the_textures_format() {
+        let host = like_an_rtx_3060();
+        for format in [85, 86, 115, 116, 117, 28, 10] {
+            let texture = texture_format(format, false, true, &host).0;
+            assert_eq!(target_format(format, &host), texture, "format {format}");
+        }
+        assert_eq!(target_format(86, &TextureFormats::ALL), 86);
     }
 }

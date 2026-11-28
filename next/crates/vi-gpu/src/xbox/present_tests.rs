@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DE
 use windows::core::GUID;
 
 use super::*;
+use crate::xbox::formats;
 use crate::xbox::layout::{FLAG_RENDER_TARGET, ResourceDesc};
 use crate::xbox::object::Object;
 use crate::xbox::pipeline::StreamDesc;
@@ -62,6 +63,11 @@ fn target(device: This) -> This {
 
 /// A 64 x 32 RGBA8 texture of the title's with resource `flags`.
 pub(crate) fn texture(device: This, flags: u32) -> This {
+    texture_of(device, 28, flags)
+}
+
+/// A 64 x 32 texture of the title's of `format` with resource `flags`.
+fn texture_of(device: This, format: u32, flags: u32) -> This {
     let heap = [1u32, 0, 0, 0, 0];
     let desc = ResourceDesc {
         dimension: 3,
@@ -69,7 +75,7 @@ pub(crate) fn texture(device: This, flags: u32) -> This {
         height: HEIGHT,
         depth_or_array_size: 1,
         mip_levels: 1,
-        format: 28,
+        format,
         sample_count: 1,
         flags,
         ..ResourceDesc::default()
@@ -201,6 +207,7 @@ fn read_back(queue: This, texture: &HostTexture) -> Vec<u8> {
     let gpu = body.device().gpu();
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut total = 0u64;
+    let mut row_bytes = 0u64;
     // SAFETY: one footprint of a live texture's description.
     unsafe {
         gpu.device().GetCopyableFootprints(
@@ -210,7 +217,7 @@ fn read_back(queue: This, texture: &HostTexture) -> Vec<u8> {
             0,
             Some(&raw mut footprint),
             None,
-            None,
+            Some(&raw mut row_bytes),
             Some(&raw mut total),
         );
     }
@@ -248,7 +255,7 @@ fn read_back(queue: This, texture: &HostTexture) -> Vec<u8> {
         let line = unsafe {
             core::slice::from_raw_parts(
                 mapped.cast::<u8>().wrapping_add(y * row),
-                WIDTH as usize * 4,
+                usize::try_from(row_bytes).unwrap(),
             )
         };
         pixels.extend_from_slice(line);
@@ -451,6 +458,60 @@ fn a_tiled_title_texture_is_detiled_and_again_when_its_memory_changes() {
     assert_eq!(read_back(queue, &host), pattern, "uploaded after the write");
     drop(host);
     for object in [list, allocator, fence, queue, title] {
+        release(object, 1);
+    }
+    release(device, 1);
+}
+
+#[test]
+fn a_texture_the_host_holds_wider_is_detiled_into_its_wider_texels() {
+    let _serial = serial();
+    let Some(device) = device() else {
+        return;
+    };
+    let (queue, allocator, list, fence) = crate::xbox::queue::tests::objects(device);
+    // SAFETY: a live queue of the test's.
+    let gpu = unsafe { crate::xbox::queue::body(queue) }.device().gpu();
+    // A 10-bit float texture, which no PC makes; a written B4G4R4A4
+    // texture, which an RTX 3060 can neither render to nor write (render
+    // targets are laid out in a mode not detiled on the CPU).
+    for (format, flags, narrow) in [(116, 0, 4), (115, 4, 2)] {
+        let title = texture_of(device, format, flags);
+        // SAFETY: a live resource of the test's.
+        let body = unsafe { crate::xbox::resource::resource(title) };
+        let host = gpu.resources().texture(body.key()).unwrap();
+        let surface = crate::xbox::layout::surface(body.desc()).unwrap();
+        let layout = vi_formats::Layout::new(&surface).unwrap();
+        let pattern: Vec<u8> = (0..WIDTH * HEIGHT * narrow)
+            .map(|i| u8::try_from(i * 7 % 251).unwrap())
+            .collect();
+        let tiled = crate::xbox::resource::tests::title_bytes(
+            body.address(),
+            usize::try_from(layout.size()).unwrap(),
+        );
+        layout.tile_surface(tiled, &pattern).unwrap();
+        let held = u32::try_from(host.desc().Format.0).unwrap();
+        let (expected_format, widening) =
+            formats::texture_format(format, false, flags != 0, &gpu.caps().textures);
+        assert_eq!(held, expected_format, "format {format}");
+        let mut expected = pattern.clone();
+        if let Some(widening) = widening {
+            let texels = usize::try_from(WIDTH).unwrap();
+            let row = texels * widening.wide_bytes();
+            expected = Vec::new();
+            for line in pattern.chunks(texels * widening.narrow_bytes()) {
+                let mut wide = line.to_vec();
+                wide.resize(row, 0);
+                widening.widen_row(&mut wide, texels);
+                expected.extend_from_slice(&wide);
+            }
+        }
+        use_once(queue, &host);
+        assert_eq!(read_back(queue, &host), expected, "format {format}");
+        drop(host);
+        release(title, 1);
+    }
+    for object in [list, allocator, fence, queue] {
         release(object, 1);
     }
     release(device, 1);
