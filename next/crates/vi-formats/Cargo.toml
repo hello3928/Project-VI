@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+# `debug` logs of what an XOR-mode layout assumes about the console GPU.
+tracing.workspace = true
 # Opus's SILK and CELT layers (pure Rust, no dependencies of its own), as
 # the old runtime decoded them; the packet format is ours (`opus::packet`).
 opus-pure = "0.2.4"

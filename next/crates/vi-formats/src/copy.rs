@@ -303,7 +303,7 @@ impl Layout {
         let bpe = self.desc().element.bytes();
         let row_bytes = to_usize(u64::from(m.width) * u64::from(bpe))?;
         for z in 0..m.depth {
-            let (slice, inner) = self.split(plan.first + z);
+            let (slice, _) = self.split(plan.first + z);
             let base = add(mul(u64::from(slice), self.slice_size())?, m.offset)?;
             let linear_slice = mul(u64::from(z), plan.pitch.depth)?;
             for y in 0..m.height {
@@ -319,12 +319,13 @@ impl Layout {
                     })?;
                     continue;
                 };
-                let row = add(base, self.row_part(eq, m, y, inner))?;
-                let run = 1u32 << eq.axes[0].contiguous_from(self.desc().element.log2());
+                let row = self.row_part(eq, m, y, plan.first + z);
+                let run = 1u32 << eq.contiguous_log2(self.desc().element.log2());
                 for x in (0..m.width).step_by(run as usize) {
                     let elements = run.min(m.width - x);
+                    let at = self.combine(row, self.column_part(eq, m, x));
                     copy(Run {
-                        tiled: to_usize(add(row, self.column_part(eq, m, x))?)?,
+                        tiled: to_usize(add(base, at)?)?,
                         linear: linear + x as usize * bpe as usize,
                         len: elements as usize * bpe as usize,
                     })?;
