@@ -11,11 +11,17 @@
 //! whole on a host whose waves reach 64 lanes, and as two exact halves (or
 //! refused) on a 32-lane host.
 //!
+//! A raw program the title passed as machine code with register blobs
+//! (`crate::xbox::native_pipeline`) arrives as its record
+//! (`vi_shader::container::raw::Record`) instead of a container, and is
+//! translated the same way, its render targets typing its pixel exports.
+//!
 //! Translations run on the pipeline builder's threads
 //! (`crate::xbox::pipeline_build`), and each container's result is kept
 //! with the container (`crate::xbox::pipeline`), so a container shared by
 //! many pipelines is translated once.
 
+use vi_shader::container::raw::Record;
 use vi_shader::container::{HwStage, ShaderContainer};
 use vi_shader::dxc::{Dxc, Job};
 use vi_shader::hlsl::{HostWave, Options, Signatures, Translation, translate};
@@ -61,6 +67,9 @@ impl HlslTranslator {
     /// parse, holds no program of the stage, or one with no translation.
     pub fn hlsl(code: &ShaderCode<'_>, options: &Options) -> Result<Translation, Refusal> {
         let wanted = hardware_stage(code.stage).ok_or(Refusal::NoTranslator)?;
+        if Record::is_record(code.bytes) {
+            return Self::raw(code.bytes, wanted, *options);
+        }
         let container = ShaderContainer::parse(code.bytes)
             .map_err(|e| Refusal::Unsupported(format!("the container: {e}")))?;
         let program = container
@@ -71,6 +80,30 @@ impl HlslTranslator {
                 Refusal::Unsupported(format!("a container with no {wanted:?} program"))
             })?;
         translate(program, Signatures::of(&container), options)
+            .map_err(|e| Refusal::Unsupported(e.to_string()))
+    }
+}
+
+impl HlslTranslator {
+    /// The HLSL translation of the raw program record `bytes`, of
+    /// hardware stage `wanted`.
+    fn raw(bytes: &[u8], wanted: HwStage, options: Options) -> Result<Translation, Refusal> {
+        let raw = Record::decode(bytes)
+            .map_err(|e| Refusal::Unsupported(format!("the raw program record: {e}")))?
+            .into_program()
+            .map_err(|e| Refusal::Unsupported(format!("a raw program ({e})")))?;
+        if raw.program.stage != wanted {
+            return Err(Refusal::Unsupported(format!(
+                "a raw {:?} program as {wanted:?}",
+                raw.program.stage
+            )));
+        }
+        let outputs = raw.outputs();
+        let signatures = Signatures {
+            outputs: &outputs,
+            ..Signatures::default()
+        };
+        translate(&raw.program, signatures, &options)
             .map_err(|e| Refusal::Unsupported(e.to_string()))
     }
 }

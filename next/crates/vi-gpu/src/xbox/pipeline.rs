@@ -221,6 +221,25 @@ pub(crate) unsafe fn hashes(this: This) -> ShaderHashes {
         .hashes()
 }
 
+/// The build of the pipeline at `this`.
+///
+/// # Safety
+/// `this` is a live pipeline of ours.
+pub(crate) unsafe fn build_of(this: This) -> Arc<Build> {
+    // SAFETY: promised by the caller.
+    Arc::clone(&unsafe { Object::<PipelineBody>::get(this) }.body.build)
+}
+
+/// The serialized root signature the root signature at `this` was made of.
+///
+/// # Safety
+/// `this` is a live root signature of ours, alive while the bytes are
+/// read.
+pub(crate) unsafe fn root_blob<'a>(this: This) -> &'a [u8] {
+    // SAFETY: promised by the caller.
+    &unsafe { Object::<RootBody>::get(this) }.body.blob
+}
+
 /// Bytecode as descriptions hold it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -308,7 +327,7 @@ const GRAPHICS_STAGES: [Stage; 5] = [
 
 /// Hands out a pipeline of `stages` on `device`, with `graphics` state for
 /// a graphics or mesh pipeline.
-fn hand_out(
+pub(crate) fn hand_out(
     device: This,
     stages: &[(Stage, &[u8])],
     graphics: Option<GraphicsState>,
