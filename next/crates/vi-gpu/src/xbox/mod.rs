@@ -67,6 +67,7 @@ pub(crate) mod list_hints;
 pub(crate) mod list_memory;
 pub(crate) mod list_output;
 pub(crate) mod list_root;
+pub(crate) mod list_upload;
 pub(crate) mod object;
 pub(crate) mod page_mapping;
 pub(crate) mod page_pool;
