@@ -40,7 +40,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DE
 
 use crate::error::{GpuError, Result};
 use crate::shader::shader_hash;
-use crate::submit::reclaim::Lists;
+use crate::submit::reclaim::{LIST_WORDS, Lists};
 use crate::widen::Widening;
 
 mod on_gpu;
@@ -76,7 +76,7 @@ pub struct HostTexture {
     refused: AtomicBool,
     /// The pool lists whose recordings used it, as bits
     /// (`crate::submit::Lists`): a released texture waits for them.
-    users: [AtomicU64; 2],
+    users: [AtomicU64; LIST_WORDS],
     /// The format its shader resource views read it in.
     read_format: u32,
     /// The format its unordered access views write it in.
@@ -145,7 +145,7 @@ impl HostTexture {
             hash: AtomicU64::new(0),
             checked: AtomicU64::new(0),
             refused: AtomicBool::new(false),
-            users: [AtomicU64::new(0), AtomicU64::new(0)],
+            users: [const { AtomicU64::new(0) }; LIST_WORDS],
             read_format: view_format,
             write_format: view_format,
             wants_twin: false,
@@ -223,19 +223,19 @@ impl HostTexture {
 
     /// A recording on one of `lists` uses it (`crate::submit::reclaim`).
     pub fn note_use(&self, lists: Lists) {
-        let bits = lists.bits();
-        #[expect(clippy::cast_possible_truncation, reason = "the two halves of the set")]
-        let (low, high) = (bits as u64, (bits >> 64) as u64);
-        self.users[0].fetch_or(low, Ordering::AcqRel);
-        self.users[1].fetch_or(high, Ordering::AcqRel);
+        for (word, bits) in self.users.iter().zip(lists.words()) {
+            if bits != 0 {
+                word.fetch_or(bits, Ordering::AcqRel);
+            }
+        }
     }
 
     /// The lists whose recordings have used it.
     #[must_use]
     pub fn users(&self) -> Lists {
-        let low = u128::from(self.users[0].load(Ordering::Acquire));
-        let high = u128::from(self.users[1].load(Ordering::Acquire));
-        Lists::from_bits(low | high << 64)
+        Lists::from_words(core::array::from_fn(|at| {
+            self.users[at].load(Ordering::Acquire)
+        }))
     }
 
     /// The host texture.
