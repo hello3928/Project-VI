@@ -8,7 +8,8 @@ use windows_sys::core::GUID;
 use super::async_call::AsyncBlock;
 use super::object::{AreaObject, This, method};
 use super::{
-    display, gdk, local_storage, network, package, query_api_impl, store, system, task_api, user,
+    display, features, gdk, local_storage, network, package, query_api_impl, store, system,
+    task_api, user,
 };
 use crate::com::{E_ABORT, E_FAIL, E_NOT_SUFFICIENT_BUFFER, E_NOTIMPL, HRESULT, S_OK};
 
@@ -422,4 +423,19 @@ fn the_games_store_id_names_its_package_and_no_other_does() {
     assert_eq!(hr, S_OK);
     let len = buffer.iter().position(|&b| b == 0).unwrap();
     assert_eq!(&buffer[..len], package::identifier().as_bytes());
+}
+
+#[test]
+fn the_served_areas_are_the_features_available() {
+    type Available = extern "system" fn(This, u32) -> u8;
+    let area = query(features::PROVIDER, features::PROVIDER);
+    let available = slot::<Available>(area, 0x18);
+    // Task queues, users, game saves and the store are served.
+    for feature in [16, 18, 7, 14] {
+        assert_eq!(available(area, feature), 1, "feature {feature}");
+    }
+    // Accessibility, speech, threads and streaming are not.
+    for feature in [0, 13, 17, 21, 99] {
+        assert_eq!(available(area, feature), 0, "feature {feature}");
+    }
 }
