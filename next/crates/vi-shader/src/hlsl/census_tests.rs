@@ -1,0 +1,347 @@
+//! A census of the user's shader pack through the HLSL stage and DXC,
+//! when `PVI_SHADER_PACK` names it: every distinct native program is
+//! translated, compiled and validated on a pool of [`WORKERS`] threads.
+//! The test prints counts and timings only: programs that emit HLSL,
+//! compile and validate, per stage; refusals by reason; DXC's errors by
+//! kind (digits and names stripped); total and median compile time.
+//!
+//! `PVI_CENSUS_LIMIT` caps the programs, `PVI_CENSUS_APPROX=1` lets split
+//! 64-lane waves approximate, and `PVI_CENSUS_DUMP` names a folder outside
+//! the repository for a few failing sources, for debugging.
+
+use std::collections::{BTreeMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use super::{Options, Signatures, Translation, translate};
+use crate::container::{NativeProgram, ShaderContainer, SignatureElement};
+use crate::dxc::{Dxc, DxcError, Job};
+use crate::isa::WaveSize;
+use crate::pack_tests::{MARKER, find_all, record};
+
+/// Compile threads.
+const WORKERS: usize = 12;
+/// Failing sources written per kind when dumping.
+const DUMPS_PER_KIND: usize = 3;
+
+struct Item {
+    program: NativeProgram,
+    inputs: Vec<SignatureElement>,
+    outputs: Vec<SignatureElement>,
+    prims: Vec<SignatureElement>,
+}
+
+#[derive(Default)]
+struct Tally {
+    total: BTreeMap<String, usize>,
+    emitted: BTreeMap<String, usize>,
+    compiled: BTreeMap<String, usize>,
+    validated: BTreeMap<String, usize>,
+    refused: BTreeMap<String, usize>,
+    dxc_errors: BTreeMap<String, usize>,
+    validator_errors: BTreeMap<String, usize>,
+    times: Vec<Duration>,
+    validate_time: Duration,
+    emit_time: Duration,
+    dumped: BTreeMap<String, usize>,
+}
+
+fn stage_key(p: &NativeProgram) -> String {
+    format!(
+        "{:?} wave{}",
+        p.stage,
+        if p.wave == WaveSize::Wave64 { 64 } else { 32 }
+    )
+}
+
+fn gather(data: &[u8], limit: usize) -> Vec<Item> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut add = |bytes: &[u8], out: &mut Vec<Item>| {
+        let Ok(c) = ShaderContainer::parse(bytes) else {
+            return;
+        };
+        for p in &c.programs {
+            let mut h = DefaultHasher::new();
+            (&p.code, p.wave == WaveSize::Wave64, p.stage, p.vgprs).hash(&mut h);
+            if out.len() < limit && seen.insert(h.finish()) {
+                out.push(Item {
+                    program: p.clone(),
+                    inputs: c.inputs.clone(),
+                    outputs: c.outputs.clone(),
+                    prims: c.primitive_outputs.clone(),
+                });
+            }
+        }
+    };
+    for at in find_all(data, MARKER) {
+        if let Some(bytes) = record(data, at) {
+            add(&bytes, &mut out);
+        }
+    }
+    for at in find_all(data, *b"DXBC") {
+        if crate::container::Dxbc::parse(&data[at..]).is_ok() {
+            add(&data[at..], &mut out);
+        }
+    }
+    out
+}
+
+/// DXC's first error line with digits and quoted names stripped.
+fn kind(message: &str) -> String {
+    let line = message
+        .lines()
+        .find(|l| l.contains("error"))
+        .unwrap_or_else(|| message.lines().next().unwrap_or(""));
+    let line = line.split("error:").nth(1).unwrap_or(line);
+    let mut out = String::new();
+    let mut quoted = false;
+    for ch in line.chars() {
+        match ch {
+            '\'' | '"' => {
+                quoted = !quoted;
+                out.push('\'');
+            }
+            _ if quoted => {}
+            '0'..='9' => {}
+            _ => out.push(ch),
+        }
+    }
+    out.trim().chars().take(120).collect()
+}
+
+fn dump(tally: &mut Tally, key: &str, t: &Translation) {
+    let Some(dir) = std::env::var_os("PVI_CENSUS_DUMP") else {
+        return;
+    };
+    let n = tally.dumped.entry(key.to_owned()).or_default();
+    if *n >= DUMPS_PER_KIND {
+        return;
+    }
+    *n += 1;
+    let name = format!("{:016x}.hlsl", t.interface.source_hash);
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(std::path::Path::new(&dir).join(name), &t.source);
+}
+
+#[allow(
+    clippy::many_single_char_names,
+    reason = "a test tally: t the translation, g the lock"
+)]
+fn run_one(dxc: &Dxc, item: &Item, options: Options, tally: &Mutex<Tally>) {
+    let key = stage_key(&item.program);
+    let sigs = Signatures {
+        inputs: &item.inputs,
+        outputs: &item.outputs,
+        primitive_outputs: &item.prims,
+    };
+    let started = Instant::now();
+    let t = translate(&item.program, sigs, &options);
+    let emit_time = started.elapsed();
+    let lock = || {
+        tally
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let t = match t {
+        Ok(t) => t,
+        Err(e) => {
+            let mut g = lock();
+            *g.total.entry(key).or_default() += 1;
+            *g.refused.entry(e.reason()).or_default() += 1;
+            g.emit_time += emit_time;
+            return;
+        }
+    };
+    let job = Job {
+        source: &t.source,
+        entry: t.interface.entry,
+        profile: t.interface.profile,
+        arguments: Translation::compile_arguments(),
+    };
+    let started = Instant::now();
+    let r = dxc.compile(&job);
+    let elapsed = started.elapsed();
+    let mut g = lock();
+    g.emit_time += emit_time;
+    *g.total.entry(key.clone()).or_default() += 1;
+    *g.emitted.entry(key.clone()).or_default() += 1;
+    count_compile(&mut g, key, r, elapsed, &t);
+}
+
+/// Counts one compile's outcome.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "g the tally, r the result, t the translation"
+)]
+fn count_compile(
+    g: &mut Tally,
+    key: String,
+    r: Result<crate::dxc::Compiled, DxcError>,
+    elapsed: Duration,
+    t: &Translation,
+) {
+    match r {
+        Ok(c) => {
+            *g.compiled.entry(key.clone()).or_default() += 1;
+            *g.validated.entry(key).or_default() += 1;
+            g.times.push(c.compile_time);
+            g.validate_time += c.validate_time;
+        }
+        Err(DxcError::Validate(m)) => {
+            *g.compiled.entry(key).or_default() += 1;
+            let k = kind(&m);
+            *g.validator_errors.entry(k.clone()).or_default() += 1;
+            g.times.push(elapsed);
+            dump(g, &format!("v{k}"), t);
+        }
+        Err(e) => {
+            let k = match &e {
+                DxcError::Compile(m) => kind(m),
+                other => format!("{other}"),
+            };
+            *g.dxc_errors.entry(k.clone()).or_default() += 1;
+            g.times.push(elapsed);
+            dump(g, &k, t);
+        }
+    }
+}
+
+fn report(t: &mut Tally, wall: Duration, programs: usize) {
+    eprintln!(
+        "hlsl census: {programs} distinct programs, wall {:.1} s",
+        wall.as_secs_f64()
+    );
+    for (k, n) in &t.total {
+        let get = |m: &BTreeMap<String, usize>| m.get(k).copied().unwrap_or(0);
+        eprintln!(
+            "hlsl census: {k}: {n} programs, {} emit, {} compile, {} validate",
+            get(&t.emitted),
+            get(&t.compiled),
+            get(&t.validated)
+        );
+    }
+    let mut refused: Vec<_> = t.refused.iter().collect();
+    refused.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+    for (r, n) in refused.iter().take(60) {
+        eprintln!("hlsl census: refused {r}: {n}");
+    }
+    for (m, title) in [
+        (&t.dxc_errors, "dxc error"),
+        (&t.validator_errors, "validator error"),
+    ] {
+        let mut v: Vec<_> = m.iter().collect();
+        v.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        for (k, n) in v.iter().take(25) {
+            eprintln!("hlsl census: {title} {k}: {n}");
+        }
+    }
+    t.times.sort_unstable();
+    let total: Duration = t.times.iter().sum();
+    let median = t.times.get(t.times.len() / 2).copied().unwrap_or_default();
+    eprintln!(
+        "hlsl census: DXC compile total {:.1} s over {} programs, median {:.1} ms; validation total {:.1} s; HLSL emission total {:.1} s",
+        total.as_secs_f64(),
+        t.times.len(),
+        median.as_secs_f64() * 1e3,
+        t.validate_time.as_secs_f64(),
+        t.emit_time.as_secs_f64()
+    );
+}
+
+#[test]
+fn the_users_shader_pack_translates_compiles_and_validates() {
+    let Some(path) = std::env::var_os("PVI_SHADER_PACK") else {
+        eprintln!("PVI_SHADER_PACK is not set; skipped");
+        return;
+    };
+    let dxc = match Dxc::shared() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("no DXC ({e}); skipped");
+            return;
+        }
+    };
+    let limit = std::env::var("PVI_CENSUS_LIMIT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(usize::MAX);
+    let options = Options {
+        approximate_halves: std::env::var("PVI_CENSUS_APPROX").is_ok_and(|v| v == "1"),
+        ..Options::default()
+    };
+    let data = std::fs::read(&path).expect("PVI_SHADER_PACK names a readable file");
+    let items = gather(&data, limit);
+    let tally = Mutex::new(Tally::default());
+    let next = AtomicUsize::new(0);
+    let started = Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..WORKERS {
+            s.spawn(|| {
+                for _ in 0..items.len() {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    run_one(dxc, item, options, &tally);
+                }
+            });
+        }
+    });
+    let mut t = tally.into_inner().expect("no worker panicked");
+    report(&mut t, started.elapsed(), items.len());
+    assert!(!items.is_empty(), "no programs found");
+}
+
+/// Debugging aid: `PVI_CENSUS_SHOW=<reason part>` writes the SSA text of
+/// a program refused for that reason to `PVI_CENSUS_DUMP` (outside the
+/// repository; `PVI_CENSUS_SKIP` skips the first ones).
+#[test]
+fn show_a_refused_program() {
+    let (Some(path), Ok(want), Some(dir)) = (
+        std::env::var_os("PVI_SHADER_PACK"),
+        std::env::var("PVI_CENSUS_SHOW"),
+        std::env::var_os("PVI_CENSUS_DUMP"),
+    ) else {
+        return;
+    };
+    let data = std::fs::read(&path).expect("readable pack");
+    let skip: usize = std::env::var("PVI_CENSUS_SKIP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut found = 0;
+    for item in gather(&data, usize::MAX) {
+        let sigs = Signatures {
+            inputs: &item.inputs,
+            outputs: &item.outputs,
+            primitive_outputs: &item.prims,
+        };
+        let Err(e) = translate(&item.program, sigs, &Options::default()) else {
+            continue;
+        };
+        if !e.reason().contains(&want) {
+            continue;
+        }
+        found += 1;
+        if found <= skip {
+            continue;
+        }
+        let code = item.program.patched_code();
+        let p = crate::isa::Program::decode(&code, item.program.wave).expect("decodes");
+        let cfg = crate::cfg::Cfg::build(&p).expect("graph");
+        let ir = crate::ir::Ir::build(
+            &p,
+            &cfg,
+            crate::ir::IrOptions {
+                vgprs: item.program.vgprs.max(1),
+            },
+        )
+        .expect("ir");
+        let _ = std::fs::create_dir_all(&dir);
+        let text = format!("{e:?}\n{}", ir.text(&p));
+        let _ = std::fs::write(std::path::Path::new(&dir).join("show.txt"), text);
+        eprintln!("written: {e:?}");
+        return;
+    }
+}
