@@ -9,8 +9,8 @@ use crate::shader::Stage;
 
 pub use vi_shader::hlsl::{
     ABI_VERSION, FIRST_PROGRAM_CONSTANT, HOST_CONSTANT_DWORDS, HostConstant, Interface,
-    MAX_USER_DATA, PixelOutput, SamplerUse, Stage as ProgramStage, TextureDim, UserData,
-    UserSource, VertexInput, ViewKind, ViewUse,
+    MAX_FIXED_SAMPLERS, MAX_USER_DATA, PixelOutput, SamplerUse, Stage as ProgramStage, TextureDim,
+    UserData, UserSource, VertexInput, ViewKind, ViewUse,
 };
 
 /// The pipeline stage a program of `stage` runs as.
@@ -55,8 +55,9 @@ pub fn empty(stage: ProgramStage, source_hash: u64) -> Interface {
 }
 
 /// Why `interface` cannot be bound, if it cannot: another contract
-/// version, a dword or table base past `b0`, or a host constant past
-/// `b1`'s dwords or of the host's own at another dword.
+/// version, a dword or table base past `b0`, a host constant past `b1`'s
+/// dwords or of the host's own at another dword, or more fixed samplers
+/// than a fixed-sampler table holds.
 #[must_use]
 pub fn check(interface: &Interface) -> Option<&'static str> {
     if interface.abi_version != ABI_VERSION {
@@ -82,10 +83,8 @@ pub fn check(interface: &Interface) -> Option<&'static str> {
     if interface.host_constants.iter().any(misplaced) {
         return Some("a host constant at a dword the host does not give it");
     }
-    // The root signatures bind t0-t3, space1; not yet the fixed-sampler
-    // table at t4.
-    if !interface.fixed_samplers.is_empty() {
-        return Some("fixed samplers in the fixed-sampler table, not bound yet");
+    if interface.fixed_samplers.len() > MAX_FIXED_SAMPLERS {
+        return Some("more fixed samplers than a fixed-sampler table holds");
     }
     None
 }
@@ -120,6 +119,10 @@ mod tests {
         assert!(check(&interface).is_some(), "past b1");
         interface.host_constants = vec![(7, sampler)];
         assert_eq!(check(&interface), None);
+        interface.fixed_samplers = vec![[1, 0, 0, 0]; MAX_FIXED_SAMPLERS];
+        assert_eq!(check(&interface), None, "a full fixed-sampler table");
+        interface.fixed_samplers.push([2, 0, 0, 0]);
+        assert!(check(&interface).is_some(), "past the table");
     }
 
     #[test]

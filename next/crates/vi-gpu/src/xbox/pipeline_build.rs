@@ -117,10 +117,15 @@ impl Build {
 
     /// The interfaces of its translated programs, once ready.
     pub(crate) fn interfaces(&self) -> impl Iterator<Item = &Interface> {
-        self.shaders
-            .iter()
-            .filter_map(|s| s.translated().and_then(core::result::Result::ok))
-            .map(|t| &t.interface)
+        self.programs().map(|(_, interface)| interface)
+    }
+
+    /// Its translated programs, once ready, with their interfaces.
+    pub(crate) fn programs(&self) -> impl Iterator<Item = (&Shader, &Interface)> {
+        self.shaders.iter().filter_map(|s| {
+            let translated = s.translated().and_then(core::result::Result::ok)?;
+            Some((s.as_ref(), &translated.interface))
+        })
     }
 }
 

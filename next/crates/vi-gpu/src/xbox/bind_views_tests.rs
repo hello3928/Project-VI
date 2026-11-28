@@ -1,0 +1,192 @@
+//! What version 3 of the binding contract added, bound end to end on the
+//! real GPU (WARP when there is none): fixed samplers read from the
+//! fixed-sampler table. The programs are HLSL of our own
+//! (`crate::xbox::test_programs`) and every descriptor is made by the
+//! title's own calls here; the tests skip without DXC (or a device).
+
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::core::GUID;
+
+use super::tests::{compute_pipeline, ready, view_heap};
+use crate::xbox::device::gpu_of;
+use crate::xbox::layout::ResourceDesc;
+use crate::xbox::object::{Hresult, S_OK, This};
+use crate::xbox::resource::tests::{committed_buffer, title_bytes, wait_fence};
+use crate::xbox::test_programs::{FIXED_SAMPLER_PROGRAM, FIXED_SAMPLES, SAMPLED_SIZE, installed};
+use crate::xbox::testing::{Status, device, iid, method, release, serial};
+
+type CreateCommitted = extern "system" fn(
+    This,
+    *const [u32; 5],
+    u32,
+    *const ResourceDesc,
+    u32,
+    *const core::ffi::c_void,
+    *const GUID,
+    *mut This,
+) -> Hresult;
+type CreateSrv = extern "system" fn(This, This, *const [u32; 10], u64);
+type CreateUav = extern "system" fn(This, This, This, *const [u32; 10], u64);
+type SetHeaps = extern "system" fn(This, u32, *const This);
+type SetPipeline = extern "system" fn(This, This);
+type SetTable = extern "system" fn(This, u32, u64);
+type Dispatch = extern "system" fn(This, u32, u32, u32);
+type Execute = extern "system" fn(This, u32, *const This);
+type Signal = extern "system" fn(This, This, u64) -> Hresult;
+type Reset = extern "system" fn(This, This, This) -> Hresult;
+
+/// A raw view of 64 bytes (`D3D12_UNORDERED_ACCESS_VIEW_DESC` as words).
+static RAW_VIEW: [u32; 10] = [39, 1, 0, 0, 16, 0, 0, 0, 1, 0];
+
+/// A queue, a list and a fence, and the fence's last value.
+struct Runner {
+    queue: This,
+    allocator: This,
+    list: This,
+    fence: This,
+    signalled: u64,
+}
+
+impl Runner {
+    fn new(device: This) -> Self {
+        let (queue, allocator, list, fence) = crate::xbox::queue::tests::objects(device);
+        Self {
+            queue,
+            allocator,
+            list,
+            fence,
+            signalled: 0,
+        }
+    }
+
+    /// Dispatches `groups` groups of `pipeline`, its table at `table` of
+    /// `heap`, once the pipeline is ready, and waits for the GPU.
+    fn dispatch(&mut self, heap: This, pipeline: This, table: u64, groups: u32) {
+        let list = self.list;
+        ready(pipeline);
+        if self.signalled > 0 {
+            let reset = method::<Reset>(list, 0x50);
+            assert_eq!(reset(list, self.allocator, core::ptr::null_mut()), S_OK);
+        }
+        method::<SetHeaps>(list, 0x100)(list, 1, &raw const heap);
+        method::<SetPipeline>(list, 0xc8)(list, pipeline);
+        method::<SetTable>(list, 0x118)(list, 0, table);
+        method::<Dispatch>(list, 0x70)(list, groups, 1, 1);
+        assert_eq!(method::<Status>(list, 0x48)(list), S_OK);
+        method::<Execute>(self.queue, 0x50)(self.queue, 1, &raw const list);
+        self.signalled += 1;
+        let signal = method::<Signal>(self.queue, 0x80);
+        assert_eq!(signal(self.queue, self.fence, self.signalled), S_OK);
+        wait_fence(self.fence, self.signalled);
+    }
+
+    fn release(self) {
+        for object in [self.list, self.allocator, self.fence, self.queue] {
+            release(object, 1);
+        }
+    }
+}
+
+/// The word at title address `at`.
+fn word(at: u64) -> u32 {
+    u32::from_le_bytes(title_bytes(at, 4).try_into().unwrap())
+}
+
+/// The title address of the live resource `this`.
+fn address(this: This) -> u64 {
+    // SAFETY: a live resource of the test's.
+    unsafe { crate::xbox::resource::resource(this) }.address()
+}
+
+/// A [`SAMPLED_SIZE`] RGBA8 texture of the title's, in its tiled layout,
+/// holding a pattern of distinct texels, and the pattern (linear).
+fn patterned_texture(device: This) -> (This, Vec<u8>) {
+    let (width, height) = SAMPLED_SIZE;
+    let desc = ResourceDesc {
+        dimension: 3,
+        width: u64::from(width),
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28,
+        sample_count: 1,
+        ..ResourceDesc::default()
+    };
+    let heap = [1u32, 0, 0, 0, 0];
+    let mut texture = core::ptr::null_mut();
+    let made = method::<CreateCommitted>(device, 0xd8)(
+        device,
+        &raw const heap,
+        0,
+        &raw const desc,
+        0,
+        core::ptr::null(),
+        &iid::<ID3D12Resource>(),
+        &raw mut texture,
+    );
+    assert_eq!(made, S_OK);
+    // SAFETY: as in `address`.
+    let body = unsafe { crate::xbox::resource::resource(texture) };
+    let layout = vi_formats::Layout::new(&crate::xbox::layout::surface(body.desc()).unwrap());
+    let layout = layout.unwrap();
+    let pattern: Vec<u8> = (0..width * height * 4)
+        .map(|i| u8::try_from(i * 7 % 251).unwrap())
+        .collect();
+    let tiled = title_bytes(body.address(), usize::try_from(layout.size()).unwrap());
+    layout.tile_surface(tiled, &pattern).unwrap();
+    (texture, pattern)
+}
+
+#[test]
+fn a_compute_program_samples_with_the_fixed_samplers_of_its_table() {
+    let _serial = serial();
+    if !installed() {
+        return;
+    }
+    let Some(device) = device() else {
+        return;
+    };
+    let (texture, pattern) = patterned_texture(device);
+    let result = committed_buffer(device, 256);
+    title_bytes(address(result), 256).fill(0);
+    let (heap, start) = view_heap(device);
+    method::<CreateSrv>(device, 0x90)(device, texture, core::ptr::null(), start);
+    let create_uav = method::<CreateUav>(device, 0x98);
+    create_uav(
+        device,
+        result,
+        core::ptr::null_mut(),
+        &raw const RAW_VIEW,
+        start + 32,
+    );
+    let pipeline = compute_pipeline(device, FIXED_SAMPLER_PROGRAM);
+    let mut runner = Runner::new(device);
+    runner.dispatch(heap, pipeline, start, 1);
+    let texel = |(x, y): (u32, u32)| {
+        let at = usize::try_from((y * SAMPLED_SIZE.0 + x) * 4).unwrap();
+        u32::from_le_bytes(pattern[at..at + 4].try_into().unwrap())
+    };
+    for (k, &at) in (0u64..).zip(FIXED_SAMPLES.iter()) {
+        assert_eq!(
+            word(address(result) + 4 * k),
+            texel(at),
+            "sample {k} at {at:?}"
+        );
+    }
+    // SAFETY: the live device the test holds.
+    let gpu = unsafe { gpu_of(device) };
+    let tables = gpu.fixed_samplers().tables();
+    title_bytes(address(result), 256).fill(0);
+    runner.dispatch(heap, pipeline, start, 1);
+    assert_eq!(word(address(result) + 20), texel(FIXED_SAMPLES[5]));
+    assert_eq!(
+        gpu.fixed_samplers().tables(),
+        tables,
+        "the program kept its table"
+    );
+    runner.release();
+    for object in [pipeline, heap, result, texture] {
+        release(object, 1);
+    }
+    release(device, 1);
+}

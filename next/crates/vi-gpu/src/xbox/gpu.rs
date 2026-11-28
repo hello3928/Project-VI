@@ -30,7 +30,7 @@ use crate::section::{SectionBuffer, SectionCounts, SectionHeaps};
 use crate::submit::{CommandPool, MAX_COMMAND_LISTS, PoolCounts, Recording};
 use crate::texture::HostTexture;
 use crate::xbox::fence_watch::FenceWatch;
-use crate::xbox::fixed_samplers::{FixedSamplers, MAX_FIXED_SAMPLERS};
+use crate::xbox::fixed_samplers::{FixedSamplers, MAX_DISTINCT_FIXED_SAMPLERS};
 use crate::xbox::frame::FrameClock;
 use crate::xbox::page_pool::PagePools;
 use crate::xbox::page_views::PageViews;
@@ -184,9 +184,9 @@ impl Gpu {
         let samplers = DescriptorCache::with_fixed(
             host,
             CacheKind::Samplers,
-            MAX_HOST_SAMPLER_SLOTS - MAX_FIXED_SAMPLERS,
+            MAX_HOST_SAMPLER_SLOTS - MAX_DISTINCT_FIXED_SAMPLERS,
             1,
-            MAX_FIXED_SAMPLERS,
+            MAX_DISTINCT_FIXED_SAMPLERS,
         )?;
         let host_heaps = [views.heap().clone(), samplers.heap().clone()];
         let roots = Arc::new(RootSignatures::new(host.device())?);
@@ -206,7 +206,7 @@ impl Gpu {
             frames: FrameClock::default(),
             targets: TargetHeaps::new(host.device())?,
             page_pools: Mutex::new(PagePools::default()),
-            fixed_samplers: FixedSamplers::default(),
+            fixed_samplers: FixedSamplers::new(host.device())?,
             computed: RateLimited::new(
                 "views read at computed indices are bound as the slot table holds them",
             ),
