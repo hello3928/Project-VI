@@ -145,6 +145,13 @@ impl Recorded {
     }
 }
 
+/// Whether copied home `host` starts on a 64 KiB page of title memory, so
+/// that the page table can map its pages (`crate::xbox::page_views`).
+fn starts_a_page(host: &HostBuffer) -> bool {
+    host.title_address()
+        .is_multiple_of(crate::xbox::layout::KIB_64)
+}
+
 /// The device-wide host state.
 #[derive(Debug)]
 pub(crate) struct Gpu {
@@ -531,8 +538,10 @@ impl Gpu {
         let Some((home, users)) = removed else {
             return;
         };
-        if let Home::Buffer(BufferHome::Section { buffer, .. }) = &home {
-            self.release_section(buffer, epoch);
+        match &home {
+            Home::Buffer(BufferHome::Section { buffer, .. }) => self.release_section(buffer, epoch),
+            Home::Buffer(BufferHome::Copied(host)) => self.unmap_copy(host, epoch),
+            Home::Texture(_) => {}
         }
         let lists = users | viewers | self.pool().in_flight();
         self.resources().entomb(Stamp::new(epoch, lists), home);
@@ -625,6 +634,16 @@ impl Gpu {
     pub(crate) fn free_title_memory(&self, memory: crate::xbox::hle::TitleAllocation) {
         let (at, bytes) = (memory.address(), memory.bytes());
         self.sections.free_when_closed(at, bytes, Box::new(memory));
+    }
+
+    /// The copied home `host` of a released buffer leaves the page table,
+    /// if it was in it; its views are kept for the lists in flight until
+    /// they pass `epoch`.
+    pub(crate) fn unmap_copy(&self, host: &HostBuffer, epoch: u64) {
+        if starts_a_page(host) {
+            self.pages
+                .unmap(host.title_address(), host.bytes(), epoch, self.pool());
+        }
     }
 
     /// One title buffer less uses `buffer`'s mapping; the last one unmaps
@@ -728,7 +747,13 @@ impl Gpu {
         // while its table entry is live, and copies in only then.
         let made = made.and_then(|at| unsafe { HostBuffer::new(self.pool.device(), at, bytes) });
         match made {
-            Ok(host) => Some(BufferHome::Copied(Arc::new(host))),
+            Ok(host) => {
+                if starts_a_page(&host) {
+                    self.pages
+                        .map(self, host.resource(), host.title_address(), host.bytes());
+                }
+                Some(BufferHome::Copied(Arc::new(host)))
+            }
             Err(error) => {
                 if let Some(count) = self.no_buffer.tick() {
                     tracing::warn!(%error, count, "{}", self.no_buffer.message());
