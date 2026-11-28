@@ -3,7 +3,8 @@
 //! graph, its SSA form, its structured form and its resource list. The
 //! test prints counts only (programs passing each stage, refusals by
 //! reason, what the stages found), never contents. The old translator's
-//! IR and structuring run on the same programs as an oracle.
+//! IR and structuring run on the same programs as an oracle, unless
+//! `PVI_SHADER_NO_ORACLE` is set.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -101,7 +102,9 @@ fn old_structured(code: &[u32], wave: WaveSize, vgprs: u16) -> bool {
 fn run(p: &NativeProgram) -> Outcome {
     let mut o = Outcome::default();
     let code = p.patched_code();
-    o.old_structured = Some(old_structured(&code, p.wave, p.vgprs));
+    if std::env::var_os("PVI_SHADER_NO_ORACLE").is_none() {
+        o.old_structured = Some(old_structured(&code, p.wave, p.vgprs));
+    }
     let Ok(program) = Program::decode(&code, p.wave) else {
         o.failed = Some(("decode", String::new()));
         return o;
@@ -149,16 +152,37 @@ struct Census {
 
 const STAGES: [&str; 5] = ["decode", "cfg", "ir", "structure", "resource"];
 
+fn key(p: &NativeProgram) -> u64 {
+    let mut h = DefaultHasher::new();
+    (&p.code, p.wave == WaveSize::Wave64, p.vgprs, p.stage).hash(&mut h);
+    h.finish()
+}
+
+/// Runs each distinct program once, on every core.
+fn run_all(programs: &[NativeProgram]) -> HashMap<u64, Outcome> {
+    let mut distinct: HashMap<u64, &NativeProgram> = HashMap::new();
+    for p in programs {
+        distinct.entry(key(p)).or_insert(p);
+    }
+    let list: Vec<(u64, &NativeProgram)> = distinct.into_iter().collect();
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let chunk = list.len().div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        let workers: Vec<_> = list
+            .chunks(chunk)
+            .map(|part| s.spawn(move || part.iter().map(|&(k, p)| (k, run(p))).collect::<Vec<_>>()))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("a census worker finishes"))
+            .collect()
+    })
+}
+
 impl Census {
     fn program(&mut self, p: &NativeProgram) {
         self.programs += 1;
-        let mut h = DefaultHasher::new();
-        (&p.code, p.wave == WaveSize::Wave64, p.vgprs, p.stage).hash(&mut h);
-        let o = self
-            .cache
-            .entry(h.finish())
-            .or_insert_with(|| run(p))
-            .clone();
+        let o = self.cache.get(&key(p)).cloned().unwrap_or_default();
         let reached = o
             .failed
             .as_ref()
@@ -179,11 +203,10 @@ impl Census {
         }
     }
 
-    fn container(&mut self, bytes: &[u8]) {
-        if let Ok(c) = ShaderContainer::parse(bytes) {
-            for p in &c.programs {
-                self.program(p);
-            }
+    fn run(&mut self, programs: &[NativeProgram]) {
+        self.cache = run_all(programs);
+        for p in programs {
+            self.program(p);
         }
     }
 
@@ -218,17 +241,24 @@ fn the_users_shader_pack_goes_through_the_middle_stages() {
         return;
     };
     let data = std::fs::read(&path).expect("PVI_SHADER_PACK names a readable file");
-    let mut census = Census::default();
+    let mut programs = Vec::new();
+    let mut add = |bytes: &[u8]| {
+        if let Ok(c) = ShaderContainer::parse(bytes) {
+            programs.extend(c.programs);
+        }
+    };
     for at in find_all(&data, MARKER) {
         if let Some(bytes) = record(&data, at) {
-            census.container(&bytes);
+            add(&bytes);
         }
     }
     for at in find_all(&data, *b"DXBC") {
         if crate::container::Dxbc::parse(&data[at..]).is_ok() {
-            census.container(&data[at..]);
+            add(&data[at..]);
         }
     }
+    let mut census = Census::default();
+    census.run(&programs);
     census.report();
     assert!(census.programs > 0, "no programs found");
 }
