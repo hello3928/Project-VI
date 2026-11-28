@@ -2,10 +2,10 @@
 //! group and then by name (bytewise), as [`crate::registry::ExportTable`]
 //! checks when the crate compiles.
 //!
-use crate::registry::Family::{Files, Memory, Process, Sync, Threads, Time};
-use crate::registry::Group::{Crt, Kernel, Msvcp};
+use crate::registry::Family::{Files, Gdk, Memory, Process, Sync, Threads, Time};
+use crate::registry::Group::{Crt, Kernel, Msvcp, XGameRuntime};
 use crate::registry::{Export, Group, Ordinal};
-use crate::{files, memory, process, sync, threads, time};
+use crate::{files, gdk, memory, process, sync, threads, time};
 
 use crate::audio::exports as audio;
 use crate::net::{winhttp, winsock};
@@ -1090,6 +1090,55 @@ pub(crate) const EXPORTS: &[Export] = &[
         "XMemVirtualQuery",
         Memory,
         memory::xmem_virtual_query as *const (),
+    ),
+    // xgameruntime.dll
+    ours(
+        XGameRuntime,
+        "InitializeApiImpl",
+        Gdk,
+        gdk::initialize_api_impl as *const (),
+    ),
+    ours(
+        XGameRuntime,
+        "InitializeApiImplEx",
+        Gdk,
+        gdk::initialize_api_impl_ex as *const (),
+    ),
+    ours(
+        XGameRuntime,
+        "InitializeApiImplEx2",
+        Gdk,
+        gdk::initialize_api_impl_ex2 as *const (),
+    ),
+    ours(
+        XGameRuntime,
+        "QueryApiImpl",
+        Gdk,
+        gdk::query_api_impl as *const (),
+    ),
+    ours(
+        XGameRuntime,
+        "UninitializeApiImpl",
+        Gdk,
+        gdk::uninitialize_api_impl as *const (),
+    ),
+    ours(
+        XGameRuntime,
+        "XErrorReport",
+        Gdk,
+        gdk::x_error_report as *const (),
+    ),
+    ours(
+        XGameRuntime,
+        "XGameRuntimeInitialize",
+        Gdk,
+        gdk::xgame_runtime_initialize as *const (),
+    ),
+    ours(
+        XGameRuntime,
+        "XGameRuntimeUninitialize",
+        Gdk,
+        gdk::xgame_runtime_uninitialize as *const (),
     ),
 ];
 

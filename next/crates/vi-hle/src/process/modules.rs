@@ -46,7 +46,7 @@ use crate::registry::{self, Group, Resolution, Symbol, TABLE};
 use crate::runtime::runtime;
 
 /// The console-only groups, which are pseudo modules here.
-const PSEUDO_GROUPS: [Group; 7] = [
+const PSEUDO_GROUPS: [Group; 8] = [
     Group::AcpHal,
     Group::Chad,
     Group::GameInput,
@@ -54,6 +54,7 @@ const PSEUDO_GROUPS: [Group; 7] = [
     Group::Xapu,
     Group::Xcrdapi,
     Group::Xg,
+    Group::XGameRuntime,
 ];
 
 /// What a pseudo module's handle points at: zeroed memory, so a title that

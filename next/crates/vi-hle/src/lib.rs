@@ -34,6 +34,7 @@ mod boundary;
 mod com;
 pub mod error;
 pub mod files;
+pub mod gdk;
 pub mod handles;
 mod host;
 pub mod input;
