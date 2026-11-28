@@ -260,6 +260,37 @@ impl TitleMemory {
         Arc::new(pages::ConsolePages::new(Arc::clone(&self.console)))
     }
 
+    /// Maps at `at`, page after page, what the 64 KiB pages at `sources`
+    /// show, in console memory (`ConsoleMemory::map_shown`): a tiled
+    /// resource's page mapping, which `d3d12_xs.dll`'s queues make.
+    ///
+    /// # Errors
+    /// What `ConsoleMemory::map_shown` refuses with.
+    pub fn map_shown(&self, at: u64, sources: &[u64]) -> Result<(), MemoryError> {
+        let mut addresses = [vi_memory::TitleAddress::new(0); vi_memory::console::MAX_SHOWN_PAGES];
+        let n = sources.len().min(addresses.len());
+        for (to, &from) in addresses.iter_mut().zip(sources) {
+            *to = vi_memory::TitleAddress::new(from);
+        }
+        if sources.len() > n {
+            return Err(MemoryError::BadSize {
+                what: "pages mapped from what other addresses show",
+                value: u64::try_from(sources.len()).unwrap_or(u64::MAX),
+                ceiling: u64::try_from(n).unwrap_or(0),
+            });
+        }
+        self.with(|c| c.map_shown(vi_memory::TitleAddress::new(at), &addresses[..n]))
+    }
+
+    /// Unmaps whatever console memory's `[at, at + len)` shows, inside one
+    /// reservation (`ConsoleMemory::unmap`).
+    ///
+    /// # Errors
+    /// What `ConsoleMemory::unmap` refuses with.
+    pub fn unmap(&self, at: u64, len: u64) -> Result<(), MemoryError> {
+        self.with(|c| c.unmap(vi_memory::TitleAddress::new(at), len))
+    }
+
     /// Whether `address` lies in console memory's arenas (never before
     /// first use).
     pub(crate) fn contains(&self, address: usize) -> bool {
