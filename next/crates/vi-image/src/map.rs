@@ -17,6 +17,8 @@
 
 use std::ptr::NonNull;
 
+use windows_sys::Win32::Foundation::HANDLE;
+
 use crate::bind::{self, BindReport, Resolver, SlotValue};
 use crate::os::{FunctionTable, PAGE_SIZE, Protection, Region};
 use crate::pe::reader::widen;
@@ -298,6 +300,44 @@ impl MappedImage {
             // SAFETY: forwarded from the caller.
             Some(tls) => unsafe { tls.attach(attach) },
             None => Ok(ThreadTls::none(attach)),
+        }
+    }
+
+    /// As [`Self::attach_thread`], for the rest of the calling thread's
+    /// life: no guard detaches it, its callbacks never hear the detach and
+    /// its block goes once the thread has ended (or with the image). For a
+    /// DLL loaded at run time, attached on the thread that loads it. Does
+    /// nothing for an image without static TLS.
+    ///
+    /// # Errors
+    /// [`ImageError::AlreadyAttached`] when the thread already is.
+    ///
+    /// # Safety
+    /// As [`Self::attach_thread`], and the image stays mapped while the
+    /// thread runs its code.
+    pub unsafe fn attach_thread_for_life(&self, attach: TlsAttach) -> Result<(), ImageError> {
+        match &self.tls {
+            // SAFETY: forwarded from the caller.
+            Some(tls) => unsafe { tls.attach_for_life(attach) },
+            None => Ok(()),
+        }
+    }
+
+    /// Gives another running thread of this process (`thread`, its id, and
+    /// `handle`, a handle to it) a TLS block copied from the image's
+    /// template, without running callbacks: what the OS loader does for the
+    /// threads that already run when it loads a DLL at run time. Returns
+    /// whether the image has static TLS.
+    ///
+    /// # Errors
+    /// [`ImageError::AlreadyAttached`] if the thread has a block of the
+    /// image; [`ImageError::Os`] if its TEB cannot be found or the image's
+    /// slot is past the thread's inline slots and it has no expansion
+    /// array yet.
+    pub fn give_thread_tls(&self, thread: u32, handle: HANDLE) -> Result<bool, ImageError> {
+        match &self.tls {
+            Some(tls) => tls.give(thread, handle).map(|()| true),
+            None => Ok(false),
         }
     }
 

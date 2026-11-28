@@ -159,3 +159,55 @@ fn a_thread_that_ends_without_detaching_leaves_its_block_to_the_image() {
     // Dropping the image frees the rest with it.
     drop(image);
 }
+
+#[test]
+fn a_thread_attached_for_life_keeps_its_block_without_a_detach() {
+    let image = bound(base_for(10));
+    let add = function1(&image, text(F_TLS_ADD));
+    let reason = || read_u32(&image, DATA + CALLBACK_REASON);
+    let count = || read_u32(&image, DATA + CALLBACK_COUNT);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // SAFETY: imports are bound, and the callback only writes `.data`.
+            unsafe { image.attach_thread_for_life(TlsAttach::Process) }.unwrap();
+            assert_eq!((reason(), count()), (1, 1), "DLL_PROCESS_ATTACH");
+            assert_eq!(add(2), TLS_VALUES[1] + 2);
+            // SAFETY: as above.
+            let again = unsafe { image.attach_thread(TlsAttach::Thread) };
+            assert!(matches!(again, Err(ImageError::AlreadyAttached)));
+        });
+    });
+    assert_eq!(count(), 1, "no detach was heard");
+    assert_eq!(image.tls_threads(), 1, "the block goes with the image");
+}
+
+#[test]
+fn a_running_thread_given_a_block_reads_a_fresh_template_and_hears_nothing() {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::{Arc, Barrier};
+    let image = bound(base_for(11));
+    let add = function1(&image, text(F_TLS_ADD));
+    let count = || read_u32(&image, DATA + CALLBACK_COUNT);
+    let given = Arc::new(Barrier::new(2));
+    let read = Arc::new(Barrier::new(2));
+    let thread = {
+        let (given, read) = (Arc::clone(&given), Arc::clone(&read));
+        std::thread::spawn(move || {
+            given.wait();
+            let value = add(1);
+            read.wait();
+            value
+        })
+    };
+    let handle = thread.as_raw_handle();
+    // SAFETY: a handle to a running thread of ours.
+    let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(handle) };
+    assert!(image.give_thread_tls(id, handle).unwrap());
+    let twice = image.give_thread_tls(id, handle);
+    assert!(matches!(twice, Err(ImageError::AlreadyAttached)));
+    given.wait();
+    read.wait();
+    assert_eq!(thread.join().unwrap(), TLS_VALUES[1] + 1);
+    assert_eq!(count(), 0, "no callback runs for a thread given a block");
+    assert_eq!(image.tls_threads(), 1);
+}

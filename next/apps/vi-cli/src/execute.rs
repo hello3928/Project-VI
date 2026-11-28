@@ -9,7 +9,9 @@
 //! title thread setup, so every thread the title makes gets their TLS.
 //! The title's main thread then starts with the executable's stack size:
 //! TLS callbacks and `DllMain`s for process attach, then the entry point
-//! (`vi_hle::TitleImages`).
+//! (`vi_hle::TitleImages`). A DLL the title loads at run time is bound as
+//! the startup ones are ([`RunnerBinding`]): `vi-hle`, our D3D12.X, then
+//! the title's DLLs, and the crash reporter learns of it.
 //!
 //! This thread waits for the title to end, which only it or the user
 //! decides: the title by ending its process (`exit`, `ExitProcess`, its
@@ -22,6 +24,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+use vi_image::{Resolution, UnresolvedHandler};
 
 use anyhow::{Context, Result};
 use vi_hle::memory::HookTable;
@@ -61,12 +65,47 @@ pub struct Ending {
     pub clean: bool,
 }
 
-/// Runs the bound title until it ends; returns how it ended.
+/// What DLLs the title loads at run time are bound with: our D3D12.X
+/// after `vi-hle`, the runner's unresolved-import handler, and the crash
+/// reporter, which learns of each.
+#[derive(Debug)]
+struct RunnerBinding {
+    crash: Arc<CrashReporter>,
+    handler: UnresolvedHandler,
+}
+
+impl vi_hle::LateBinding for RunnerBinding {
+    fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        crate::run::gpu_export(dll, symbol)
+    }
+
+    fn unresolved(&self) -> UnresolvedHandler {
+        self.handler
+    }
+
+    fn mapped(&self, image: &MappedImage) {
+        if let Err(error) = self.crash.add_image(image) {
+            tracing::warn!(image = image.name(), %error, "the crash reporter cannot name this DLL");
+        }
+    }
+
+    fn unmapped(&self, base: usize) {
+        self.crash.remove_module(base);
+    }
+}
+
+/// Runs the bound title until it ends; returns how it ended. `handler` is
+/// what a call to an import nobody provides runs, in DLLs loaded later
+/// too.
 ///
 /// # Errors
 /// When the configuration, the crash log, the drives or the main thread
 /// cannot be set up; then no title code has run.
-pub fn execute(bound: Bound, arguments: &[std::ffi::OsString]) -> Result<Ending> {
+pub fn execute(
+    bound: Bound,
+    arguments: &[std::ffi::OsString],
+    handler: UnresolvedHandler,
+) -> Result<Ending> {
     let exe_path = std::path::absolute(&bound.exe.1).context("the executable's path")?;
     let title = title_folder(&exe_path)?;
     let config = vi_core::Config::load()?;
@@ -74,8 +113,13 @@ pub fn execute(bound: Bound, arguments: &[std::ffi::OsString]) -> Result<Ending>
     let crash_log = data.join("crashes.log");
     let crash = CrashReporter::install(&crash_log)
         .with_context(|| format!("crash log {}", crash_log.display()))?;
+    let crash = Arc::new(crash);
     println!("crash log      {}", crash_log.display());
     let images = title_images(bound, &exe_path, &crash)?;
+    images.late().set_binding(Arc::new(RunnerBinding {
+        crash: Arc::clone(&crash),
+        handler,
+    }));
     vi_hle::install_drives(&config, &title)?;
     let rt = vi_hle::runtime();
     install_hooks(rt, images.exe())?;

@@ -186,6 +186,22 @@ impl StaticTls {
         self.blocks.len()
     }
 
+    /// Gives the calling thread a fresh block in the slot; its id and the
+    /// block.
+    fn install_block(&self) -> Result<(u32, *mut u8), ImageError> {
+        if self.blocks.is_attached() {
+            return Err(ImageError::AlreadyAttached);
+        }
+        // SAFETY: no arguments.
+        let thread = unsafe { GetCurrentThreadId() };
+        let block = self.blocks.attach(self.new_block()?)?;
+        if let Err(error) = self.slot.set(block.cast::<c_void>()) {
+            self.blocks.forget(thread);
+            return Err(error);
+        }
+        Ok((thread, block))
+    }
+
     /// A fresh block from the template.
     fn new_block(&self) -> Result<AlignedBlock, ImageError> {
         let mut block = AlignedBlock::zeroed(self.block_size, self.alignment)?;
@@ -201,16 +217,7 @@ impl StaticTls {
     /// Runs title code: the image's imports are bound, and it stays mapped
     /// while the returned guard lives.
     pub(crate) unsafe fn attach(&self, attach: TlsAttach) -> Result<ThreadTls<'_>, ImageError> {
-        if self.blocks.is_attached() {
-            return Err(ImageError::AlreadyAttached);
-        }
-        // SAFETY: no arguments.
-        let thread = unsafe { GetCurrentThreadId() };
-        let block = self.blocks.attach(self.new_block()?)?;
-        if let Err(error) = self.slot.set(block.cast::<c_void>()) {
-            self.blocks.forget(thread);
-            return Err(error);
-        }
+        let (thread, block) = self.install_block()?;
         let (on_attach, _) = attach.reasons();
         // SAFETY: forwarded from the caller.
         unsafe { self.run_callbacks(on_attach) };
@@ -221,6 +228,39 @@ impl StaticTls {
             attach,
             _same_thread: PhantomData,
         })
+    }
+
+    /// Gives the calling thread its block and runs the callbacks with the
+    /// attach reason, for the rest of the thread's life: no guard detaches
+    /// it, and its block goes when the thread has ended. For a DLL loaded
+    /// at run time, whose loading thread holds no guard of it.
+    ///
+    /// # Safety
+    /// As [`Self::attach`], and the image stays mapped while the thread
+    /// runs its code.
+    pub(crate) unsafe fn attach_for_life(&self, attach: TlsAttach) -> Result<(), ImageError> {
+        self.install_block()?;
+        let (on_attach, _) = attach.reasons();
+        // SAFETY: forwarded from the caller.
+        unsafe { self.run_callbacks(on_attach) };
+        Ok(())
+    }
+
+    /// Gives another running thread, `thread` (its id and a handle to it),
+    /// a block from the template without running callbacks, as the OS
+    /// loader does for the threads that already run when it loads a DLL.
+    pub(crate) fn give(
+        &self,
+        thread: u32,
+        handle: windows_sys::Win32::Foundation::HANDLE,
+    ) -> Result<(), ImageError> {
+        let owned = blocks::duplicate(handle)?;
+        let block = self.blocks.adopt(thread, owned, self.new_block()?)?;
+        if let Err(error) = self.slot.set_for(handle, block.cast::<c_void>()) {
+            self.blocks.forget(thread);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// # Safety

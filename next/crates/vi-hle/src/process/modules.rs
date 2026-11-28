@@ -18,11 +18,13 @@
 //! host's, but `GetProcAddress` on it still goes through our table first,
 //! so the title reaches our functions however it asks. `LoadLibrary` of a
 //! host DLL loads from System32 only, as import binding does, and only DLLs
-//! the [`HostPolicy`] allows; anything else fails with
+//! the [`HostPolicy`] allows; a title DLL in the executable's folder that
+//! nothing imports is mapped then ([`super::late`]), and `FreeLibrary`
+//! unloads it after its last reference; anything else fails with
 //! `ERROR_MOD_NOT_FOUND`, logged.
 //!
-//! **What is unknown.** A title DLL the title loads itself that nothing
-//! imports is not mapped yet; it fails as not found, logged with the hint.
+//! **What is unknown.** The flags of `LoadLibraryEx`; they are ignored, and
+//! every load searches as above.
 
 use std::path::Path;
 
@@ -107,9 +109,9 @@ fn module_file(path: &str) -> String {
 fn loaded(name: &str) -> Option<Module> {
     let file = module_file(name);
     if let Some(images) = runtime().title_images()
-        && let Some(image) = images.find_file(&file)
+        && let Some(base) = images.base_of_file(&file)
     {
-        return Some(Module::Title(image.base()));
+        return Some(Module::Title(base));
     }
     Group::of(&file)
         .filter(|group| PSEUDO_GROUPS.contains(group))
@@ -124,7 +126,7 @@ fn of_handle(handle: HMODULE) -> Module {
     }
     match runtime().title_images() {
         Some(images) if address == 0 => Module::Title(images.exe().base()),
-        Some(images) if images.at_base(address).is_some() => Module::Title(address),
+        Some(images) if images.has_base(address) => Module::Title(address),
         _ => Module::Host(handle),
     }
 }
@@ -215,8 +217,8 @@ fn module_path(module: HMODULE) -> Option<Vec<u16>> {
     match of_handle(module) {
         Module::Title(base) => images
             .as_ref()
-            .and_then(|images| images.at_base(base))
-            .map(|(_, path)| path.as_os_str().to_string_lossy().encode_utf16().collect()),
+            .and_then(|images| images.path_at(base))
+            .map(|path| path.as_os_str().to_string_lossy().encode_utf16().collect()),
         Module::Pseudo(group) => {
             let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
             let path = format!(r"{system}\System32\{}", group.host_dll());
@@ -347,14 +349,16 @@ fn proc_address(module: Module, symbol: Symbol<'_>) -> Option<usize> {
     match module {
         Module::Title(base) => {
             let images = runtime().title_images()?;
-            let (image, _) = images.at_base(base)?;
-            match image.export(&import_symbol(symbol))? {
-                ExportAddress::Address(address) => Some(address),
-                ExportAddress::Forward(forward) => {
-                    let dll = format!("{}.dll", forward.dll);
-                    found(registry::resolve(&dll, forward_symbol(&forward.symbol)))
-                }
-            }
+            let symbol = import_symbol(symbol);
+            images
+                .with_image(base, |image| match image.export(&symbol)? {
+                    ExportAddress::Address(address) => Some(address),
+                    ExportAddress::Forward(forward) => {
+                        let dll = format!("{}.dll", forward.dll);
+                        found(registry::resolve(&dll, forward_symbol(&forward.symbol)))
+                    }
+                })
+                .flatten()
         }
         Module::Pseudo(group) => TABLE
             .find(group, symbol)
@@ -404,10 +408,17 @@ fn load(name: Option<Vec<u16>>) -> HMODULE {
     let Some(text) = name_text(name) else {
         return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
     };
+    let file = module_file(&text);
+    // A DLL loaded at run time gains a reference with each load.
+    if let Some(base) = runtime()
+        .title_images()
+        .and_then(|images| images.add_reference(&file))
+    {
+        return base as HMODULE;
+    }
     if let Some(module) = loaded(&text) {
         return to_handle(module);
     }
-    let file = module_file(&text);
     if HostPolicy::DEFAULT.allows(&file) {
         let wide: Vec<u16> = file.encode_utf16().chain([0]).collect();
         // SAFETY: a NUL-terminated name; System32 only.
@@ -419,8 +430,24 @@ fn load(name: Option<Vec<u16>>) -> HMODULE {
             )
         };
     }
-    refuse(&file);
-    fail(ERROR_MOD_NOT_FOUND, std::ptr::null_mut())
+    let late = runtime()
+        .title_images()
+        .and_then(|images| images.load_late(&file));
+    match late {
+        Some(Ok(base)) => base as HMODULE,
+        Some(Err(code)) => {
+            tracing::warn!(
+                dll = file,
+                code,
+                "a title DLL could not be loaded at run time"
+            );
+            fail(code, std::ptr::null_mut())
+        }
+        None => {
+            refuse(&file);
+            fail(ERROR_MOD_NOT_FOUND, std::ptr::null_mut())
+        }
+    }
 }
 
 /// Logs a refused load, rate-limited; says when the title ships the DLL.
@@ -432,7 +459,7 @@ fn refuse(file: &str) {
         .title_images()
         .is_some_and(|images| images.folder().join(file).is_file());
     let hint = if shipped {
-        "a title DLL that nothing imports, which is not mapped"
+        "a title DLL that could not be mapped"
     } else {
         "neither the title's nor a host DLL the policy allows"
     };
@@ -497,14 +524,22 @@ pub(crate) unsafe extern "system" fn load_library_a(name: *const u8) -> HMODULE 
     })
 }
 
-/// `FreeLibrary(HMODULE)`: title images and pseudo modules stay loaded.
+/// `FreeLibrary(HMODULE)`: a title DLL loaded at run time loses a
+/// reference; startup images and pseudo modules stay loaded.
 ///
 /// # Safety
 ///
 /// As the host's.
 pub(crate) unsafe extern "system" fn free_library(module: HMODULE) -> BOOL {
     guard("FreeLibrary", 0, || match of_handle(module) {
-        Module::Title(_) | Module::Pseudo(_) => TRUE,
+        Module::Title(base) => {
+            let images = runtime().title_images();
+            match images.and_then(|images| images.free_late(base)) {
+                Some(freed) => crate::boundary::win32_bool(freed),
+                None => TRUE,
+            }
+        }
+        Module::Pseudo(_) => TRUE,
         // SAFETY: the title's handle, for the host to judge.
         Module::Host(handle) => unsafe { FreeLibrary(handle) },
     })
@@ -537,8 +572,8 @@ fn title_frames(count: usize) -> String {
         .iter()
         .filter_map(|&frame| {
             let address = frame as usize;
-            let image = images.as_ref()?.containing(address)?;
-            Some(format!("{}+{:#x}", image.name(), address - image.base()))
+            let (name, base) = images.as_ref()?.name_containing(address)?;
+            Some(format!("{name}+{:#x}", address - base))
         })
         .take(count)
         .collect();

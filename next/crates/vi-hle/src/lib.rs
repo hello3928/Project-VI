@@ -58,7 +58,7 @@ pub use error::HleError;
 pub use files::drives::{Access, DriveError, DriveMap};
 pub use handles::{HandleError, HandleTable, MAX_TITLE_HANDLES, TitleHandle};
 pub use host::HostPolicy;
-pub use process::{CommandLine, TitleImages, end_title};
+pub use process::{CommandLine, LateBinding, TitleImages, end_title};
 pub use registry::{
     Class, Export, Group, Resolution, Status, Symbol, TABLE, resolve, resolve_with,
 };

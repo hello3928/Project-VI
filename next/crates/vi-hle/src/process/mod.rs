@@ -28,6 +28,7 @@
 
 pub mod command_line;
 pub mod exit;
+pub mod late;
 pub(crate) mod modules;
 
 use std::path::{Path, PathBuf};
@@ -38,6 +39,7 @@ use crate::threads::{AttachImages, TitleThreads};
 
 pub use command_line::CommandLine;
 pub use exit::{ABORT_EXIT_CODE, AtExit, ExitSignal, MAX_AT_EXIT, end_title};
+pub use late::{LateBinding, LateDll, LateDlls, MAX_LATE_DLLS};
 
 /// `STATUS_DLL_INIT_FAILED`: a DLL refused to initialise.
 pub const DLL_INIT_FAILED: u32 = 0xC000_0142;
@@ -52,6 +54,7 @@ pub struct TitleImages {
     attach: AttachImages<Vec<MappedImage>>,
     paths: Vec<PathBuf>,
     folder: PathBuf,
+    late: LateDlls,
 }
 
 impl TitleImages {
@@ -72,6 +75,7 @@ impl TitleImages {
             attach: AttachImages::new(images),
             paths,
             folder,
+            late: LateDlls::default(),
         }
     }
 
@@ -127,10 +131,59 @@ impl TitleImages {
         self.images().iter().find(|image| image.contains(address))
     }
 
-    /// The images, in initialisation order, for the runner to drop.
+    /// The startup images, in initialisation order, for the runner to
+    /// drop. The DLLs loaded at run time still loaded are unmapped first,
+    /// newest first.
     #[must_use]
     pub fn into_images(self) -> Vec<MappedImage> {
+        let late = self.late.take_all();
+        for dll in late {
+            drop(dll);
+        }
         self.attach.into_inner()
+    }
+
+    /// The base of the image whose file is `file`, startup or late.
+    pub(crate) fn base_of_file(&self, file: &str) -> Option<usize> {
+        self.find_file(file)
+            .map(MappedImage::base)
+            .or_else(|| self.late.find_file(file).map(|dll| dll.image().base()))
+    }
+
+    /// Whether an image, startup or late, is mapped at `base`.
+    pub(crate) fn has_base(&self, base: usize) -> bool {
+        self.at_base(base).is_some() || self.late.at_base(base).is_some()
+    }
+
+    /// The file of the image at `base`, startup or late.
+    pub(crate) fn path_at(&self, base: usize) -> Option<PathBuf> {
+        match self.at_base(base) {
+            Some((_, path)) => Some(path.to_path_buf()),
+            None => self.late.at_base(base).map(|dll| dll.path().to_path_buf()),
+        }
+    }
+
+    /// The name and base of the image, startup or late, `address` is in.
+    pub(crate) fn name_containing(&self, address: usize) -> Option<(String, usize)> {
+        match self.containing(address) {
+            Some(image) => Some((image.name().to_owned(), image.base())),
+            None => self
+                .late
+                .containing(address)
+                .map(|dll| (dll.image().name().to_owned(), dll.image().base())),
+        }
+    }
+
+    /// Calls `with` on the image at `base`, startup or late.
+    pub(crate) fn with_image<R>(
+        &self,
+        base: usize,
+        with: impl FnOnce(&MappedImage) -> R,
+    ) -> Option<R> {
+        if let Some((image, _)) = self.at_base(base) {
+            return Some(with(image));
+        }
+        self.late.at_base(base).map(|dll| with(dll.image()))
     }
 
     /// Calls each DLL's `DllMain` with `DLL_PROCESS_ATTACH`, in order;
@@ -186,9 +239,42 @@ fn attach_process(images: &[MappedImage]) -> Option<Vec<ThreadTls<'_>>> {
     Some(guards)
 }
 
+/// Attaches the calling new thread to each of `late` (TLS, then
+/// `DLL_THREAD_ATTACH`), runs `body`, and detaches newest first.
+fn run_with_late(late: &[std::sync::Arc<LateDll>], body: &mut dyn FnMut() -> u32) -> u32 {
+    let mut guards = Vec::with_capacity(late.len());
+    for dll in late {
+        // SAFETY: the DLL is bound and initialised, and the `Arc`s keep it
+        // mapped past the guards, which drop on this thread below.
+        match unsafe { dll.image().attach_thread(TlsAttach::Thread) } {
+            Ok(guard) => guards.push(guard),
+            Err(error) => tracing::error!(image = dll.image().name(), %error, "TLS attach failed"),
+        }
+    }
+    for dll in late {
+        // SAFETY: as above; the thread is attached.
+        unsafe { dll.image().call_dll_main(DllReason::ThreadAttach, 0) };
+    }
+    let code = body();
+    for dll in late.iter().rev() {
+        // SAFETY: as above.
+        unsafe { dll.image().call_dll_main(DllReason::ThreadDetach, 0) };
+    }
+    while let Some(guard) = guards.pop() {
+        drop(guard);
+    }
+    code
+}
+
 impl TitleThreads for TitleImages {
     fn run(&self, body: &mut dyn FnMut() -> u32) -> u32 {
-        self.attach.run(body)
+        // The late DLLs loaded when the thread starts; the thread holds
+        // them mapped until it ends.
+        let late = self.late.snapshot();
+        if late.is_empty() {
+            return self.attach.run(body);
+        }
+        self.attach.run(&mut || run_with_late(&late, body))
     }
 
     fn start(&self) -> u32 {

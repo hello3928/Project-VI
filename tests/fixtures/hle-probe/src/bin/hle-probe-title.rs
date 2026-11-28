@@ -30,6 +30,27 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn GetModuleFileNameW(module: *mut c_void, buffer: *mut u16, size: u32) -> u32;
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn FreeLibrary(module: *mut c_void) -> i32;
+}
+
+/// A DLL the title ships that nothing imports: a copy of `hle_probe.dll`
+/// the test puts beside the executable.
+const LATE_DLL: &str = "hle_probe_late.dll";
+
+type Counter = unsafe extern "system" fn() -> u32;
+
+/// `module!name` as a counter function.
+fn counter(module: *mut c_void, name: &std::ffi::CStr) -> Option<Counter> {
+    // SAFETY: a module handle and a terminated name.
+    let address = unsafe { GetProcAddress(module, name.as_ptr().cast()) };
+    // SAFETY: the probe DLL's counters take nothing and return a u32.
+    (!address.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, Counter>(address) })
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
 }
 
 unsafe extern "C" {
@@ -120,6 +141,41 @@ fn threads_get_tls_and_tell_the_dll() -> bool {
     mine == 8 && theirs == 7 && after >> 32 > before >> 32 && after as u32 > before as u32
 }
 
+/// Loads a DLL nothing imports, reads its TLS here, on a thread that ran
+/// before the load and on one made after, then frees it.
+fn a_late_dll_loads_with_tls_and_unloads() -> bool {
+    let (go, wait) = std::sync::mpsc::channel::<Counter>();
+    let before = std::thread::spawn(move || {
+        // SAFETY: the late DLL's bump, which it hands over once loaded.
+        wait.recv().map_or(0, |bump| unsafe { bump() })
+    });
+    let name = wide(LATE_DLL);
+    // SAFETY: a terminated name.
+    let module = unsafe { LoadLibraryW(name.as_ptr()) };
+    let (Some(bump), Some(attaches)) = (
+        counter(module, c"probe_tls_bump"),
+        counter(module, c"probe_attaches"),
+    ) else {
+        println!("probe: late DLL {module:?} did not load");
+        return false;
+    };
+    // SAFETY: the late DLL's functions, loaded above.
+    let (here, attached) = unsafe { (bump(), attaches()) };
+    let after = std::thread::spawn(move || unsafe { bump() }).join().unwrap_or(0);
+    let _ = go.send(bump);
+    let running = before.join().unwrap_or(0);
+    // SAFETY: as above: a second reference to the same module.
+    let again = unsafe { LoadLibraryW(name.as_ptr()) };
+    // SAFETY: the two references taken above.
+    let freed = unsafe { FreeLibrary(again) != 0 && FreeLibrary(module) != 0 };
+    // SAFETY: a terminated name.
+    let gone = unsafe { GetModuleHandleW(name.as_ptr()) }.is_null();
+    println!(
+        "probe: late DLL attached {attached}, tls {here} here, {running} running, {after} after; freed {freed}, gone {gone}"
+    );
+    again == module && attached == 1 && here == 8 && running == 8 && after == 8 && freed && gone
+}
+
 fn main() -> std::process::ExitCode {
     // SAFETY: a function of ours that takes nothing.
     let registered = unsafe { atexit(at_exit) } == 0;
@@ -130,6 +186,7 @@ fn main() -> std::process::ExitCode {
         arguments_are_ours(),
         allocation_goes_through_the_hooks(),
         threads_get_tls_and_tell_the_dll(),
+        a_late_dll_loads_with_tls_and_unloads(),
     ];
     // SAFETY: an export of the DLL beside us, whose import nobody provides.
     let missing = unsafe { probe_missing() };

@@ -66,6 +66,37 @@ impl Blocks {
         Ok(address)
     }
 
+    /// Gives thread `thread` (another one, running), which waits on
+    /// `handle`, `block`; returns its address. A thread that has a block
+    /// already is refused.
+    pub(super) fn adopt(
+        &self,
+        thread: u32,
+        handle: OwnedHandle,
+        block: AlignedBlock,
+    ) -> Result<*mut u8, ImageError> {
+        let address = block.as_ptr();
+        let mut entries = self.lock();
+        entries.retain(|entry| !has_ended(&entry.handle));
+        if entries.iter().any(|e| e.thread == thread) {
+            return Err(ImageError::AlreadyAttached);
+        }
+        if entries.len() >= MAX_TLS_THREADS {
+            return Err(ImageError::TooMany {
+                what: "threads holding one image's TLS",
+                max: MAX_TLS_THREADS,
+            });
+        }
+        // Not attached: no guard detaches it; it goes when the thread ends.
+        entries.push(Entry {
+            thread,
+            handle,
+            attached: false,
+            _block: block,
+        });
+        Ok(address)
+    }
+
     /// Whether the calling thread is attached.
     pub(super) fn is_attached(&self) -> bool {
         // SAFETY: no arguments.
@@ -99,13 +130,20 @@ impl Blocks {
 
 /// A handle to the calling thread that waits for it to end.
 fn current_thread() -> Result<OwnedHandle, ImageError> {
+    // SAFETY: no arguments.
+    let thread = unsafe { GetCurrentThread() };
+    duplicate(thread)
+}
+
+/// A handle of our own to `thread`, which waits for it to end.
+pub(super) fn duplicate(
+    thread: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<OwnedHandle, ImageError> {
     let mut handle = std::ptr::null_mut();
     // SAFETY: no arguments.
     let process = unsafe { GetCurrentProcess() };
-    // SAFETY: no arguments.
-    let thread = unsafe { GetCurrentThread() };
-    // SAFETY: pseudo handles of this process and thread, and a writable out
-    // value.
+    // SAFETY: this process's pseudo handle, a thread handle of the caller's,
+    // and a writable out value.
     let ok = unsafe {
         DuplicateHandle(
             process,
