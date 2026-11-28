@@ -1,4 +1,5 @@
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 use super::objects::{GameInput, INPUTS, READINGS, Reading, slots::method};
@@ -391,4 +392,58 @@ fn the_key_pad_maps_keys_to_buttons_and_sticks() {
         }));
     }
     assert!(!full.push(KeyState::default()));
+}
+
+/// A hub whose pad 0 plays `text` on a clock the test sets, over the fake
+/// host.
+fn scripted_hub(text: &str) -> (Arc<InputHub>, FakeSource, Arc<AtomicU64>) {
+    let fake = FakeSource::default();
+    let clock = Arc::new(AtomicU64::new(0));
+    let parsed = script::Script::parse(text).unwrap();
+    let source = script::ScriptedInput::with_clock(parsed, Box::new(fake.clone()), clock.clone());
+    let hub = Arc::new(InputHub::new(Box::new(source)));
+    hub.poll();
+    (hub, fake, clock)
+}
+
+#[test]
+fn a_scripted_pad_is_connected_from_the_start_and_presses_on_schedule() {
+    let _census = CENSUS.read().unwrap_or_else(PoisonError::into_inner);
+    let (hub, fake, clock) = scripted_hub("0.5 A 100\n0.55 LDOWN 200\n2 MENU\n");
+    assert_eq!(hub.status(0), STATUS_CONNECTED, "pad 0 before any press");
+    assert_eq!(hub.status(KEY_PAD), 0, "no key pad beside a pad");
+    let at = |ms: u64| {
+        clock.store(ms, Ordering::Relaxed);
+        hub.poll();
+        held(hub.current(KIND_GAMEPAD, None)).unwrap().pad()
+    };
+    assert_eq!(at(100), PadState::default());
+    assert_eq!(at(500).buttons, buttons::A);
+    let both = at(560);
+    assert_eq!((both.buttons, both.left_y), (buttons::A, -1.0));
+    let stick = at(610);
+    assert_eq!((stick.buttons, stick.left_y), (0, -1.0));
+    assert_eq!(at(760), PadState::default());
+    assert_eq!(at(2_000).buttons, buttons::MENU);
+    assert_eq!(at(2_000 + script::DEFAULT_HOLD_MS), PadState::default());
+    assert_eq!(hub.status(0), STATUS_CONNECTED, "at rest, still connected");
+    let presses = held(hub.current(KIND_GAMEPAD, Some(0))).unwrap();
+    assert_eq!(presses.get().sequence, 7, "one reading per change");
+    fake.0.lock().unwrap().pads[1] = pad(buttons::Y, 0.0);
+    hub.poll();
+    let other = held(hub.current(KIND_GAMEPAD, Some(1))).unwrap().pad();
+    assert_eq!(
+        other.buttons,
+        buttons::Y,
+        "the host's other slots pass through"
+    );
+}
+
+#[test]
+fn a_scripted_pad_takes_no_rumble_and_the_host_keeps_its_own() {
+    let _census = CENSUS.read().unwrap_or_else(PoisonError::into_inner);
+    let (hub, fake, _clock) = scripted_hub("1 A\n");
+    hub.rumble(0, [1.0; 4]);
+    hub.rumble(1, [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(fake.0.lock().unwrap().rumbles, [(1, 65535, 0)]);
 }

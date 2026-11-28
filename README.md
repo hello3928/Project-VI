@@ -327,6 +327,7 @@ The on/off switches (`...=1`) are off when unset or set to `0`.
 | `PVI_WATCH=<rva>,...` | logs a title u32 when it changes |
 | `PVI_POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
 | `PVI_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
+| `PVI_INPUT_SCRIPT=<file>` | `pvi-next`: pad 0 is a virtual pad, connected from the start, that plays the file: one `<seconds> <control> [<hold ms>]` per line, `#` comments. Seconds count from the title's first `GameInputCreate`; the hold is 150 ms unless given. Controls: `A B X Y MENU VIEW UP DOWN LEFT RIGHT LB RB L3 R3 LT RT`, and sticks pushed fully, `LUP LDOWN LLEFT LRIGHT RUP RDOWN RLEFT RRIGHT`. Each step is logged as it starts. Nothing reaches the desktop. The file must lie outside the repository |
 | `PVI_CRASH_BREAKPOINTS=1` | appends first-chance breakpoints to `crashes.log`, including ones a handler may recover from |
 | `PVI_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `PVI_CAPTURE=<dir>` | saves presented frames (powers of two, or `PVI_CAPTURE_FRAMES=<list>`) |

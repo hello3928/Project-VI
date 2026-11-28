@@ -20,6 +20,12 @@ pub const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
 pub trait InputSource: Send {
     /// The pad in `XInput` slot `slot`, if one is there.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// Whether slot `slot`'s pad counts as connected before it reports
+    /// input; a host pad does not (an idle receiver is not a pad).
+    fn present(&self, slot: usize) -> bool {
+        let _ = slot;
+        false
+    }
     /// The keys held now, into `keys`.
     fn keys(&mut self, keys: &mut KeyList);
     /// Sets slot `slot`'s low- and high-frequency motors.
