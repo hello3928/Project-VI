@@ -12,7 +12,7 @@
 //! (logged once): the title still gets its object, and queries on it are
 //! dropped.
 //!
-//! **Not done yet.** The lists' query methods (begin, end, resolve).
+//! The lists' query methods are `crate::xbox::list_queries`.
 
 use std::sync::Once;
 
@@ -47,20 +47,19 @@ pub(crate) struct QueryHeapDesc {
 /// A query heap's body.
 pub(crate) struct QueryHeapBody {
     host: Option<ID3D12QueryHeap>,
+    desc: QueryHeapDesc,
     device: DeviceRef,
 }
 
 impl QueryHeapBody {
     /// The host heap, if the host made one.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the lists' query methods read it; they are not written yet"
-        )
-    )]
     pub(crate) fn host(&self) -> Option<&ID3D12QueryHeap> {
         self.host.as_ref()
+    }
+
+    /// Its type (D3D12's query heap types) and how many queries it holds.
+    pub(crate) fn shape(&self) -> (u32, u32) {
+        (self.desc.kind, self.desc.count)
     }
 }
 
@@ -112,11 +111,19 @@ pub(crate) extern "system" fn create(
         let device = DeviceRef::new(device);
         let host = host_heap(&device, desc);
         tracing::debug!(?desc, host = host.is_some(), "query heap");
-        let body = QueryHeapBody { host, device };
+        let body = QueryHeapBody { host, desc, device };
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(Object::hand_out(&FUNCTIONS, body)) };
         S_OK
     })
+}
+
+/// The query heap at `this`.
+///
+/// # Safety
+/// `this` is a live query heap of ours.
+pub(crate) unsafe fn body<'a>(this: This) -> &'a QueryHeapBody {
+    heap(this)
 }
 
 /// The query heap at `this`.
