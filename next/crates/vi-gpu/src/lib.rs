@@ -14,7 +14,8 @@
 //!   with no copy; [`buffer`]: the seam that names a buffer's home, and
 //!   the copied home where a section cannot be opened.
 //! - [`texture`]: host textures, detiled from title memory on the CPU and
-//!   again when it changes.
+//!   again when it changes; [`widen`] the texels of the ones the host
+//!   holds in a wider format.
 //! - [`shader`]: the translator seam pipelines are built through, and
 //!   [`hlsl_translator`] the translator runners install (`vi_shader` and
 //!   DXC); and
@@ -47,6 +48,7 @@ pub mod section;
 pub mod shader;
 pub mod submit;
 pub mod texture;
+pub mod widen;
 mod window;
 pub mod xbox;
 
