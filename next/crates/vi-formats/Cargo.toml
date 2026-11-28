@@ -9,6 +9,9 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+# Opus's SILK and CELT layers (pure Rust, no dependencies of its own), as
+# the old runtime decoded them; the packet format is ours (`opus::packet`).
+opus-pure = "0.2.4"
 
 [dev-dependencies]
 tempfile.workspace = true

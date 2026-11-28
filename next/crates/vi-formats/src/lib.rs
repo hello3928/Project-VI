@@ -11,6 +11,7 @@
 //! - [`bcpack`]: the `BCPack` decoder for block-compressed textures.
 //! - [`zlib`]: zlib and DEFLATE decoding, as `DirectStorage` inflates.
 //! - [`xma`]: the XMA2 audio frame decoder.
+//! - [`opus`]: Opus packets and their decoder.
 
 #![forbid(unsafe_code)]
 
@@ -18,6 +19,7 @@ pub mod bcpack;
 pub mod copy;
 pub mod desc;
 pub mod layout;
+pub mod opus;
 pub mod swizzle;
 pub mod xma;
 pub mod zlib;
