@@ -18,6 +18,18 @@ A 100-second run, counted at creation (a census line kept out of the tree): 482 
 
 So nothing on screen depends on texture data yet; the streamed textures of the menus will be the first that do.
 
+### Why the presented frame is black
+
+Traced with read-backs of every target and pipeline statistics around each draw (RTX 3060, a probe kept out of the tree). The title presents one of two 3840x2160 RGBA8 back buffers (render target and UAV), alternately, one plane, one resource. Each frame it clears both to 0, draws a full-screen triangle (no vertex inputs; it fetches its corners from memory itself) and a full-screen rectangle list into a scene target with a depth target bound and tested off, runs one compute program (`0ac477b6fc9f9216`, translated since ABI 4, before that refused and skipped), and composites the scene target into the back buffer with a rectangle list blended `ONE`, `INV_SRC_ALPHA`. After the first scene load a second scene target takes the first one's place and 18 alpha-blended indexed draws (the menu) go into it. Nothing is copied or resolved into what is presented, and no compute pass writes it. Viewports and scissors are the whole target, targets and pipelines agree on formats, no write mask is 0, and no depth test runs.
+
+Every draw shaded no pixel, for three reasons, in this order:
+
+1. **Positions and colours become numbers, not bits** (`vi-shader`). The HLSL stage assigns a position or colour export's channel, a `uint` holding a float's bits, to the `float4` output as it is, so HLSL converts the integer's value: 1.0 becomes 1065353216, `w` with it, and every vertex lands outside the view. With `asfloat` around those assignments (an experiment, not in the tree) the rectangle passes shade, and the depth export already has it.
+2. **The menu's vertices and indices lie in no resource.** They are in a mapping a title buffer opened as a heap, beside its buffers; the console reads any address. The host bound no index or vertex buffer for them (the debug layer said so). Fixed: such addresses are read through the open mapping (`list_output.rs`).
+3. **Rectangle lists drew one triangle**, half of every full-screen pass (4,147,200 of 8,294,400 pixels). Fixed: a geometry program of ours adds the fourth corner (`rectangles.rs`).
+
+With the second and third fixed and the first patched by hand, the passes cover the screen, but what they write is still black: the full-screen rectangle multiplies its vertex colour by a constant that is 0 in title memory when it is bound (a fade, perhaps, or a constant written after binding), and the full-screen triangle still shades nothing, its corners read through the page table from memory no title buffer has opened (unverified: the page table covers open mappings only).
+
 ## Done
 
 | | Where |
@@ -45,7 +57,8 @@ So nothing on screen depends on texture data yet; the streamed textures of the m
 6. **Aliasing.** Resources placed over the same memory each get their own host texture; a GPU write through one is not seen through the other. A frame graph with transient heaps aliases this way.
 7. **View formats.** The view's own format is not used: an sRGB view of a UNORM texture samples without the sRGB decode, and a typeless reinterpretation is not made.
 8. **The GPU pass covers only memory a title buffer has opened** (placed textures beside buffers in a heap). Opening a heap for a texture alone is not done yet; committed textures are detiled on the CPU. It no longer leaks: title memory freed while a heap is open on it waits for the heap to close (`section.rs`, `SectionHeaps::free_when_closed`).
-9. **Per-upload allocations.** Each upload makes a committed buffer (staging or rows) and CPU-hashes the whole texture; both belong in a pool and a worker (coding standard rule 3, architecture "Threads").
+9. **Page mappings.** The queue's `CopyPageMappingsBatchX` (slot 0xf8), which maps pages of the registered page pool (`xbox/page_pool.rs`) into the title's tiled heap, is not written: the title first calls it within seconds of boot (with one batch), to place streamed texture pages. A tiled texture there reads whatever the destination shows. It needs the physical page shown at a pool address, which `vi-memory` does not look up yet.
+10. **Per-upload allocations.** Each upload makes a committed buffer (staging or rows) and CPU-hashes the whole texture; both belong in a pool and a worker (coding standard rule 3, architecture "Threads").
 
 ## Wrong
 

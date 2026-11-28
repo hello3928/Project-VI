@@ -48,6 +48,7 @@ use crate::error::GpuError;
 use crate::shader::{Stage, Translated};
 use crate::xbox::formats;
 use crate::xbox::pipeline_build::NotMade;
+use crate::xbox::rectangles::{RECTANGLES, RectangleShaders, rows_of};
 
 /// The most input elements kept.
 pub(crate) const MAX_INPUT_ELEMENTS: usize = 32;
@@ -369,11 +370,27 @@ pub(crate) fn make<'a>(
     set: StageSet,
     state: &GraphicsState,
     program: &dyn Fn(Stage) -> Option<&'a Translated>,
+    rectangles: &mut RectangleShaders,
 ) -> Result<ID3D12PipelineState, NotMade> {
     if set == StageSet::Mesh {
         return Err(NotMade::Unbindable("mesh pipelines are not made yet"));
     }
     let vertex = program(Stage::Vertex).ok_or(NotMade::Unbindable("no vertex program"))?;
+    let geometry = match program(Stage::Geometry) {
+        Some(own) => bytecode(Some(own)),
+        None if state.topology == RECTANGLES => {
+            let rows = rows_of(&vertex.interface.parameters);
+            rectangles
+                .get(rows)
+                .map_or_else(D3D12_SHADER_BYTECODE::default, |dxil| {
+                    D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: dxil.as_ptr().cast(),
+                        BytecodeLength: dxil.len(),
+                    }
+                })
+        }
+        None => D3D12_SHADER_BYTECODE::default(),
+    };
     let (inputs, input_count) = host_inputs(state, Some(vertex));
     let mut targets = [DXGI_FORMAT(0); 8];
     for (to, &from) in targets.iter_mut().zip(&state.targets) {
@@ -385,7 +402,7 @@ pub(crate) fn make<'a>(
         PS: bytecode(program(Stage::Pixel)),
         DS: bytecode(program(Stage::Domain)),
         HS: bytecode(program(Stage::Hull)),
-        GS: bytecode(program(Stage::Geometry)),
+        GS: geometry,
         BlendState: host_blend(state.blend, &state.targets, state.target_count),
         SampleMask: state.sample_mask,
         RasterizerState: state.rasterizer,

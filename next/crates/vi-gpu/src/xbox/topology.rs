@@ -19,9 +19,13 @@
 //! fans become triangle lists, quad strips triangle strips, line loops
 //! line strips. Numbers neither side defines become triangle lists too.
 //!
-//! **Not done yet.** Rectangles drawn as triangle lists show one triangle
-//! of each rectangle (the fourth corner is not made), quads one of their
-//! two triangles, fans and loops the wrong shapes.
+//! A rectangle list's fourth corners are made by the geometry program a
+//! pipeline of rectangles gets (`crate::xbox::rectangles`), which draws
+//! each triangle of the list as its whole rectangle.
+//!
+//! **Not done yet.** Quads drawn as triangle lists show one of their two
+//! triangles, fans and loops the wrong shapes, and a rectangle list drawn
+//! with a pipeline not made for rectangles one triangle of each.
 
 use vi_core::RateLimited;
 use windows::Win32::Graphics::Direct3D::{

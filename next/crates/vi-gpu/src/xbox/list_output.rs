@@ -13,7 +13,11 @@
 //!
 //! **What we do.** Buffer addresses are title GPU addresses: each is found
 //! in the resource table and becomes its home's host address (a copied
-//! home is copied in at submission). Target handles name the title's
+//! home is copied in at submission). The console reads any address, and
+//! the title draws from memory no resource of its holds (its menus' vertex
+//! and index data lie in a heap's memory beside its buffers): such an
+//! address becomes one in the mapping a title buffer has opened as a heap
+//! around it, whose placed buffer the recording keeps. Target handles name the title's
 //! target records, whose textures are moved to the target state in the
 //! list (`crate::xbox::textures`) and viewed through the ring of host
 //! target views (`crate::xbox::targets`); a target the GPU draws into is
@@ -28,6 +32,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_VERTEX_BUFFER_VIEW,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
 
 use crate::breadcrumbs::{CommandKind, ShaderHashes};
 use crate::submit::Recording;
@@ -81,7 +86,9 @@ fn gpu_of<'a>(this: This) -> &'a Gpu {
 }
 
 /// The host GPU address of title GPU address `address`, `bytes` long, for
-/// `recording` to read, noting a copied home for submission.
+/// `recording` to read: in the title buffer that holds it (a copied home
+/// noted for submission), else in the open mapping that holds it
+/// ([`mapped_address`]).
 fn host_address(
     gpu: &Gpu,
     recording: &Recording,
@@ -89,13 +96,36 @@ fn host_address(
     address: u64,
     bytes: u64,
 ) -> Option<u64> {
-    let (key, offset) = gpu.resources().at_address(address)?;
-    let home = gpu.use_buffer(key, recording.stamp().lists)?;
-    if offset.checked_add(bytes)? > home.bytes() {
-        return None;
+    // The table's lock is let go of before the buffer's home is taken.
+    let found = gpu.resources().at_address(address);
+    let in_buffer = found.and_then(|(key, offset)| {
+        let home = gpu.use_buffer(key, recording.stamp().lists)?;
+        if offset.checked_add(bytes)? > home.bytes() {
+            return None;
+        }
+        draw.touch_copied(key, &home);
+        Some(home.gpu_address(offset))
+    });
+    in_buffer.or_else(|| mapped_address(gpu, recording, draw, address, bytes))
+}
+
+/// The host GPU address of title memory no title buffer holds, in a
+/// mapping a title buffer has opened as a heap
+/// (`crate::xbox::gpu::Gpu::mapped_memory`); the mapping's placed buffer
+/// is kept for `recording` once.
+fn mapped_address(
+    gpu: &Gpu,
+    recording: &Recording,
+    draw: &mut DrawState,
+    address: u64,
+    bytes: u64,
+) -> Option<u64> {
+    let stamp = recording.stamp();
+    let (at, placed) = gpu.mapped_memory(address, bytes.max(1))?;
+    if draw.keeps_mapping(placed.as_raw().addr()) {
+        gpu.keep(stamp, placed);
     }
-    draw.touch_copied(key, &home);
-    Some(home.gpu_address(offset))
+    Some(at)
 }
 
 /// `IASetIndexBuffer(view)`.
@@ -325,4 +355,48 @@ pub(crate) const fn fill(table: &mut [*const (); TABLE_SLOTS]) {
     table[50] = render_targets as *const (); // 0x190
     table[51] = clear_depth as *const (); // 0x198
     table[52] = clear_target as *const (); // 0x1a0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xbox::layout::KIB_64;
+    use crate::xbox::object::S_OK;
+    use crate::xbox::resource::tests::{heap_of_two_pages, place};
+    use crate::xbox::testing::{device, method, release, serial};
+
+    type Address = extern "system" fn(This) -> u64;
+
+    /// A draw's input in a title buffer reaches its home; one beside it,
+    /// in memory no buffer holds, reaches the mapping the buffer opened,
+    /// at the same distance.
+    #[test]
+    fn inputs_in_and_beside_title_buffers_get_host_addresses() {
+        let _serial = serial();
+        let Some(device) = device() else {
+            return;
+        };
+        let heap = heap_of_two_pages(device);
+        let (made, buffer) = place(device, heap, 0);
+        assert_eq!(made, S_OK);
+        let first = method::<Address>(buffer, 0x58)(buffer);
+        let (queue, allocator, list, fence) = crate::xbox::queue::tests::objects(device);
+        let gpu = gpu_of(list);
+        let (inside, beside) = with_recording(list, |recording, draw| {
+            (
+                host_address(gpu, recording, draw, first + 16, 64),
+                host_address(gpu, recording, draw, first + KIB_64 + 16, 64),
+            )
+        })
+        .expect("an open list records");
+        let inside = inside.expect("in the buffer");
+        let beside = beside.expect("beside it");
+        assert_eq!(beside - inside, KIB_64, "the title's layout");
+        let past = with_recording(list, |r, d| host_address(gpu, r, d, first + 2 * KIB_64, 64));
+        assert_eq!(past, Some(None), "past the mapping");
+        for object in [list, allocator, queue, fence, buffer, heap] {
+            release(object, 1);
+        }
+        release(device, 1);
+    }
 }

@@ -10,7 +10,9 @@
 //! - `queue`: command queues and submission; `list`: command allocators
 //!   and lists; `list_commands`: what lists record; `topology`: the
 //!   console's primitive topologies as the host numbers them;
-//!   `list_memory`: memory writes, waits and barrier groups; `bind`: what a draw
+//!   `rectangles`: the program that draws rectangle lists whole;
+//!   `list_memory`: memory writes, waits and barrier groups; `list_hints`:
+//!   state no host pipeline reads and hardware hints; `bind`: what a draw
 //!   binds for its programs (`crate::binding`).
 //! - `descriptor_heap`: descriptor heaps in title memory and the device
 //!   methods that write descriptors; `views`: view descriptions as GFX10
@@ -60,6 +62,7 @@ pub(crate) mod indirect;
 pub(crate) mod layout;
 pub(crate) mod list;
 pub(crate) mod list_commands;
+pub(crate) mod list_hints;
 pub(crate) mod list_memory;
 pub(crate) mod list_output;
 pub(crate) mod list_root;
@@ -72,6 +75,7 @@ pub(crate) mod pipeline_state;
 pub(crate) mod present;
 pub(crate) mod query;
 pub(crate) mod queue;
+pub(crate) mod rectangles;
 pub(crate) mod resource;
 pub(crate) mod resources;
 pub(crate) mod root_serialize;

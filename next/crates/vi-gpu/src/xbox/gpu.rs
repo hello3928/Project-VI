@@ -574,6 +574,11 @@ impl Gpu {
         let Some(section) = self.sections.use_existing(at, bytes) else {
             return Ok(false);
         };
+        // The compute root signature restored after the pass indexes the
+        // host heaps directly, so they are set first (D3D12 asks for
+        // them before such a root signature); setting the same heaps
+        // again changes nothing a draw bound.
+        crate::xbox::bind::set_host_heaps(self, list);
         let restore = Some(self.roots.get(StageSet::Compute));
         let uploaded = texture.upload_on_gpu(&self.device, list, detiler, &section, restore);
         let placed = section.resource().clone();
@@ -589,6 +594,22 @@ impl Gpu {
             }
         }
         Ok(done)
+    }
+
+    /// The host GPU address of title memory `at..at + bytes` in a mapping
+    /// a title buffer has opened as a heap, and the mapping's placed
+    /// buffer, for a recording to read where no title resource holds the
+    /// memory (the console reads any GPU address; Grand Theft Auto VI
+    /// draws its menus from vertex and index data in such memory). The
+    /// open table is looked up and nothing more, so a draw may ask (no
+    /// system call, no count); the caller keeps the placed buffer, which
+    /// keeps the heap and the memory, until the recording has run
+    /// ([`Gpu::keep`]). `None` when no open mapping holds all of it: a
+    /// mapping is not opened for this alone.
+    pub(crate) fn mapped_memory(&self, at: u64, bytes: u64) -> Option<(u64, ID3D12Resource)> {
+        let section = self.sections.holding(at, bytes)?;
+        let address = section.gpu_address(at)?;
+        Some((address, section.resource().clone()))
     }
 
     /// Textures uploaded by the GPU detiling pass so far.
