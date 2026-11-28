@@ -19,6 +19,15 @@
 //! and depth views are a record of the resource and the view description
 //! in the slot ([`TargetRecord`], 128-byte slots).
 //!
+//! **Placed views.** The console's `CreatePlacedShaderResourceView` and
+//! `CreatePlacedUnorderedAccessView` (device 0x230 and 0x238) view memory
+//! the title placed itself, with no resource object: a resource
+//! description, then the view description followed by the memory's GPU
+//! address (Grand Theft Auto VI's streamed and interface textures, as the
+//! old runtime found it). They write the same words a view of a resource
+//! of that description at that address gets; at use, the view maker finds
+//! the memory by address like any other view.
+//!
 //! **Unknown.** How a placed description is told from a plain one: a
 //! placement is taken when its size matches the heap's, the old runtime's
 //! rule. The console sampler description (`CreateSamplerX`, 27 words) is
@@ -39,7 +48,7 @@ use crate::descriptor::{
 use crate::error::GpuError;
 use crate::xbox::device::{DeviceRef, answer_device};
 use crate::xbox::hle::{Allocator, TitleAllocation};
-use crate::xbox::layout::KIB_64;
+use crate::xbox::layout::{KIB_64, ResourceDesc};
 use crate::xbox::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table,
     This, guard,
@@ -389,6 +398,69 @@ pub(crate) extern "system" fn create_uav(
             handle,
             views::unordered_access(viewed(resource).as_ref(), desc.as_ref()),
         );
+    });
+}
+
+/// What the placed view methods take for the view: PC's view
+/// description (10 words), then the GPU address of the memory viewed
+/// (words 10 and 11). The title passes 16 words; the last four are not
+/// read.
+pub(crate) type PlacedViewDesc = [u32; 12];
+
+/// What a placed view is of, and its PC view description; `None` for a
+/// null description.
+fn placed(
+    resource: *const ResourceDesc,
+    desc: *const PlacedViewDesc,
+) -> Option<(Viewed, [u32; 10])> {
+    let words = words(desc)?;
+    // SAFETY: the title passes a resource description or null.
+    let resource = (!resource.is_null()).then(|| unsafe { resource.read_unaligned() })?;
+    let (view, address) = words.split_at(10);
+    let view: [u32; 10] = view.try_into().ok()?;
+    let address = u64::from(address[0]) | u64::from(address[1]) << 32;
+    Some((
+        Viewed {
+            address,
+            desc: resource,
+        },
+        view,
+    ))
+}
+
+/// The console's `CreatePlacedShaderResourceView(resource desc, view desc,
+/// handle)` (0x230).
+pub(crate) extern "system" fn create_placed_srv(
+    _device: This,
+    resource: *const ResourceDesc,
+    desc: *const PlacedViewDesc,
+    handle: u64,
+) {
+    guard((), || {
+        let placed = placed(resource, desc);
+        let words = views::shader_resource(
+            placed.as_ref().map(|(of, _)| of),
+            placed.as_ref().map(|(_, view)| view),
+        );
+        write(handle, words);
+    });
+}
+
+/// The console's `CreatePlacedUnorderedAccessView(resource desc, view
+/// desc, handle)` (0x238).
+pub(crate) extern "system" fn create_placed_uav(
+    _device: This,
+    resource: *const ResourceDesc,
+    desc: *const PlacedViewDesc,
+    handle: u64,
+) {
+    guard((), || {
+        let placed = placed(resource, desc);
+        let words = views::unordered_access(
+            placed.as_ref().map(|(of, _)| of),
+            placed.as_ref().map(|(_, view)| view),
+        );
+        write(handle, words);
     });
 }
 

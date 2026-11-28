@@ -400,6 +400,8 @@ static FUNCTIONS: Table = {
     f[48] = queue::create_x as *const (); // 0x180
     f[61] = descriptor_heap::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
+    f[70] = descriptor_heap::create_placed_srv as *const (); // 0x230
+    f[71] = descriptor_heap::create_placed_uav as *const (); // 0x238
     f[73] = list::create_list_x as *const (); // 0x248
     // CreateCommittedResourceX: PC's description plus compression
     // options, which the host has no use for.

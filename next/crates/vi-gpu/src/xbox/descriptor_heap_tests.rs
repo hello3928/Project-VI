@@ -162,3 +162,70 @@ fn copy_descriptors_gathers_and_scatters_ranges() {
     let slot = |i: usize| memory[i * 16];
     assert_eq!([slot(3), slot(4), slot(5)], [0, 1, 2]);
 }
+
+type Placed = extern "system" fn(This, *const ResourceDesc, *const PlacedViewDesc, u64);
+
+/// A placed view description as the title passes it: `view` (PC's 10
+/// words), the memory's address, and four trailing words.
+fn placed_desc(view: [u32; 10], address: u64) -> [u32; 16] {
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&view);
+    desc[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap();
+    desc[11] = u32::try_from(address >> 32).unwrap();
+    desc[12..].copy_from_slice(&[0xDEAD_BEEF; 4]);
+    desc
+}
+
+#[test]
+fn placed_views_write_the_words_of_the_memory_they_name() {
+    let _serial = serial();
+    let Some(device) = device() else {
+        return;
+    };
+    let views = heap(device, 0, 3, true);
+    let start = method::<Start>(views, 0x48)(views);
+    let address = 0x0000_0123_4567_0000_u64;
+    // A 256 x 128 RGBA8 2D texture, one mip, in the library's layout.
+    let texture = ResourceDesc {
+        dimension: 3,
+        width: 256,
+        height: 128,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28,
+        sample_count: 1,
+        ..ResourceDesc::default()
+    };
+    let srv = placed_desc([0, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0], address);
+    let placed: *const PlacedViewDesc = srv.as_ptr().cast();
+    method::<Placed>(device, 0x230)(device, &raw const texture, placed, start);
+    let ConsoleView::Image(image) = decode_view(&words_at(start)).unwrap() else {
+        panic!("an image view");
+    };
+    assert_eq!((image.base, image.width, image.height), (address, 256, 128));
+    // A buffer of 64-byte elements, viewed from element 2 on.
+    let buffer = ResourceDesc {
+        dimension: 1,
+        width: 4096,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        sample_count: 1,
+        layout: 1,
+        ..ResourceDesc::default()
+    };
+    let uav = placed_desc([0, 1, 2, 0, 8, 64, 0, 0, 0, 0], address);
+    let placed: *const PlacedViewDesc = uav.as_ptr().cast();
+    method::<Placed>(device, 0x238)(device, &raw const buffer, placed, start + 32);
+    let ConsoleView::Buffer(view) = decode_view(&words_at(start + 32)).unwrap() else {
+        panic!("a buffer view");
+    };
+    assert_eq!(
+        (view.base, view.stride, view.records),
+        (address + 128, 64, 8)
+    );
+    method::<Placed>(device, 0x230)(device, &raw const buffer, core::ptr::null(), start + 64);
+    assert_eq!(words_at(start + 64), [0; 8], "no description: a null view");
+    release(views, 1);
+    release(device, 1);
+}
