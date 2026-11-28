@@ -68,8 +68,12 @@ pub(super) fn run(program: &Program, cfg: &Cfg, ir: &Ir) -> Result<Structured, S
     check_reducible(cfg)?;
     let kills = discard::find(program, ir);
     let mut forced = HashSet::new();
+    // Each round starts again from the program, but keeps the diagrams
+    // and their caches: a node is the same function in every round, so
+    // what a round recomputes is mostly found in the caches.
+    let mut bools = Bools::new();
     for round in 1..=MAX_ROUNDS {
-        let mut a = Analysis::new(program, cfg, ir, forced.clone());
+        let mut a = Analysis::new(program, cfg, ir, forced.clone(), bools);
         a.kills.clone_from(&kills);
         a.pass()?;
         let changed = a.verify()?;
@@ -77,6 +81,7 @@ pub(super) fn run(program: &Program, cfg: &Cfg, ir: &Ir) -> Result<Structured, S
             return a.finish(round);
         }
         forced.extend(changed);
+        bools = a.b;
     }
     Err(StructureError::NoConvergence)
 }
@@ -100,7 +105,13 @@ fn check_reducible(cfg: &Cfg) -> Result<(), StructureError> {
 }
 
 impl<'a> Analysis<'a> {
-    fn new(program: &'a Program, cfg: &'a Cfg, ir: &'a Ir, forced: HashSet<ValueId>) -> Self {
+    fn new(
+        program: &'a Program,
+        cfg: &'a Cfg,
+        ir: &'a Ir,
+        forced: HashSet<ValueId>,
+        b: Bools,
+    ) -> Self {
         let n = cfg.blocks().len();
         let mut order = vec![usize::MAX; n];
         for (i, b) in cfg.reverse_post_order().iter().enumerate() {
@@ -111,7 +122,7 @@ impl<'a> Analysis<'a> {
             cfg,
             ir,
             wave64: ir.wave() == WaveSize::Wave64,
-            b: Bools::new(),
+            b,
             memo: HashMap::new(),
             forced,
             hypotheses: Vec::new(),

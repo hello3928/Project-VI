@@ -137,8 +137,10 @@ pub(super) fn op_reg(o: Operand, dword: u8) -> Option<Reg> {
     }
 }
 
-pub(super) fn emit(parts: &Parts<'_>) -> Result<Translation, Refusal> {
-    let mut cx = Cx::new(parts)?;
+/// Writes the program of `parts`; `bools` are the structuring stage's
+/// diagrams, which every [`Bool`] of `parts` is a node of.
+pub(super) fn emit(parts: &Parts<'_>, bools: Bools) -> Result<Translation, Refusal> {
+    let mut cx = Cx::new(parts, bools)?;
     stage::prepare(&mut cx)?;
     memory::check_descriptor_values(&mut cx)?;
     bools::plan_atoms(&mut cx);
@@ -185,7 +187,7 @@ fn halves(parts: &Parts<'_>, stage: Stage) -> Halves {
 }
 
 impl<'a> Cx<'a> {
-    fn new(p: &'a Parts<'a>) -> Result<Cx<'a>, Refusal> {
+    fn new(p: &'a Parts<'a>, bools: Bools) -> Result<Cx<'a>, Refusal> {
         let stage = hw_stage(p.native)?;
         let st = p.structured;
         let mut masks = HashMap::new();
@@ -207,7 +209,7 @@ impl<'a> Cx<'a> {
         let hash = super::program_hash(p.code);
         let mut cx = Cx {
             p,
-            bools: st.bools().clone(),
+            bools,
             masks,
             lane_ops,
             waterfall_reads,

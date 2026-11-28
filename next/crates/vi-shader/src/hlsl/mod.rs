@@ -173,7 +173,9 @@ pub fn translate(
             vgprs: program.vgprs.max(1),
         },
     )?;
-    let structured = Structured::build(&decoded, &cfg, &ir)?;
+    let mut structured = Structured::build(&decoded, &cfg, &ir)?;
+    // The emitter extends the diagrams; moving them saves copying them.
+    let bools = structured.take_bools();
     let resources = resource::trace(&decoded, &ir, program.stage, &program.user_data)?;
     let parts = emit::Parts {
         native: program,
@@ -186,5 +188,5 @@ pub fn translate(
         signatures,
         options: *options,
     };
-    emit::emit(&parts)
+    emit::emit(&parts, bools)
 }
