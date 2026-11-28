@@ -4,7 +4,7 @@
 
 use super::{
     HostConstant, HostWave, Interface, Options, Refusal, Signatures, Stage, Translation,
-    UserSource, translate,
+    UserSource, ViewKind, translate,
 };
 use crate::asm::{self, Asm, EXEC, NULL, VCC, int, op, v};
 use crate::container::{
@@ -603,6 +603,39 @@ fn sixteen_bit_addresses_unpack_and_residency_reads_as_resident() {
         .end();
     let t = table_pixel(a.words());
     assert!(t.source.contains(" << 16) >> 16)"), "{}", t.source);
+    compile(&t);
+}
+
+#[test]
+fn a_typed_store_writes_through_a_writable_typed_view() {
+    // buffer_load_format_x v4, v0, s[8:11] offen; v_mov_b32 v5-v7, 1-3;
+    // buffer_store_format_xyzw v[4:7], v0, s[8:11] offen: one typed view,
+    // read and written, so read as an unordered access view too.
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 8, 0, 0x20))
+        .i(&asm::mubuf(0x00, 4, 0, 8, NULL));
+    for k in 5..8 {
+        a.w(asm::vop1(
+            op::V_MOV_B32,
+            k,
+            int(i32::try_from(k).unwrap_or(0)),
+        ));
+    }
+    a.i(&asm::mubuf(0x07, 4, 0, 8, NULL)).end();
+    let t = table_pixel(a.words());
+    assert!(t.source.contains("vi_typed_store("), "{}", t.source);
+    assert!(t.source.contains("RWBuffer<float4> b"));
+    let typed: Vec<_> = t
+        .interface
+        .views
+        .iter()
+        .filter(|v| v.kind == ViewKind::Typed)
+        .collect();
+    assert!(
+        !typed.is_empty() && typed.iter().all(|v| v.writes),
+        "{typed:?}"
+    );
     compile(&t);
 }
 

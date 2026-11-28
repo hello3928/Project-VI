@@ -754,6 +754,56 @@ fn get_lod(
 }
 
 /// `buffer_*_format_*` and `tbuffer_*`: typed buffer accesses.
+/// `buffer_store_format_xyzw` (and `_d16_`) through a typed view of a
+/// table: the four channels as floats, which the view converts to its
+/// format (16-bit data as halves). Fewer channels would leave the
+/// format's others unchanged, which a typed view cannot write alone, and
+/// a typed store to memory would need the format's encoding: both are
+/// refused.
+fn typed_store(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    (name, chans, d16): (&'static str, usize, bool),
+    b: &Buffer,
+    desc: &Desc,
+    (index, offset): (&str, &str),
+) -> Result<OpOut, Refusal> {
+    let refuse = |what| Err(Refusal::Form { op: name, what });
+    if chans != 4 {
+        return refuse("a typed store of fewer channels than four");
+    }
+    let Desc::Table {
+        address,
+        table,
+        offset: fixed_at,
+    } = desc
+    else {
+        return refuse("a typed store to memory");
+    };
+    let data = b
+        .data
+        .ok_or(Refusal::Inconsistent("a typed store without data"))?;
+    let mut values = Vec::new();
+    for k in 0..4u8 {
+        let v = if d16 {
+            let word = cx.operand(op, data, k / 2)?;
+            format!("f16tof32({word} >> {}u)", 16 * (k % 2))
+        } else {
+            format!("asfloat({})", cx.operand(op, data, k)?)
+        };
+        values.push(v);
+    }
+    let (i, fixed) = view_index(cx, address, *table, *fixed_at, false)?;
+    cx.iface.add_view(*table, fixed, ViewKind::Typed, true);
+    cx.iface.view_strides = true;
+    let mut out = OpOut::default();
+    out.effects.push(format!(
+        "vi_typed_store({i}, {index} + ({offset}) / max(vi_view_stride({i}), 1u), float4({}));",
+        values.join(", ")
+    ));
+    Ok(out)
+}
+
 pub(super) fn buffer_format(
     cx: &mut Cx<'_>,
     op: &Op,
@@ -768,10 +818,7 @@ pub(super) fn buffer_format(
     let store = name.contains("store");
     let mut out = OpOut::default();
     if store {
-        return Err(Refusal::Form {
-            op: name,
-            what: "a typed store",
-        });
+        return typed_store(cx, op, (name, chans, d16), b, desc, (index, offset));
     }
     let fmt = match (b.format, desc) {
         (Some(f), _) => hex(u32::from(f)),

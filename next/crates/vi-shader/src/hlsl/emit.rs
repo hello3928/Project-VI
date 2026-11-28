@@ -153,6 +153,11 @@ pub(super) fn emit(parts: &Parts<'_>, bools: Bools) -> Result<Translation, Refus
     flow::emit_body(&mut cx)?;
     cx.check_forms()?;
     cx.check_group_shared()?;
+    if writes_typed_views(&cx.iface) {
+        for v in &mut cx.iface.views {
+            v.writes |= v.kind == super::ViewKind::Typed;
+        }
+    }
     if cx.iface.page_table {
         // The page table is indexed from the base the host passes.
         cx.iface.host_constant(super::HostConstant::PageBaseLow);
@@ -163,6 +168,15 @@ pub(super) fn emit(parts: &Parts<'_>, bools: Bools) -> Result<Translation, Refus
         source,
         interface: cx.iface,
     })
+}
+
+/// Whether the program writes a typed buffer view: it then reads every
+/// typed view as an unordered access view.
+pub(super) fn writes_typed_views(iface: &Interface) -> bool {
+    iface
+        .views
+        .iter()
+        .any(|v| v.kind == super::ViewKind::Typed && v.writes)
 }
 
 fn hw_stage(native: &NativeProgram) -> Result<Stage, Refusal> {

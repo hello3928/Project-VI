@@ -171,12 +171,6 @@ uint vi_view_atomic(uint op, uint i, uint a, uint v, uint c) {
   RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)];
   return vi_atomic_raw(b, op, a & ~3u, v, c);
 }
-float4 vi_typed_load(uint i, uint e) {
-  uint s = vi_view_slots[i];
-  if (s == 0xFFFFFFFFu) return 0.0f;
-  Buffer<float4> b = ResourceDescriptorHeap[NonUniformResourceIndex(s)];
-  return b.Load(e);
-}
 uint2 vi_page(uint lo, uint hi) {
   uint blo = vi_hc(0); uint bhi = vi_hc(1);
   uint dlo = lo - blo; uint dhi = hi - bhi - (lo < blo ? 1u : 0u);
@@ -303,6 +297,27 @@ fn wave_share(waves: u32) -> Vec<String> {
     ]
 }
 
+/// Typed buffer views: `Buffer<float4>`, or `RWBuffer<float4>` in a
+/// program that writes one (every typed view it reads is then an
+/// unordered access view too, as its `Interface` says).
+fn typed_views(written: bool) -> Vec<String> {
+    let ty = if written { "RWBuffer" } else { "Buffer" };
+    vec![
+        "float4 vi_typed_load(uint i, uint e) {".into(),
+        "  uint s = vi_view_slots[i];".into(),
+        "  if (s == 0xFFFFFFFFu) return 0.0f;".into(),
+        format!("  {ty}<float4> b = ResourceDescriptorHeap[NonUniformResourceIndex(s)];"),
+        "  return b.Load(e);".into(),
+        "}".into(),
+        "void vi_typed_store(uint i, uint e, float4 v) {".into(),
+        "  uint s = vi_view_slots[i];".into(),
+        "  if (s == 0xFFFFFFFFu) return;".into(),
+        "  RWBuffer<float4> b = ResourceDescriptorHeap[NonUniformResourceIndex(s)];".into(),
+        "  b[e] = v;".into(),
+        "}".into(),
+    ]
+}
+
 /// The source lines the program starts with.
 pub(super) fn lines(cx: &Cx<'_>) -> Vec<String> {
     let mut out: Vec<String> = COMMON.lines().map(str::to_owned).collect();
@@ -321,6 +336,7 @@ pub(super) fn lines(cx: &Cx<'_>) -> Vec<String> {
     if cx.wave_share {
         out.extend(wave_share(super::lanes::console_waves(cx)));
     }
+    out.extend(typed_views(super::emit::writes_typed_views(&cx.iface)));
     if cx.lds_used {
         let n = cx.st.lds_dwords.max(1);
         out.push(format!("groupshared uint vi_lds[{n}];"));

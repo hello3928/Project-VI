@@ -2,7 +2,7 @@
 
 How a translated program (HLSL from `vi-shader`, compiled by DXC) expects the host to bind what the console program reads, and what `vi-gpu` binds. Both sides follow this document. A change to it is one commit that changes this file, the HLSL output and the GPU binding together, or a version bump both check.
 
-This is version 3 (`vi_shader::ABI_VERSION`). Version 2 adds the view-stride table, the program's own host constants in dwords 4-7 (fixed samplers, the title heap addresses), the sampler-table entry size, and decides the stage-to-stage parameter layout and how 64-lane programs run on 32-lane hosts. Version 3 adds the fixed-sampler table (`t4, space1`) for the fixed samplers that do not fit in the host constants.
+This is version 3 (`vi_shader::ABI_VERSION`). Version 2 adds the view-stride table, the program's own host constants in dwords 4-7 (fixed samplers, the title heap addresses), the sampler-table entry size, and decides the stage-to-stage parameter layout and how 64-lane programs run on 32-lane hosts. Version 3 adds the fixed-sampler table (`t4, space1`) for the fixed samplers that do not fit in the host constants, and writable typed buffer views.
 
 ## Principles
 
@@ -30,7 +30,7 @@ A console descriptor loaded from a table (`s_load` at the table base plus a cons
 How views are read, so the GPU side makes the matching host view at the slot:
 
 - raw buffer views (`ViewKind::Raw`): `RWByteAddressBuffer`, an unordered access view at the descriptor's base, so read-only and written buffers are one kind;
-- typed buffer views (`ViewKind::Typed`): `Buffer<float4>` of the descriptor's format;
+- typed buffer views (`ViewKind::Typed`): `Buffer<float4>` of the descriptor's format, read and written as floats the view converts; in a program that writes a typed view (`buffer_store_format_xyzw`), every typed view it uses is `RWBuffer<float4>`, an unordered access view, and its `ViewUse` says `writes`;
 - textures (`ViewKind::Texture(dim)`): `Texture*<float4>` for sampling and loads, `RWTexture*<float4>` where `writes` is set; `ViewKind::TextureUint(dim)`: `RWTexture*<uint>` for atomics.
 
 The vertex program's vertex index (the console's v0) is `SV_VertexID` plus host constant 2, as the console's includes the base vertex.
