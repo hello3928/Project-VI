@@ -2147,7 +2147,7 @@ fn dot4_ref(a: u32, b: u32, acc: u32) -> u32 {
 ///
 /// The operands are made at run time, each a literal plus a word of the
 /// (zeroed) UAV: the RDNA1 driver zero-extends the bytes of a multiplicand
-/// it sees as a constant, though the DXIL asks for signed bytes (#1782).
+/// it sees as a constant, though the DXIL asks for signed bytes.
 #[test]
 fn fspx_programs_run_with_the_hardwares_dot_products() {
     let (a, b, acc) = (0x0302_FB02u32, 0x80FF_7F01u32, 0x7FFF_FFF0u32);

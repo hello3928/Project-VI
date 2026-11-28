@@ -121,7 +121,7 @@ mod tests {
         );
     }
 
-    // #510: the RPC runtime's GUID calls are ours, so the DLL itself stays
+    // The RPC runtime's GUID calls are ours, so the DLL itself stays
     // outside the host policy (its own `ws2_32` imports would be a network
     // path `modules::net` never sees).
     #[test]

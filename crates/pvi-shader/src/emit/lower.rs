@@ -9646,7 +9646,7 @@ impl<'a> Lower<'a> {
                         }
                     }
                     // An input an unguarded counted `v_movreld` loop overwrites
-                    // before anything reads it (PR #457).
+                    // before anything reads it.
                     (Some(Val::Missing("barycentrics read directly")), false)
                         if read && self.overwritten_movreld_edge(b, phi, n).is_some() =>
                     {

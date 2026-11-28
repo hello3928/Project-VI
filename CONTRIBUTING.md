@@ -11,7 +11,7 @@ Thanks for helping. Read [AGENTS.md](AGENTS.md) for how to build, test and stay 
 
 <What was tested and on what: GPU, driver, OS, commit, numbers.>
 
-Refs: Marvisak/VIctory#3344
+Refs: #12
 Co-Authored-By: <name> <email>
 ```
 
@@ -33,7 +33,7 @@ Co-Authored-By: <name> <email>
   | `Docs`, `README` | documentation |
   | `<Area> tests` | a change that only touches tests, e.g. `GPU tests:` |
 
-- **Say what is true after the change**, in the present tense, starting lowercase. This is upstream's style, and it reads like a changelog:
+- **Say what is true after the change**, in the present tense, starting lowercase. It reads like a changelog:
   - ✅ `GPU: a capped host's view heap is made at its cap`
   - ✅ `Shaders: v_cvt_f32_f64 lowers to a double-to-float conversion`
   - ❌ `fixed heap stuff`
@@ -45,7 +45,7 @@ Co-Authored-By: <name> <email>
 
 - **Why first, then what.** The diff shows how; the body says why that was the right change.
 - **Name the evidence:** the test that now passes, or the measurement with hardware, driver and commit. Performance claims need medians of at least 3 runs before and after.
-- **Reference issues as `Marvisak/VIctory#123`** for upstream and `#123` for Project VI. A bare number always means this repository.
+- **Reference issues as `#123`.**
 - **Never quote game data:** no strings, bytes or disassembly. Hashes, offsets and counts are fine.
 
 ### Trailers
@@ -62,31 +62,10 @@ A rewrite of inherited code is two commits:
 
 See "Rewriting inherited code" in [AGENTS.md](AGENTS.md).
 
-## Taking an upstream PR
-
-Merge the PR's branch with `--no-ff`, so its commits and authors stay in the history:
-
-```powershell
-git fetch upstream pull/2461/head:refs/remotes/pr/2461
-git merge --no-ff pr/2461
-```
-
-The merge commit message:
-
-```
-Merge upstream PR Marvisak/VIctory#2461: <its subject or a short summary>
-
-Taken: <what came in>
-Left out: <anything dropped, and why>
-
-Tested on <GPU, driver, OS>: <which tests pass that failed before>
-```
-
 ## Branches
 
 - **`main`** is always buildable and green, and is never force-pushed or rebased.
 - **Topic branches** are named `<topic>/<short-name>`, for example `nvidia/heap-cap`, `perf/copy-back`, `shaders/wave64`, `docs/roadmap`.
-- **Upstream sync** (selective; we follow our own direction): `git fetch upstream`, then merge `upstream/main` or single upstream PRs into `main`. Where we've rewritten code, our version wins conflicts unless upstream's is measurably better.
 
 ## Before you push
 

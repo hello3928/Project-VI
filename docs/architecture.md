@@ -1,7 +1,7 @@
 # Architecture
 
 ```
- user's files (outside repo)             VIctory
+ user's files (outside repo)             Project VI
  ───────────────────────────             ─────────────────────────────────────────
  game assets ──────────────────────────► pvi-pipeline + pvi-game
                                          (pvi-formats, pvi-shader)

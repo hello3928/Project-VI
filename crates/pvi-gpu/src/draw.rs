@@ -1410,7 +1410,7 @@ impl State {
                 // Without its fresh table the shader would read the title's
                 // slots, which for constant buffer tables hold no constant
                 // view: a texture or null descriptor read as a buffer gives
-                // a wild address on AMD and the device is removed (#59).
+                // a wild address on AMD and the device is removed.
                 // The draw or dispatch is dropped instead.
                 self.table_failed = true;
                 continue;
@@ -1864,7 +1864,7 @@ impl State {
             note(what);
         };
         // A call with no host pipeline cannot run, and that is the common
-        // case while the world builds its pipelines: #400 measures 1 400-1 750
+        // case while the world builds its pipelines: 1 400-1 750
         // indirect calls a frame dropped this way. Drop it here, before the
         // argument refresh and the clamp dispatch, which would otherwise copy
         // the arguments and dispatch a compute shader for records nothing

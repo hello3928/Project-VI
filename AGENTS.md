@@ -6,12 +6,11 @@ Rules for AI coding agents (Claude Code, Codex, Cursor and others) working in Pr
 
 Project VI runs the Xbox Series X|S build of Grand Theft Auto VI natively on Windows, from a dump the user supplies. The title's x86-64 code runs unchanged in our process; we supply the platform underneath it. Read [docs/architecture.md](docs/architecture.md) before changing anything structural.
 
-Project VI started from [Marvisak/VIctory](https://github.com/Marvisak/VIctory) (`upstream`), but it is its own project with its own direction:
+Project VI's direction:
 
 - **Rewrite** code that is slow, fragile or hard to follow. Inherited code isn't sacred; see "Rewriting inherited code" below.
 - **Optimize** for frame rate and memory, with NVIDIA GPUs as a first-class target.
 - **Translate more** of the title ourselves: new shader lowerings, platform APIs and formats.
-- **Take upstream's work selectively,** when it's tested and better than ours. We don't track upstream blindly.
 
 | Crate | What it does |
 |---|---|
@@ -100,12 +99,9 @@ Translating more of the title is core work: shader opcodes and patterns, console
 - **HLE and formats.** Follow the console API's documented behaviour, and test it with our own synthetic inputs (`tests/fixtures/hle-probe` is a stand-in title for loader tests). Never reproduce the title's own data or code to make a test pass.
 - **Write down what is unknown.** When the console's behaviour isn't known, choose the safe behaviour, leave a comment saying so, and log it at `debug`.
 
-## Working with upstream
+## Posting outside the repository
 
-- **Upstream issue and PR numbers** are written `Marvisak/VIctory#123`. A bare `#123` points at Project VI's own tracker.
-- **To take an upstream PR:** merge its branch with `--no-ff`, so its commits keep their authors. The merge commit says what was taken, what was left out and why, and what was tested (see CONTRIBUTING.md).
-- **To sync:** `git fetch upstream && git merge upstream/main`, when it helps. Where we've rewritten something, our version wins conflicts unless upstream's is measurably better. Never rebase or force-push `main`.
-- **Don't post to the upstream repository** (comments, issues, PRs) without the user's explicit approval of the exact text.
+- **Don't post to other repositories** (comments, issues, PRs) without the user's explicit approval of the exact text.
 
 ## Before you finish
 

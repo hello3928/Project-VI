@@ -1739,8 +1739,8 @@ pub(crate) fn evict_unused() {
 /// textures given up), so their video memory goes once the GPU work in
 /// flight has run. Without it a slot the title did not rewrite after
 /// releasing its texture held the texture for good, uncounted
-/// (`TEXTURE_BYTES` already let it go) and out of eviction's reach
-/// (Marvisak/VIctory#3505). A slot read again views null: zeros, where the
+/// (`TEXTURE_BYTES` already let it go) and out of eviction's reach,
+/// so video memory grew over a session. A slot read again views null: zeros, where the
 /// console reads stale memory.
 #[cfg(windows)]
 pub(crate) fn release_slots() {
@@ -2711,7 +2711,7 @@ mod tests {
     /// texture go at the next pass (`release_slots`): before, the slot held
     /// its video memory until the title happened to rewrite it, out of
     /// reach of eviction, which only sees textures title resources hold
-    /// (video memory growing over a session, Marvisak/VIctory#3505).
+    /// (video memory growing over a session).
     #[cfg(windows)]
     #[test]
     fn a_slot_viewing_a_released_texture_lets_it_go() {

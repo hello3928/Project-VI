@@ -140,7 +140,7 @@ pub fn run(
         println!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
         // call into one (Grand Theft Auto VI 1.0.2.1 at +0x2237178 during
-        // System Init, #930) with nothing saying why. Stubs only if asked for.
+        // System Init) with nothing saying why. Stubs only if asked for.
         if execute && matches!(unimplemented, Unimplemented::Trap) {
             anyhow::bail!(
                 "the title's own DLLs are missing: {message} (`--unimplemented zero` runs it anyway)"
@@ -463,7 +463,7 @@ mod absent_tests {
     #[test]
     fn title_dlls_missing_from_the_folder_are_named_once() {
         // The host provides kernel32, our runtime d3d12_xs; the rest are the
-        // title's own (#930: the four DLLs beside the executable missing).
+        // title's own (the four DLLs beside the executable missing).
         let wanted = |dll: &str| {
             !["KERNEL32.dll", "d3d12_xs.dll"]
                 .iter()

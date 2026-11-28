@@ -1485,7 +1485,7 @@ mod tests {
     }
 
     /// Only `v<N>` as `commit` writes it is a version: `v01` and the like
-    /// are neither read, counted nor removed (#870).
+    /// are neither read, counted nor removed.
     #[test]
     fn a_noncanonical_folder_does_not_remove_a_committed_save() {
         let dir = tempfile::tempdir().unwrap();

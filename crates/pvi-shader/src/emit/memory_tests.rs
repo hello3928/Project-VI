@@ -1135,7 +1135,7 @@ fn lower_coalescing_program(per_lane: bool) -> Result<lower::Lowered, String> {
     result.map_err(|e| e.to_string())
 }
 
-/// The leader-based coalescing of PR #2958 sets exactly the bits the
+/// The leader-based coalescing of write marks sets exactly the bits the
 /// per-lane path sets, and leaves the program's own results alone, on the
 /// hardware adapter and WARP: [`lower_coalescing_program`] run both ways
 /// and compared word for word, and against the bits and values the

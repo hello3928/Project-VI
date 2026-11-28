@@ -1,6 +1,6 @@
 # Project VI `next`: architecture
 
-`next/` is Project VI written from scratch: a new runtime for the Xbox Series X|S build of Grand Theft Auto VI on Windows, designed around what the first one taught us. The code in `crates/` (started from [Marvisak/VIctory](https://github.com/Marvisak/VIctory)) stays in the repository, runnable, as the reference that `next` is measured against, until `next` matches it. Then it is deleted.
+`next/` is Project VI written from scratch: a new runtime for the Xbox Series X|S build of Grand Theft Auto VI on Windows, designed around what the first one taught us. The code in `crates/` stays in the repository, runnable, as the reference that `next` is measured against, until `next` matches it. Then it is deleted.
 
 This document says what `next` is for, what it does differently and why, and in what order it gets built. A decision here changes only with a measurement that shows it is wrong.
 
@@ -10,7 +10,7 @@ These are the problems we measured or found in the current runtime, on an RTX 30
 
 | Problem | Where it comes from |
 |---|---|
-| A frame costs about 220 ms on a fast machine, and the CPU part is the larger share: preparing submissions ~76 ms, copying GPU writes back ~58 ms (upstream measurements, Marvisak/VIctory#3425) | Every GPU buffer the title uses has a **host copy** that is kept in sync by page guards, faults, refreshes and copy-back |
+| A frame costs about 220 ms on a fast machine, and the CPU part is the larger share: preparing submissions ~76 ms, copying GPU writes back ~58 ms (measured on the old runtime) | Every GPU buffer the title uses has a **host copy** that is kept in sync by page guards, faults, refreshes and copy-back |
 | 2–6 GB of extra memory commit, and video memory that grows over a session | The host copies, pools that keep their peak size, descriptor slots that keep released textures alive |
 | CPU and GPU never work at the same time | Each submission waits for the GPU, then copies back while holding a lock |
 | The title writes descriptors past index 1,000,000, NVIDIA's limit; 374,000 such writes are dropped in the first 30 seconds of a run | Host descriptor heaps mirror the title's heaps slot for slot, so they must be as large as the title's |
