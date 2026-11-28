@@ -38,6 +38,7 @@ use crate::error::Result;
 use crate::section::{SectionBuffer, SectionCounts, SectionHeaps};
 use crate::submit::{CommandPool, Holders, Lists, MAX_COMMAND_LISTS, PoolCounts, Recording, Stamp};
 use crate::texture::HostTexture;
+use crate::xbox::counters::CounterLine;
 use crate::xbox::fence_watch::FenceWatch;
 use crate::xbox::fixed_samplers::{FixedSamplers, MAX_DISTINCT_FIXED_SAMPLERS};
 use crate::xbox::frame::FrameClock;
@@ -163,6 +164,8 @@ pub(crate) struct Gpu {
     presents: AtomicU64,
     /// Draws and dispatches recorded, for the frame line.
     recorded: Recorded,
+    /// What the pools hold, every ten seconds.
+    counters: CounterLine,
     /// Title texture bytes still to hash this frame.
     hash_budget: AtomicU64,
     /// Staging buffers recordings use, with their stamps.
@@ -254,6 +257,7 @@ impl Gpu {
             notes: BindNotes::default(),
             presents: AtomicU64::new(0),
             recorded: Recorded::default(),
+            counters: CounterLine::new(host.device()),
             hash_budget: AtomicU64::new(HASH_BUDGET),
             kept: Mutex::new(VecDeque::with_capacity(MAX_KEPT)),
             shaders: Mutex::new(Shaders::default()),
@@ -522,6 +526,8 @@ impl Gpu {
 
     /// Lets go of host objects and descriptor slots no list reads any
     /// more, as the pool's holders say now; called with each submission.
+    /// Every ten seconds, logs what the pools hold, with the process's
+    /// commit and the adapter's memory (`crate::xbox::counters`).
     pub(crate) fn retire(&self) {
         let holders = self.pool().holders();
         let mut buried: [Option<Home>; BURY_BATCH] = [const { None }; BURY_BATCH];
@@ -543,6 +549,11 @@ impl Gpu {
         }
         self.pages.retire(self, &holders);
         self.release_kept(&holders);
+        // Here rather than at a present: a title that submits without
+        // presenting (a loading screen that hangs) still gets the line.
+        if self.counters.due() {
+            self.counters.log(&self.diagnostics());
+        }
     }
 
     /// Counts a skipped draw or dispatch whose pipeline has `shaders`;
