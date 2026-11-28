@@ -68,9 +68,12 @@ impl CommandLine {
         );
         let quoted: Vec<String> = all.iter().map(|argument| quote(argument)).collect();
         let text = quoted.join(" ");
+        // An index into the narrow line, which has one byte per character
+        // of `text`; its last byte is the NUL, where an empty tail starts.
+        let characters = text.chars().count();
         let tail = quoted
             .first()
-            .map_or(0, |program| (program.len() + 1).min(text.len()));
+            .map_or(0, |program| (program.chars().count() + 1).min(characters));
         let mut arguments: Vec<Box<[u8]>> = all
             .iter()
             .map(|argument| terminated_narrow(argument).into_boxed_slice())
@@ -266,5 +269,14 @@ mod tests {
         assert_eq!(line.argc(), 1);
         assert_eq!(quote(""), "\"\"");
         assert_eq!(quote(r"a\ b\"), r#""a\ b\\""#);
+    }
+
+    #[test]
+    fn the_tail_starts_after_a_program_name_that_is_not_ascii() {
+        let line = CommandLine::new(Path::new("\u{e9}t\u{e9}.exe"), &["ab".into()]);
+        assert_eq!(read(line.narrow_ptr()), "?t?.exe ab");
+        assert_eq!(read(line.tail_ptr()), "ab");
+        let alone = CommandLine::new(Path::new("\u{e9}t\u{e9}.exe"), &[]);
+        assert_eq!(alone.tail, alone.narrow().len() - 1, "the tail is the NUL");
     }
 }
