@@ -183,7 +183,11 @@ fn texture_slot(
         } => {
             let (i, fixed) = view_index(cx, &address, table, offset, false)?;
             cx.iface.add_view(table, fixed, kind, writes);
-            Ok(format!("vi_view_slot({i})"))
+            Ok(if writes {
+                format!("vi_written_slot({i})")
+            } else {
+                format!("vi_view_slot({i})")
+            })
         }
         _ => Err(Refusal::Descriptor("an image descriptor built in code")),
     }

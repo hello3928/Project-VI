@@ -157,6 +157,7 @@ pub(super) fn emit(parts: &Parts<'_>, bools: Bools) -> Result<Translation, Refus
         for v in &mut cx.iface.views {
             v.writes |= v.kind == super::ViewKind::Typed;
         }
+        cx.iface.note_slot_tables();
     }
     if cx.iface.page_table {
         // The page table is indexed from the base the host passes.

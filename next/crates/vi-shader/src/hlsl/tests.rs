@@ -709,6 +709,42 @@ fn a_typed_store_in_a_format_of_its_own_through_a_table_view_is_refused() {
 }
 
 #[test]
+fn unordered_views_come_from_the_written_view_slot_table() {
+    // image_load and image_store of the texture at table entry 1, and a
+    // raw buffer_load_dword of entry 2: the texture is a shader resource
+    // view for its load and an unordered access view for its store, the
+    // raw buffer an unordered access view.
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 20, 0, 0x40))
+        .i(&asm::mimg(0x00, 4, 0, 8, 0))
+        .i(&asm::mimg(0x08, 4, 0, 8, 0))
+        .i(&asm::mubuf(op::BUFFER_LOAD_DWORD, 4, 0, 20, NULL))
+        .i(&asm::exp_mrt0(4))
+        .end();
+    let t = table_pixel(a.words());
+    let i = &t.interface;
+    assert!(i.view_slots && i.written_view_slots);
+    let texture = |writes| {
+        i.views
+            .iter()
+            .any(|v| v.index == Some(1) && v.writes == writes && v.unordered() == writes)
+    };
+    assert!(texture(false) && texture(true), "{:?}", i.views);
+    assert!(
+        i.views
+            .iter()
+            .any(|v| v.index == Some(2) && v.kind == ViewKind::Raw && v.unordered()),
+        "{:?}",
+        i.views
+    );
+    assert!(t.source.contains("vi_view_slot((") && t.source.contains("vi_written_slot(("));
+    assert!(t.source.contains("register(t5, space1)"));
+    compile(&t);
+}
+
+#[test]
 fn fixed_samplers_past_the_host_constants_come_from_the_sampler_table() {
     // A texture from the table at user data 0, sampled at (v0, v1) with
     // six samplers the code fixes (s[16:19] = k, 0, 0, 0).
