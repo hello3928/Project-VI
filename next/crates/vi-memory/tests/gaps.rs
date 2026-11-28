@@ -30,6 +30,7 @@ const LIMITS: Limits = Limits {
     high_bytes: 64 << 20,
     low_bytes: 64 << 20,
     physical_pages: PAGES + SPARE,
+    views: 4 * PAGES,
 };
 
 #[test]

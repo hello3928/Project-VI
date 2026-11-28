@@ -31,5 +31,5 @@ mod units;
 pub use error::{MemoryError, Result};
 pub use page_table::{MAX_TABLE_PAGES, PageEntry, PageTable};
 pub use section::{Backing, MAX_SECTION_BYTES, Section};
-pub use space::{MAX_REGIONS, MAX_SPACE_BYTES, TitleSpace, View};
+pub use space::{MAX_SPACE_BYTES, TitleSpace, View};
 pub use units::{PAGE_SIZE, PageIndex, SectionId, SectionOffset, TitleAddress};

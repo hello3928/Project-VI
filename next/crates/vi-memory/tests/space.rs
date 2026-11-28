@@ -1,9 +1,9 @@
 //! Title spaces on the real platform: views at chosen addresses, aliasing,
-//! placeholder splitting and coalescing, the page table, the region
-//! ceiling, and that dropping a space returns its whole range.
+//! placeholder splitting and coalescing, the page table, many views in
+//! one space, and that dropping a space returns its whole range.
 
 use vi_memory::{
-    Backing, MAX_REGIONS, MemoryError, PAGE_SIZE, Section, SectionOffset, TitleAddress, TitleSpace,
+    Backing, MemoryError, PAGE_SIZE, Section, SectionOffset, TitleAddress, TitleSpace,
 };
 use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
 
@@ -249,31 +249,32 @@ fn dropping_the_space_releases_every_view_and_placeholder() {
 }
 
 #[test]
-fn the_region_table_refuses_mappings_past_its_ceiling() {
+fn a_space_holds_a_view_on_every_other_page_and_joins_them_all_again() {
     let section = Section::new(PAGE_SIZE, Backing::Committed).unwrap();
-    let pages = u64::try_from(MAX_REGIONS).unwrap() + 2;
+    let pages = 4_096;
     let mut space = TitleSpace::reserve(None, pages * PAGE_SIZE).unwrap();
-    // Every other page: each map adds a view and a placeholder.
-    let mut refused = None;
     for k in 0..pages / 2 {
-        if let Err(e) = space.map(
-            at(&space, 2 * k + 1),
-            &section,
-            SectionOffset::new(0),
-            PAGE_SIZE,
-        ) {
-            refused = Some(e);
-            break;
-        }
+        space
+            .map(
+                at(&space, 2 * k + 1),
+                &section,
+                SectionOffset::new(0),
+                PAGE_SIZE,
+            )
+            .unwrap();
     }
+    let views = usize::try_from(pages / 2).unwrap();
     assert_eq!(
-        refused,
-        Some(MemoryError::RegionsFull {
-            ceiling: MAX_REGIONS
-        })
+        (space.region_count(), space.view_count()),
+        (2 * views, views)
     );
-    assert!(space.region_count() <= MAX_REGIONS);
-    assert_eq!(space.view_count(), space.pages().mapped_pages());
+    assert_eq!(space.pages().mapped_pages(), views);
+    let last = space.first_view_in(at(&space, pages - 2), 2 * PAGE_SIZE);
+    assert_eq!(last.map(|v| v.at), Some(at(&space, pages - 1)));
+    for k in 0..pages / 2 {
+        space.unmap(at(&space, 2 * k + 1)).unwrap();
+    }
+    assert_eq!((space.region_count(), space.view_count()), (1, 0));
 }
 
 /// A small deterministic generator for the shuffled test below.

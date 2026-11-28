@@ -11,7 +11,9 @@
 //! holds is the space's [`PageTable`], which follows every change: a
 //! region is a view when its first page shows a section. Both are
 //! allocated when the space is reserved and never grow, so map and unmap
-//! allocate nothing; the space refuses a mapping past [`MAX_REGIONS`].
+//! allocate nothing, and a space holds at most one region per page. How
+//! many views the title may have is console memory's ceiling
+//! (`crate::console::Limits::views`), not the space's.
 //!
 //! The bytes are shared with the GPU and with every other view of the same
 //! section, so they can change between any two calls; this type reads and
@@ -27,9 +29,6 @@ use crate::units::{
     PAGE_SIZE, PageIndex, SectionId, SectionOffset, TitleAddress, check_aligned, check_size,
     to_usize,
 };
-
-/// The most regions (placeholders and views) one title space holds.
-pub const MAX_REGIONS: usize = 65_536;
 
 /// The largest title space: what one page table covers.
 pub const MAX_SPACE_BYTES: u64 = MAX_TABLE_PAGES * PAGE_SIZE;
@@ -196,9 +195,8 @@ impl TitleSpace {
     ///
     /// # Errors
     /// Alignment and range errors; [`MemoryError::NotPlaceholder`] when
-    /// the range overlaps a view; [`MemoryError::RegionsFull`] at the
-    /// ceiling; [`MemoryError::Os`] when the system refuses. On an error
-    /// nothing is mapped.
+    /// the range overlaps a view; [`MemoryError::Os`] when the system
+    /// refuses. On an error nothing is mapped.
     pub fn map(
         &mut self,
         at: TitleAddress,
@@ -378,13 +376,7 @@ impl TitleSpace {
         }
         let before = first > region;
         let after = end < region_end;
-        let added = usize::from(before) + usize::from(after);
-        if self.starts.count() + added > MAX_REGIONS {
-            return Err(MemoryError::RegionsFull {
-                ceiling: MAX_REGIONS,
-            });
-        }
-        if added > 0 {
+        if before || after {
             os::split_placeholder(
                 to_usize(self.address_of(first), "address")?,
                 to_usize(pages as u64 * PAGE_SIZE, "length")?,

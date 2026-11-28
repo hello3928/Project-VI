@@ -32,6 +32,7 @@ fn memory() -> TitleMemory {
         high_bytes: 256 << 20,
         low_bytes: 64 << 20,
         physical_pages: 16,
+        views: 64,
     })
 }
 

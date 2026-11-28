@@ -20,6 +20,7 @@ const SMALL: Limits = Limits {
     high_bytes: 256 << 20,
     low_bytes: 64 << 20,
     physical_pages: 8,
+    views: 6,
 };
 
 fn memory() -> (ConsoleMemory, RwLockReadGuard<'static, ()>) {
@@ -168,6 +169,39 @@ fn physical_pages_stop_at_the_ceiling_and_a_refusal_changes_nothing() {
     memory.free_pages(&all[4..]).unwrap();
     memory.free_pages(&again).unwrap();
     assert_empty(&memory);
+}
+
+#[test]
+fn views_stop_at_the_ceiling_but_a_cut_keeps_what_the_title_keeps() {
+    let (mut memory, _arenas) = memory();
+    let numbers = pages(&mut memory, 5);
+    let at = reserve(&mut memory, 10);
+    let committed = memory
+        .allocate(3 * PAGE_SIZE, 0, Placement::Anywhere, 0)
+        .unwrap();
+    for (k, number) in (0..).zip(&numbers) {
+        memory.map_pages(page(at, 2 * k), &[*number]).unwrap();
+    }
+    let full = memory.stats();
+    assert_eq!(
+        (full.views, full.view_ceiling, full.refused_views),
+        (6, 6, 0)
+    );
+    let refused = memory.commit(page(at, 1), PAGE_SIZE);
+    assert_eq!(refused, Err(MemoryError::ViewsFull { ceiling: 6 }));
+    assert!(memory.lookup(page(at, 1)).is_none(), "nothing mapped");
+    assert_eq!(memory.stats().refused_views, 1);
+    // A cut maps the parts the title keeps again, past the ceiling.
+    memory.write(page(committed, 2), &[7]).unwrap();
+    memory.unmap(page(committed, 1), PAGE_SIZE).unwrap();
+    assert_eq!(byte_at(&memory, page(committed, 2)), 7);
+    let stats = memory.stats();
+    assert_eq!((stats.views, stats.peak_views), (7, 7));
+    memory.release(committed).unwrap();
+    memory.release(at).unwrap();
+    memory.free_pages(&numbers).unwrap();
+    assert_empty(&memory);
+    assert_eq!(memory.stats().peak_views, 7, "the peak stays");
 }
 
 #[test]

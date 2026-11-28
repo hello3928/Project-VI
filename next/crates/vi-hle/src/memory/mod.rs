@@ -303,7 +303,7 @@ pub fn win32_of(error: &MemoryError) -> u32 {
         | MemoryError::NoRoom { .. }
         | MemoryError::SectionsFull { .. }
         | MemoryError::ReservationsFull { .. }
-        | MemoryError::RegionsFull { .. }
+        | MemoryError::ViewsFull { .. }
         | MemoryError::SectionIdsExhausted => ERROR_NOT_ENOUGH_MEMORY,
         MemoryError::UnknownPage { .. }
         | MemoryError::BadSize { .. }

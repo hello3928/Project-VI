@@ -32,9 +32,9 @@
 //!   waits those moments out for the title's other threads (`gaps`).
 //!
 //! Every table has a ceiling ([`MAX_SECTIONS`], [`MAX_RESERVATIONS`],
-//! [`Limits::physical_pages`], the title space's region ceiling), is
-//! allocated once and refuses past it; [`ConsoleMemory::stats`] counts
-//! what each holds.
+//! [`Limits::physical_pages`], [`Limits::views`]), is allocated once
+//! and refuses past it; [`ConsoleMemory::stats`] counts what each holds,
+//! the most views held at once, and the views refused.
 //!
 //! What this module does not do: open sections as GPU heaps. Opening one
 //! is [`ConsoleMemory::open_gpu_heap`], which nothing calls yet: on the
@@ -89,6 +89,12 @@ pub const LOW_ARENA_LOWEST: u64 = PAGE_SIZE;
 /// The end of the arena for 32-bit addresses.
 pub const LOW_ARENA_END: u64 = 4 << 30;
 
+/// The most views console memory holds at once: each costs the system
+/// about 300 bytes of kernel memory (`examples/view_cost.rs`), so this
+/// is about 80 MiB, and it is the console's 16 GiB of physical pages
+/// each mapped once.
+pub const MAX_VIEWS: usize = 1 << 18;
+
 /// The smallest arena for 32-bit addresses tried when a larger one finds
 /// no room.
 const MIN_LOW_ARENA_BYTES: u64 = 64 << 20;
@@ -105,16 +111,19 @@ pub struct Limits {
     pub low_bytes: u64,
     /// The most physical pages held at once.
     pub physical_pages: usize,
+    /// The most views mapped at once.
+    pub views: usize,
 }
 
 impl Limits {
     /// What the title gets: a 64 GiB arena (all a page table covers), a
-    /// 1 GiB one below 4 GiB, and 16 GiB of physical pages (the console's
-    /// whole memory).
+    /// 1 GiB one below 4 GiB, 16 GiB of physical pages (the console's
+    /// whole memory), and [`MAX_VIEWS`] views.
     pub const CONSOLE: Self = Self {
         high_bytes: MAX_SPACE_BYTES,
         low_bytes: 1 << 30,
         physical_pages: 1 << 18,
+        views: MAX_VIEWS,
     };
 }
 
@@ -148,6 +157,12 @@ pub struct MemoryStats {
     pub section_bytes: u64,
     /// Views mapped in both arenas.
     pub views: usize,
+    /// The most views mapped at once so far.
+    pub peak_views: usize,
+    /// The most that may be ([`Limits::views`]).
+    pub view_ceiling: usize,
+    /// New views refused at that ceiling so far.
+    pub refused_views: u64,
     /// Reservations in both arenas.
     pub reservations: usize,
     /// Physical page numbers held by the title.
@@ -193,7 +208,7 @@ impl ConsoleMemory {
             low: None,
             low_bytes: limits.low_bytes,
             pages: PageSlots::new(limits.physical_pages),
-            sections: Sections::new(),
+            sections: Sections::new(limits.views),
             _gaps: gaps,
         })
     }
@@ -201,17 +216,20 @@ impl ConsoleMemory {
     /// What it holds now.
     #[must_use]
     pub fn stats(&self) -> MemoryStats {
-        let arenas = core::iter::once(&self.high).chain(self.low.as_ref());
-        let (views, reservations) = arenas.fold((0, 0), |(v, r), arena| {
-            (
-                v + arena.space().view_count(),
-                r + arena.reservation_count(),
-            )
-        });
+        let reservations = self.arenas().map(Arena::reservation_count).sum();
+        let views = self.sections.views();
+        debug_assert_eq!(
+            views.now,
+            self.arenas().map(|a| a.space().view_count()).sum::<usize>(),
+            "every view is counted"
+        );
         MemoryStats {
             sections: self.sections.count(),
             section_bytes: self.sections.bytes(),
-            views,
+            views: views.now,
+            peak_views: views.peak,
+            view_ceiling: views.ceiling,
+            refused_views: views.refused,
             reservations,
             physical_pages: self.pages.used(),
             physical_page_ceiling: self.pages.capacity(),
@@ -261,9 +279,9 @@ impl ConsoleMemory {
     ///
     /// # Errors
     /// Alignment errors; [`MemoryError::NotReserved`];
-    /// [`MemoryError::SectionsFull`]; [`MemoryError::Os`] when the system
-    /// refuses (at the commit limit, say). Runs committed before the error
-    /// stay committed.
+    /// [`MemoryError::SectionsFull`]; [`MemoryError::ViewsFull`];
+    /// [`MemoryError::Os`] when the system refuses (at the commit limit,
+    /// say). Runs committed before the error stay committed.
     pub fn commit(&mut self, at: TitleAddress, len: u64) -> Result<()> {
         let (arena, sections) = self.reserved(at, len)?;
         let pages = len / PAGE_SIZE;
@@ -395,8 +413,8 @@ impl ConsoleMemory {
     ///
     /// # Errors
     /// [`MemoryError::UnknownPage`] or [`MemoryError::NotReserved`], with
-    /// nothing changed; [`MemoryError::Os`] when the system refuses, with
-    /// the range left unmapped.
+    /// nothing changed; [`MemoryError::ViewsFull`], or [`MemoryError::Os`]
+    /// when the system refuses, with the range left unmapped.
     pub fn map_pages(&mut self, at: TitleAddress, pages: &[PageNumber]) -> Result<()> {
         let len = u64::try_from(pages.len())
             .ok()
