@@ -79,6 +79,44 @@ pub struct GpuDiagnostics {
     pub samplers: SlotCounts,
 }
 
+/// Draws and dispatches recorded since the last frame line, and the line.
+#[derive(Debug)]
+struct Recorded {
+    counts: [AtomicU64; 2],
+    line: RateLimited,
+}
+
+impl Default for Recorded {
+    fn default() -> Self {
+        Self {
+            counts: [AtomicU64::new(0), AtomicU64::new(0)],
+            line: RateLimited::new("draws and dispatches recorded"),
+        }
+    }
+}
+
+impl Recorded {
+    /// A frame was presented: logs the line once a second, with the
+    /// counts since the last one and per frame.
+    fn presented(&self) {
+        let Some(frames) = self.line.tick() else {
+            return;
+        };
+        let draws = self.counts[0].swap(0, Ordering::Relaxed);
+        let dispatches = self.counts[1].swap(0, Ordering::Relaxed);
+        let per_frame = |n: u64| n / frames.max(1);
+        tracing::info!(
+            frames,
+            draws,
+            dispatches,
+            draws_per_frame = per_frame(draws),
+            dispatches_per_frame = per_frame(dispatches),
+            "{}",
+            self.line.message()
+        );
+    }
+}
+
 /// The device-wide host state.
 #[derive(Debug)]
 pub(crate) struct Gpu {
@@ -103,6 +141,8 @@ pub(crate) struct Gpu {
     computed: RateLimited,
     /// Frames presented.
     presents: AtomicU64,
+    /// Draws and dispatches recorded, for the frame line.
+    recorded: Recorded,
     /// Title texture bytes still to hash this frame.
     hash_budget: AtomicU64,
     /// Host objects lists in flight use, with the epoch of the last.
@@ -171,6 +211,7 @@ impl Gpu {
                 "views read at computed indices are bound as the slot table holds them",
             ),
             presents: AtomicU64::new(0),
+            recorded: Recorded::default(),
             hash_budget: AtomicU64::new(HASH_BUDGET),
             kept: Mutex::new(VecDeque::with_capacity(MAX_KEPT)),
             shaders: Mutex::new(Shaders::default()),
@@ -263,10 +304,19 @@ impl Gpu {
         &self.hash_budget
     }
 
-    /// A frame was presented: the hash budget starts again.
+    /// A frame was presented: the hash budget starts again. Once a
+    /// second, the draws and dispatches recorded since the last line are
+    /// logged, with their count per frame.
     pub(crate) fn presented(&self) {
         self.presents.fetch_add(1, Ordering::AcqRel);
         self.hash_budget.store(HASH_BUDGET, Ordering::Release);
+        self.recorded.presented();
+    }
+
+    /// Counts a draw (or, with `compute`, a dispatch) recorded with its
+    /// pipeline bound, for the frame line.
+    pub(crate) fn note_recorded(&self, compute: bool) {
+        self.recorded.counts[usize::from(compute)].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Keeps `object` until the pool's retired epoch reaches `epoch`: a
