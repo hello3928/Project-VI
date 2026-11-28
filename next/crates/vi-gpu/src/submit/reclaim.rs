@@ -334,7 +334,8 @@ mod tests {
         let a = Stamp::new(3, Lists::of(1));
         let b = Stamp::new(8, Lists::of(5));
         assert_eq!(a.merge(b), Stamp::new(8, Lists::of(1) | Lists::of(5)));
-        assert_eq!(Lists::of(256), Lists::NONE, "past the ceiling");
+        assert_eq!(Lists::of(512), Lists::NONE, "past the ceiling");
+        assert_eq!(Lists::of(300).len(), 1, "a slot past 256");
         assert_eq!(Lists::of(200).len(), 1, "a slot past 128");
         assert_eq!((Lists::of(3) | Lists::of(200)).len(), 2);
         let mut seen = Vec::new();

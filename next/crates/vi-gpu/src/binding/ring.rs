@@ -44,8 +44,8 @@ impl Recordings for CommandPool {
     }
 }
 
-/// The ring's size: 512 blocks, two for each list the pool holds.
-pub const RING_BYTES: usize = 32 << 20;
+/// The ring's size: 1,024 blocks, two for each list the pool holds.
+pub const RING_BYTES: usize = 64 << 20;
 
 /// One block: 256 stages' user data.
 pub const BLOCK_BYTES: usize = 64 << 10;
