@@ -12,7 +12,11 @@
 //! the words in the heap are exactly what `crate::descriptor` decodes on
 //! use. A buffer view's base is the resource's address plus its first
 //! element; raw and typed views count bytes (stride 0), structured views
-//! elements. An image view's swizzle mode is the resource's layout
+//! elements. A constant buffer view is a structured view of 16-byte rows:
+//! the title's programs read a constant buffer's rows by index through
+//! the descriptor's stride (its menu's vertex program reads a matrix row
+//! per vertex that way), which a stride of 0 would turn into row 0 for
+//! every index. An image view's swizzle mode is the resource's layout
 //! ([`crate::xbox::layout`]), its mip range and slices the view's.
 //!
 //! **Unknown, and what happens.** DXGI formats with no GFX10 unified
@@ -116,7 +120,14 @@ fn buffer(
     })
 }
 
-/// A constant buffer view's words: `size` bytes at `address`.
+/// The bytes of one constant buffer row, the element a constant buffer
+/// view counts in.
+const CONSTANT_ROW_BYTES: u32 = 16;
+
+/// A constant buffer view's words: `size` bytes at `address`, as rows of
+/// [`CONSTANT_ROW_BYTES`] (a structured view of that stride), so that a
+/// program reading a row by index (`buffer_load_dwordx4 ... idxen`, which
+/// multiplies the index by the descriptor's stride) reads that row.
 ///
 /// # Errors
 /// [`DecodeError::FieldOverflow`] for an address past 48 bits.
@@ -124,7 +135,8 @@ pub(crate) fn constant_buffer(address: u64, size: u32) -> Result<ViewWords, Deco
     if address == 0 && size == 0 {
         return Ok([0; 8]);
     }
-    encode_view(&buffer(address, 0, size / 4, 0, 0, true))
+    let rows = size.div_ceil(CONSTANT_ROW_BYTES);
+    encode_view(&buffer(address, 0, rows, CONSTANT_ROW_BYTES, 0, false))
 }
 
 /// An image view's mip range, slices and kind.
@@ -447,7 +459,16 @@ mod tests {
         let ConsoleView::Buffer(b) = decode_view(&words).unwrap() else {
             panic!("a buffer view");
         };
-        assert_eq!((b.base, b.records, b.stride), (0x3_0000_0100, 256, 0));
+        assert_eq!(
+            (b.base, b.records, b.stride),
+            (0x3_0000_0100, 16, 16),
+            "16-byte rows, counted"
+        );
+        let odd = constant_buffer(0x3_0000_0100, 40).unwrap();
+        let ConsoleView::Buffer(b) = decode_view(&odd).unwrap() else {
+            panic!("a buffer view");
+        };
+        assert_eq!(b.records, 3, "a part row is a row");
     }
 
     #[test]
