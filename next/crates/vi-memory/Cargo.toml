@@ -16,6 +16,8 @@ windows.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# The spike reports the process's commit and working set.
+windows-sys = { workspace = true, features = ["Win32_System_ProcessStatus"] }
 
 [lints]
 workspace = true
