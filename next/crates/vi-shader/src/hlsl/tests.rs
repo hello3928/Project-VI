@@ -1182,3 +1182,14 @@ fn a_discard_in_a_branch_some_lanes_skip_reads_no_wave_test() {
     assert!(!body.contains("WaveActiveAnyTrue"), "{}", t.source);
     compile(&t);
 }
+
+#[test]
+fn a_mask_copied_only_into_an_exec_nothing_reads_needs_no_ballot() {
+    // s_wqm_b32 s4, s18; s_and_b32 exec, s22, s4: an EXEC the join sets
+    // again before any vector op runs, so the mask is never read.
+    let tail = [asm::sop1(0x09, 4, 18), asm::sop2(0x0e, EXEC, 22, 4)];
+    let t = mrt0_pixel(&discard_in_a_branch(&tail)).expect("translates");
+    let body = t.source.split("void main").nth(1).unwrap_or_default();
+    assert!(!body.contains("WaveActiveBallot"), "{}", t.source);
+    compile(&t);
+}
