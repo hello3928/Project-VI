@@ -279,6 +279,15 @@ uint4 vi_swizzle(uint4 r, uint word3, uint fmt) {
   }
   return o;
 }
+uint vi_format_bytes(uint fmt) {
+  static const uint bytes[15] = { 1u, 2u, 2u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 8u, 8u, 12u, 16u, 0u };
+  uint num;
+  return bytes[vi_format_fam(fmt, num)];
+}
+uint vi_typed_element(uint index, uint stride, uint offset, uint word3) {
+  uint b = vi_format_bytes((word3 >> 12) & 0x7Fu);
+  return b == 0u ? 0xFFFFFFFFu : (index * stride + offset) / b;
+}
 ";
 
 /// The exchange of wave-wide values through group-shared memory, for a

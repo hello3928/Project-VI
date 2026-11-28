@@ -557,6 +557,12 @@ fn mesh_clip_and_cull_distances_follow_the_clip_control_register() {
 /// Translates the pixel program `code` (barycentrics in v0-v1, a view
 /// table at user data 0, a float render target 0).
 fn table_pixel(code: Vec<u32>) -> Translation {
+    table_pixel_result(code).expect("translates")
+}
+
+/// A pixel program of `code` with a descriptor table at user data 0,
+/// exporting MRT0.
+fn table_pixel_result(code: Vec<u32>) -> Result<Translation, Refusal> {
     let p = NativeProgram {
         stage: HwStage::Ps,
         wave: WaveSize::Wave32,
@@ -585,7 +591,7 @@ fn table_pixel(code: Vec<u32>) -> Translation {
         outputs: &outputs,
         ..Signatures::default()
     };
-    translate(&p, sigs, &Options::default()).expect("translates")
+    translate(&p, sigs, &Options::default())
 }
 
 #[test]
@@ -667,7 +673,39 @@ fn a_typed_store_writes_through_a_writable_typed_view() {
         !typed.is_empty() && typed.iter().all(|v| v.writes),
         "{typed:?}"
     );
+    // The element is the record's byte address over the size of the
+    // descriptor's format, read from its dword 3 at the heap's address.
+    assert_eq!(t.source.matches("vi_typed_element(").count(), 3);
+    let heap = |high| HostConstant::HeapAddress {
+        samplers: false,
+        high,
+    };
+    let constants: Vec<HostConstant> = t.interface.host_constants.iter().map(|c| c.1).collect();
+    assert!(constants.contains(&heap(false)) && constants.contains(&heap(true)));
+    assert!(t.interface.page_table && t.interface.view_strides);
     compile(&t);
+}
+
+#[test]
+fn a_typed_store_in_a_format_of_its_own_through_a_table_view_is_refused() {
+    // tbuffer_store_format_xyzw v[4:7], v0, s[8:11] offen, format 77: the
+    // host's view is of the descriptor's format.
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 8, 0, 0x20));
+    for k in 4..8 {
+        a.w(asm::vop1(op::V_MOV_B32, k, int(1)));
+    }
+    let store = asm::mubuf(0x07, 4, 0, 8, NULL);
+    a.i(&[0x3A << 26 | 77 << 19 | 7 << 16 | 1 << 12, store[1]])
+        .end();
+    assert_eq!(
+        table_pixel_result(a.words()).map(|_| ()),
+        Err(Refusal::Form {
+            op: "tbuffer_store_format_xyzw",
+            what: "a typed store in a format of its own",
+        })
+    );
 }
 
 #[test]
