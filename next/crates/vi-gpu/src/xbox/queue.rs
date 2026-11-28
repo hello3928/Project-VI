@@ -272,6 +272,7 @@ extern "system" fn signal(this: This, title_fence: This, value: u64) -> Hresult 
         }
         // SAFETY: the title passes one of our live fences.
         let host_fence = unsafe { fence::host_fence(title_fence) };
+        tracing::trace!(queue = ?this, fence = ?title_fence, value, "queue signals");
         match queue(this).host().gpu_signal(host_fence, value) {
             Ok(()) => {
                 queue(this).device.gpu().fences().wake_at(host_fence, value);
@@ -304,6 +305,9 @@ extern "system" fn wait(this: This, title_fence: This, value: u64) -> Hresult {
         }
         // SAFETY: the title passes one of our live fences.
         let host_fence = unsafe { fence::host_fence(title_fence) };
+        // SAFETY: reads a live host fence.
+        let reached = unsafe { host_fence.GetCompletedValue() };
+        tracing::trace!(queue = ?this, fence = ?title_fence, value, reached, "queue waits");
         match queue(this).host().gpu_wait(host_fence, value) {
             Ok(()) => S_OK,
             Err(error) => {
