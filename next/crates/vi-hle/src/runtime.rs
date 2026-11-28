@@ -21,7 +21,7 @@ use crate::input::InputHub;
 use crate::memory::TitleMemory;
 use crate::net::Network;
 use crate::objects::{KernelObject, Kinds, ObjectKind};
-use crate::storage::Storage;
+use crate::storage::{Codecs, Storage, TablesSource};
 use crate::threads::{CoreMap, TitleThreads};
 
 /// Called with a title buffer's address and length before the host writes
@@ -190,9 +190,15 @@ impl Runtime {
         self.net.get_or_init(Network::new)
     }
 
-    /// `DirectStorage` ([`crate::storage`]), made on first use.
+    /// `DirectStorage` ([`crate::storage`]), made on first use with its
+    /// seams installed: `vi-formats`' zlib and `BCPack` (the tables read
+    /// from the user's files at the first `BCPack` request) and this
+    /// runtime's physical pages.
     pub fn storage(&self) -> &Arc<Storage> {
-        self.storage.get_or_init(|| Arc::new(Storage::new()))
+        self.storage.get_or_init(|| {
+            let codecs = Arc::new(Codecs::new(TablesSource::UserFiles));
+            Arc::new(Storage::with_seams(codecs, self.memory.page_writer()))
+        })
     }
 
     /// The handle table's counters.

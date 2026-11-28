@@ -321,3 +321,70 @@ fn dropping_console_memory_returns_its_address_space() {
         assert_eq!(info.State, MEM_FREE, "{address}");
     }
 }
+
+fn resolve(memory: &ConsoleMemory, numbers: &[PageNumber]) -> Vec<PhysicalPage> {
+    numbers
+        .iter()
+        .map(|&n| memory.physical_page(n).unwrap())
+        .collect()
+}
+
+#[test]
+fn writes_by_page_number_land_in_the_pages_where_they_are_mapped() {
+    let (mut memory, _guard) = memory();
+    let numbers = pages(&mut memory, 3);
+    let at = reserve(&mut memory, 3);
+    // Mapped out of order, so the write crosses runs of different pages.
+    memory
+        .map_pages(at, &[numbers[2], numbers[0], numbers[1]])
+        .unwrap();
+    let data: Vec<u8> = (0..PAGE_SIZE + 300)
+        .map(|i| u8::try_from(i % 251).unwrap() + 1)
+        .collect();
+    let views = memory.stats().views;
+    write_physical(&resolve(&memory, &numbers), 100, &data).unwrap();
+    assert_eq!(memory.stats().views, views, "the write's views are gone");
+    // Page 0 is mapped one page in, page 1 two pages in.
+    let mut back = vec![0; data.len()];
+    memory
+        .read(TitleAddress::new(page(at, 1).get() + 100), &mut back)
+        .unwrap();
+    assert_eq!(back, data);
+    assert_eq!(byte_at(&memory, page(at, 1)), 0, "before the offset");
+    assert_eq!(byte_at(&memory, at), 0, "page 2 is untouched");
+}
+
+#[test]
+fn pages_written_before_they_are_mapped_show_the_bytes_once_mapped() {
+    let (mut memory, _guard) = memory();
+    let numbers = pages(&mut memory, 2);
+    write_physical(&resolve(&memory, &numbers[1..]), 0, &[7; 64]).unwrap();
+    let at = reserve(&mut memory, 1);
+    memory.map_pages(at, &numbers[1..]).unwrap();
+    assert_eq!(byte_at(&memory, at), 7);
+    assert_eq!(byte_at(&memory, TitleAddress::new(at.get() + 63)), 7);
+    assert_eq!(byte_at(&memory, TitleAddress::new(at.get() + 64)), 0);
+}
+
+#[test]
+fn page_writes_past_the_pages_or_to_unknown_numbers_are_refused() {
+    let (mut memory, _guard) = memory();
+    let numbers = pages(&mut memory, 1);
+    let one = resolve(&memory, &numbers);
+    let page_bytes = usize::try_from(PAGE_SIZE).unwrap();
+    assert!(matches!(
+        write_physical(&one, 1, &vec![0; page_bytes]),
+        Err(MemoryError::OutOfRange { .. })
+    ));
+    assert!(write_physical(&one, page_bytes - 1, &[1]).is_ok());
+    assert!(write_physical(&Vec::<PhysicalPage>::new(), 0, &[]).is_ok());
+    assert!(matches!(
+        memory.physical_page(PageNumber::new(16)),
+        Err(MemoryError::UnknownPage { .. })
+    ));
+    // A page freed after it was resolved still takes the write.
+    memory.free_pages(&numbers).unwrap();
+    assert!(write_physical(&one, 0, &[1; 8]).is_ok());
+    drop(one);
+    assert_empty(&memory);
+}

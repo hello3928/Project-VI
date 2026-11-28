@@ -61,6 +61,36 @@ fn a_voice_fills_its_ring_until_full_then_until_its_input_ends() {
     assert_eq!(context.get(ERROR_STATUS), INPUT_INVALID);
 }
 
+/// The installed decoder runs a voice at the pace the silent one does:
+/// the test frames are valid frames that code no coefficients (one
+/// 512-sample subframe, nothing transmitted), so each decodes to a frame of
+/// silence, and the voice ends with its input.
+#[test]
+fn a_voice_with_the_installed_decoder_runs_to_the_end_of_its_input() {
+    let heap = ApuHeap::new();
+    let (input, ring_apu) = setup(&heap, 4);
+    let mut words = [0; CONTEXT_WORDS];
+    let context = context(&mut words, input, ring_apu, 4);
+    let mut voice = Voice::enable(context, FormatsXma::boxed);
+    let (mut scratch, counters) = (Scratch::new(), XmaCounters::default());
+    for _ in 0..20 {
+        pump(context, &mut voice, &heap, &mut scratch, &counters);
+        if context.get(ERROR) == 1 && context.get(WRITABLE) == 1 {
+            break;
+        }
+        advance_read(context, 4);
+    }
+    assert_eq!(voice.produced, 6 * FRAME_SAMPLES);
+    assert_eq!(counters.frames.load(Ordering::Relaxed), 6);
+    assert_eq!(counters.bad_frames.load(Ordering::Relaxed), 0);
+    assert!(
+        ring(&heap, ring_apu, 4)[..4 * BLOCK_BYTES]
+            .iter()
+            .all(|&b| b == 0)
+    );
+    assert_eq!(context.get(ERROR_STATUS), INPUT_INVALID);
+}
+
 #[test]
 fn a_read_block_past_the_ring_end_wraps() {
     let heap = ApuHeap::new();

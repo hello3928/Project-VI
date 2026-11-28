@@ -25,9 +25,9 @@
 //!
 //! **What we do.** All of the above on our decoder thread
 //! ([`crate::audio::shape`]); what a frame decodes to is an
-//! [`XmaDecoder`]'s job. The decoder installed is [`SilentXma`]: it
-//! produces a frame's samples as silence, so voices run at their real pace
-//! and end when their input does, without sound.
+//! [`XmaDecoder`]'s job. The decoder installed is [`FormatsXma`],
+//! `vi-formats`' XMA2 decoder; [`SilentXma`] produces a frame's samples as
+//! silence, so voices run at their real pace without sound (tests use it).
 //!
 //! **What is unknown.** Each voice decodes from a cold state; titles copy
 //! the overlap buffer (word 8) between consecutive contexts of one voice,
@@ -182,6 +182,36 @@ impl XmaDecoder for SilentXma {
         let samples = FRAME_SAMPLES * self.channels;
         pcm.get_mut(..samples).ok_or(XmaError)?.fill(0);
         Ok(FRAME_SAMPLES)
+    }
+}
+
+/// `vi-formats`' XMA2 decoder: one per voice, made when it is enabled.
+pub struct FormatsXma {
+    decoder: vi_formats::xma::Decoder,
+}
+
+impl std::fmt::Debug for FormatsXma {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FormatsXma")
+            .field("channels", &self.decoder.channels())
+            .finish()
+    }
+}
+
+impl FormatsXma {
+    /// A decoder of `channels` at `rate` hertz, boxed, as an
+    /// [`XmaDecoderFactory`] makes it.
+    #[must_use]
+    pub fn boxed(channels: usize, rate: u32) -> Box<dyn XmaDecoder> {
+        Box::new(Self {
+            decoder: vi_formats::xma::Decoder::new(channels, rate),
+        })
+    }
+}
+
+impl XmaDecoder for FormatsXma {
+    fn decode(&mut self, frame: &[u8], bits: usize, pcm: &mut [i16]) -> Result<usize, XmaError> {
+        self.decoder.decode(frame, bits, pcm).map_err(|_| XmaError)
     }
 }
 

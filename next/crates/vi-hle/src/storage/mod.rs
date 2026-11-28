@@ -23,23 +23,27 @@
 //! because titles fill their page lists just before it.
 //!
 //! Two seams stand where other crates come in: [`Decompress`] (zlib and
-//! `BCPack`; [`BcPackDecompressor`] unpacks `BCPack` with `vi-formats`
-//! once its tables are supplied) and [`PhysicalPages`] (`vi-memory`'s
-//! physical pages). Until each is installed, requests that need it fail
-//! with `E_NOTIMPL`, counted and logged rate-limited.
+//! `BCPack`) and [`PhysicalPages`] (`vi-memory`'s physical pages). The
+//! runtime's `DirectStorage` has both installed ([`crate::Runtime::storage`]):
+//! [`Codecs`] (`vi-formats`' zlib and `BCPack`, its tables read from the
+//! user's files on first use) and the title memory's page writer
+//! ([`crate::memory::TitleMemory::page_writer`]). A [`Storage`] without a
+//! seam fails the requests that need it with `E_NOTIMPL`, counted and
+//! logged rate-limited.
 //!
 //! **What is unknown.** Fences, the error event and error records,
 //! cancellation by tag and the custom decompression queue are not
 //! implemented (`E_NOTIMPL`); Grand Theft Auto VI is not known to call
 //! them. Queue priorities are recorded but every queue runs at once.
 
+pub mod codecs;
 pub(crate) mod objects;
 pub mod queue;
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 
-use vi_formats::bcpack::{BcFormat, Decoder, Tables};
+pub use codecs::{Codecs, TablesSource};
 
 /// The most commands one queue holds.
 pub const MAX_QUEUE_CAPACITY: usize = 8192;
@@ -88,48 +92,6 @@ pub trait Decompress: Send + Sync {
         intermediate: usize,
         out: &mut [u8],
     ) -> Result<(), DecompressError>;
-}
-
-/// `BCPack` with `vi-formats`' decoder; zlib is not supported.
-pub struct BcPackDecompressor {
-    tables: Tables,
-    decoder: Mutex<Decoder>,
-}
-
-impl std::fmt::Debug for BcPackDecompressor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("BcPackDecompressor { .. }")
-    }
-}
-
-impl BcPackDecompressor {
-    /// A decompressor over the format's `tables`.
-    #[must_use]
-    pub fn new(tables: Tables) -> Self {
-        Self {
-            tables,
-            decoder: Mutex::new(Decoder::new()),
-        }
-    }
-}
-
-impl Decompress for BcPackDecompressor {
-    fn decompress(
-        &self,
-        compression: Compression,
-        source: &[u8],
-        _intermediate: usize,
-        out: &mut [u8],
-    ) -> Result<(), DecompressError> {
-        let Compression::BcPack(number) = compression else {
-            return Err(DecompressError::Unsupported);
-        };
-        let format = BcFormat::from_number(number).map_err(|_| DecompressError::Invalid)?;
-        let mut decoder = self.decoder.lock().unwrap_or_else(PoisonError::into_inner);
-        decoder
-            .decode(&self.tables, format, source, out)
-            .map_err(|_| DecompressError::Invalid)
-    }
 }
 
 /// Why a write into physical pages failed.
@@ -187,6 +149,17 @@ impl Storage {
         Self {
             decompressor: OnceLock::new(),
             pages: OnceLock::new(),
+            staging: AtomicU64::new(DEFAULT_STAGING),
+            queues: objects::QueueCount::default(),
+        }
+    }
+
+    /// Both seams installed.
+    #[must_use]
+    pub fn with_seams(decompressor: Arc<dyn Decompress>, pages: Arc<dyn PhysicalPages>) -> Self {
+        Self {
+            decompressor: OnceLock::from(decompressor),
+            pages: OnceLock::from(pages),
             staging: AtomicU64::new(DEFAULT_STAGING),
             queues: objects::QueueCount::default(),
         }

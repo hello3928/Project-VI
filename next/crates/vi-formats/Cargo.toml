@@ -9,11 +9,16 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+# Opus's SILK and CELT layers (pure Rust, no dependencies of its own), as
+# the old runtime decoded them; the packet format is ours (`opus::packet`).
+opus-pure = "0.2.4"
 
 [dev-dependencies]
 tempfile.workspace = true
 # The old implementation in ../crates: the oracle the tests compare against.
 pvi-formats = { path = "../../../crates/pvi-formats" }
+# The zlib oracle: an independent inflater and a compressor at every level.
+miniz_oxide = "0.9.1"
 
 [lints]
 workspace = true

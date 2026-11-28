@@ -202,6 +202,32 @@ pub(crate) fn map_view(section: HANDLE, at: usize, offset: u64, len: usize) -> R
     Ok(())
 }
 
+/// Maps `len` bytes of `section` from `offset` (a multiple of 64 KiB)
+/// wherever the system finds room, and returns the view's address. The
+/// caller owns the view and unmaps it with [`unmap_view`].
+pub(crate) fn map_view_anywhere(section: HANDLE, offset: u64, len: usize) -> Result<usize> {
+    // SAFETY: `section` is a live section handle; with no base address and
+    // no placeholder flags the system picks free address space, so no
+    // memory anyone owns is replaced.
+    let view = unsafe {
+        MapViewOfFile3(
+            section,
+            current_process(),
+            core::ptr::null(),
+            offset,
+            len,
+            0,
+            PAGE_READWRITE,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if view.Value.is_null() {
+        return Err(MemoryError::last_os("MapViewOfFile3(anywhere)"));
+    }
+    Ok(view.Value as usize)
+}
+
 /// Unmaps the view at `at`, back to a placeholder (`preserve`) or freeing
 /// its range.
 pub(crate) fn unmap_view(at: usize, preserve: bool) -> Result<()> {

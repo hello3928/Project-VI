@@ -15,11 +15,11 @@
 //! **What we do.** Each command runs when queued, so its result is ready
 //! at once, and a signalling command sets the event. Only plain Opus
 //! decoding is connected for; rate conversion fails with `E_NOTIMPL`. What
-//! a packet decodes to is an [`OpusDecoder`]'s job; the one installed,
-//! [`SilentOpus`], reads the packet's frame count from its table of
-//! contents (RFC 6716, section 3.1) and writes that many frames of
-//! silence. Connections are title handles in a table of
-//! [`MAX_CONNECTIONS`].
+//! a packet decodes to is an [`OpusDecoder`]'s job; the one installed is
+//! [`FormatsOpus`], `vi-formats`' Opus decoder. [`SilentOpus`] reads the
+//! packet's frame count from its table of contents (RFC 6716, section
+//! 3.1) and writes that many frames of silence (tests use it).
+//! Connections are title handles in a table of [`MAX_CONNECTIONS`].
 //!
 //! **What is unknown.** Pitch fields are carried through, not applied.
 
@@ -229,6 +229,38 @@ impl OpusDecoder for SilentOpus {
     }
 
     fn reset(&mut self) {}
+}
+
+/// `vi-formats`' Opus decoder: one per stream, made when it is activated.
+#[derive(Debug)]
+pub struct FormatsOpus {
+    decoder: vi_formats::opus::Decoder,
+}
+
+impl FormatsOpus {
+    /// A decoder of `channels`, boxed, as an [`OpusDecoderFactory`] makes
+    /// it; [`SilentOpus`] for a count `vi-formats` refuses (activation
+    /// allows only 1 and 2, which it takes).
+    #[must_use]
+    pub fn boxed(channels: usize) -> Box<dyn OpusDecoder> {
+        match vi_formats::opus::Decoder::new(channels) {
+            Ok(decoder) => Box::new(Self { decoder }),
+            Err(error) => {
+                tracing::debug!(%error, "audio decoder: a silent stream instead");
+                SilentOpus::boxed(channels)
+            }
+        }
+    }
+}
+
+impl OpusDecoder for FormatsOpus {
+    fn decode(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, OpusError> {
+        self.decoder.decode(packet, pcm).map_err(|_| OpusError)
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+    }
 }
 
 /// Samples per channel at 48 kHz in an Opus packet, from its table of
