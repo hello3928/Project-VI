@@ -459,27 +459,33 @@ impl Analysis<'_> {
         Ok((arg(key.0)?, arg(key.1)?))
     }
 
-    fn phi_step(&mut self, j: BlockId, key: Key) -> Result<Step, StructureError> {
-        match self.forced.get(&key.0) {
-            Some(Forced::Mask) => {
-                let bits = self.b.atom(Atom::LoopPhi(key.0))?;
-                return Ok(Step::Done(MaskVal {
-                    bits,
-                    derived: true,
-                }));
-            }
-            Some(Forced::Data) => {
+    /// The value of a phi an earlier round forced ([`Forced`]), if it was.
+    fn forced_step(&mut self, j: BlockId, key: Key) -> Result<Option<MaskVal>, StructureError> {
+        Ok(Some(match self.forced.get(&key.0) {
+            Some(Forced::Mask) => MaskVal {
+                bits: self.b.atom(Atom::LoopPhi(key.0))?,
+                derived: true,
+            },
+            Some(Forced::Counter) => {
                 let v = self.opaque(key.0)?;
                 self.hypotheses.push(Hypothesis {
                     block: j,
                     key,
                     bits: v.bits,
                     derived: false,
-                    data: true,
+                    masks: true,
+                    counter: true,
                 });
-                return Ok(Step::Done(v));
+                v
             }
-            None => {}
+            Some(Forced::Data) => self.opaque(key.0)?,
+            None => return Ok(None),
+        }))
+    }
+
+    fn phi_step(&mut self, j: BlockId, key: Key) -> Result<Step, StructureError> {
+        if let Some(v) = self.forced_step(j, key)? {
+            return Ok(Step::Done(v));
         }
         let preds = self
             .ir
@@ -508,15 +514,23 @@ impl Analysis<'_> {
             .iter()
             .filter_map(|&(p, k)| self.memo.get(&k).map(|&v| (p, v)))
             .collect();
-        let bits = self.join(j, key, &vals, header)?;
         let derived = vals.iter().any(|v| v.1.derived);
+        let masks = vals.iter().all(|v| !v.1.data());
+        let exec = self.reg_of(key.0) == Some(Reg::EXEC_LO);
+        if derived && !masks && !exec {
+            // A mask merged with data: lane bits, of the lane's own path,
+            // unless a read needs the register as the wave holds it.
+            self.mixed.insert(key.0);
+        }
+        let bits = self.join(j, key, &vals, header)?;
         if header {
             self.hypotheses.push(Hypothesis {
                 block: j,
                 key,
                 bits,
                 derived,
-                data: false,
+                masks,
+                counter: false,
             });
         }
         Ok(Step::Done(MaskVal { bits, derived }))
@@ -599,9 +613,10 @@ impl Analysis<'_> {
         Ok(Some(self.b.and(live, kill)?))
     }
 
-    /// For an SCC value that tests a mask: the mask's lane bit, and whether
-    /// SCC set means some lane is set (`true`) or none is (`false`).
-    pub fn scc_mask(&mut self, scc: ValueId) -> Result<Option<(Bool, bool)>, StructureError> {
+    /// For an SCC value that tests a mask: the mask's lane bit, whether
+    /// SCC set means some lane is set (`true`) or none is (`false`), and
+    /// the mask.
+    pub fn scc_mask(&mut self, scc: ValueId) -> Result<Option<(Bool, bool, Key)>, StructureError> {
         let Some(Def::Op(at)) = self.def_of(scc) else {
             return Ok(None);
         };
@@ -643,7 +658,7 @@ impl Analysis<'_> {
         match self.input(op, other) {
             Input::Mask(k) => {
                 let m = self.mask(k)?;
-                Ok(m.derived.then_some((m.bits, means_any)))
+                Ok(m.derived.then_some((m.bits, means_any, k)))
             }
             _ => Ok(None),
         }
@@ -656,7 +671,7 @@ impl Analysis<'_> {
         op: &Op,
         result: Option<Reg>,
         means_any: bool,
-    ) -> Result<Option<(Bool, bool)>, StructureError> {
+    ) -> Result<Option<(Bool, bool, Key)>, StructureError> {
         let Some(r) = result else {
             return Ok(None);
         };
@@ -671,6 +686,6 @@ impl Analysis<'_> {
             return Ok(None);
         };
         let m = self.mask((lo, hi))?;
-        Ok(m.derived.then_some((m.bits, means_any)))
+        Ok(m.derived.then_some((m.bits, means_any, (lo, hi))))
     }
 }

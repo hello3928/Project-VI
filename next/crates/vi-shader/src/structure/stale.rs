@@ -219,9 +219,10 @@ impl Analysis<'_> {
         &mut self,
         derived: &HashSet<ValueId>,
         loops: &[LoopInfo],
+        wave: &[JoinCopy],
     ) -> Result<(Vec<LoopExit>, Vec<JoinCopy>), StructureError> {
         let sites = sites(self.ir)?;
-        let mut copies: Vec<JoinCopy> = Vec::new();
+        let mut copies: Vec<JoinCopy> = wave.to_vec();
         for _ in 0..=MAX_JOIN_COPIES {
             match self.check_stale_once(derived, loops, &sites, &copies) {
                 Err(StructureError::DivergentScalarJoin { block, reg, read })

@@ -52,14 +52,17 @@ pub(super) fn more_masks(cx: &mut Cx<'_>) -> Result<(), Refusal> {
 
 /// A phi whose arguments are all masks (or constant masks) is a mask: its
 /// lane bit is a `bool` assigned on each edge into its block, like a loop
-/// mask's ([`Atom::LoopPhi`]).
+/// mask's ([`Atom::LoopPhi`]); unless the lanes take it from the wave
+/// ([`crate::structure::JoinCopy`]), as data.
 fn phi_masks(cx: &mut Cx<'_>, b: crate::cfg::BlockId) -> Result<(), Refusal> {
     let ir = cx.p.ir;
     let block = ir.block(b).ok_or(Refusal::Inconsistent("a block"))?;
+    let copies = cx.p.structured.join_copies();
     for phi in &block.phis {
         if cx.is_mask(phi.value)
             || phi.reg.file() != crate::ir::RegFile::Scalar
             || phi.reg == Reg::SCC
+            || copies.iter().any(|c| c.value == phi.value)
         {
             continue;
         }

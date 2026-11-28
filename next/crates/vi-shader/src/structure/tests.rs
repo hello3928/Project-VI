@@ -544,7 +544,9 @@ fn lanes_killed_inside_an_if_rejoin_with_their_own_mask() {
 }
 
 #[test]
-fn a_mask_the_skipped_code_changes_for_every_lane_is_refused() {
+fn a_mask_the_skipped_code_changes_for_every_lane_is_taken_from_the_wave() {
+    // The lanes that skip the `if` would keep their own EXEC copy, which
+    // the wave cleared; the join takes the wave's register as data.
     let mut a = Asm::new();
     a.w(asm::sop1(op::S_MOV_B64, 2, EXEC))
         .w(asm::vopc(op::V_CMP_LT_F32, v(0), 1))
@@ -556,14 +558,13 @@ fn a_mask_the_skipped_code_changes_for_every_lane_is_refused() {
         .w(asm::sop2(op::S_AND_B64, EXEC, EXEC, 2))
         .i(&asm::exp_mrt0(4))
         .end();
-    let (_, s) = run(&a, WaveSize::Wave64);
-    assert_eq!(
-        s.err(),
-        Some(StructureError::DivergentMaskJoin {
-            block: BlockId(2),
-            read: StaleRead::Exec
-        })
+    let (ir, s) = ok(&a, WaveSize::Wave64);
+    let (s2, s3) = (
+        crate::ir::Reg::sgpr(2).unwrap(),
+        crate::ir::Reg::sgpr(3).unwrap(),
     );
+    assert_eq!(copied(&ir, &s), [(2, s2), (2, s3)]);
+    assert!(s.masks().iter().all(|m| m.0 != phi_of(&ir, 2, s2)));
 }
 
 #[test]
@@ -673,15 +674,11 @@ fn a_joined_mask_read_only_where_the_paths_agree_is_exact() {
 }
 
 #[test]
-fn a_joined_mask_read_where_the_paths_differ_is_refused() {
-    let (_, s) = run(&vcc_set_in_the_first_if(1), WaveSize::Wave64);
-    assert_eq!(
-        s.err(),
-        Some(StructureError::DivergentMaskJoin {
-            block: BlockId(2),
-            read: StaleRead::Vector,
-        })
-    );
+fn a_joined_mask_read_where_the_paths_differ_is_taken_from_the_wave() {
+    let (ir, s) = ok(&vcc_set_in_the_first_if(1), WaveSize::Wave64);
+    let (lo, hi) = (crate::ir::Reg::VCC_LO, crate::ir::Reg::VCC_HI);
+    assert_eq!(copied(&ir, &s), [(2, lo), (2, hi)]);
+    assert!(s.masks().iter().all(|m| m.0 != phi_of(&ir, 2, lo)));
 }
 
 /// The first `if` writes `s10` and reads it; the second runs `body`.
