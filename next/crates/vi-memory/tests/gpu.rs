@@ -157,7 +157,7 @@ fn a_section_whose_pages_views_commit_is_refused_as_a_heap() {
         matches!(
             refused,
             Err(MemoryError::Gpu {
-                call: "OpenExistingHeapFromFileMapping",
+                call: "OpenExistingHeapFromAddress",
                 hresult: 0x8007_0057
             })
         ),

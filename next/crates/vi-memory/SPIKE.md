@@ -13,13 +13,13 @@ Milestone M2 of [`docs/architecture.md`](../../docs/architecture.md): one sectio
 | DXGI budget | local 11,345 MiB, non-local 15,567 MiB |
 | Build | `cargo run --release -p vi-memory --example spike` |
 
-## Verdict: go, with caveats, one of which blocks
+## Verdict: go, with caveats (the leak is resolved: open heaps from a view's address)
 
 The mechanism works. A section mapped at chosen addresses, mapped twice (aliased), and opened as a heap shows the same bytes to the CPU and the GPU in both directions, with no copy and no flush. The GPU reaches it at the PCIe rate, the same as through D3D12's own upload and readback heaps.
 
 Four facts constrain the design:
 
-1. **Leak (blocking).** A heap opened from a pagefile-backed section and then released does not give back the section's commit. The commit stays charged after the process exits. Every run of the game would keep the title's GPU memory charged until the machine restarts. This has to be solved or worked around before anything is built on these heaps (see "Leak" below).
+1. **Leak, resolved.** A heap opened from a pagefile-backed section (`OpenExistingHeapFromFileMapping`) and then released does not give back the section's commit, even after the process exits, until Windows restarts. A heap opened from a view of the section (`OpenExistingHeapFromAddress`) does give it back, across process exit too, at the same bandwidth. `GpuDevice::open_section` opens heaps that way (see "Leak" below).
 2. **Only committed sections, and they become resident.** `SEC_RESERVE` sections are refused. Opening a section makes all of it resident and counts it against the non-local budget. So GPU-visible memory is committed and resident when it is opened, never lazily.
 3. **At most 4 GiB − 64 KiB per heap.** An allocation larger than that (the title asks for about 6.1 GiB of physical pages at once) has to be split across several sections.
 4. **No tile mappings.** These heaps are cross-adapter shared, and `UpdateTileMappings` refuses such heaps. A GPU-contiguous range exists only inside one section at contiguous offsets. Pages mapped out of order, or a range that crosses two sections, have to be reached through the page table (one descriptor per section, with the offset looked up per access), or copied.
@@ -104,12 +104,27 @@ A heap opened from a pagefile-backed committed section and then released leaves 
 - **WARP:** in-process the commit also stays charged on WARP, but in-process numbers are not conclusive: an ordinary `CreateHeap` heap also stays charged until later, which looks like D3D12 deferring destruction. Only the across-exit numbers above prove the leak.
 - **This session:** the spike runs added up to about 70 GB of commit that stayed charged (47 GB of commit free at the start, 5 GB at the end), with no process holding it.
 
-`examples/leak_probe.rs` compares the ways D3D12 opens existing memory, at 64 MiB each. In-process, `OpenExistingHeapFromAddress` on a section view (one view of a section, so aliasing still works) left no commit charged, while both file-mapping cases did. Whether it holds across process exit was not measured: by then the machine had almost no commit left, and other processes moved system commit by hundreds of MiB between samples. That is the first thing to measure after a restart: `examples/leak_probe_address.rs` does it, with a 1 GiB section opened from its view's address in a child process and system commit sampled before and after the child exits (`cargo run --release -p vi-memory --example leak_probe_address`).
+`examples/leak_probe.rs` compares the ways D3D12 opens existing memory, at 64 MiB each. In-process, `OpenExistingHeapFromAddress` on a section view (one view of a section, so aliasing still works) left no commit charged, while both file-mapping cases did. Whether it holds across process exit was not measured: by then the machine had almost no commit left, and other processes moved system commit by hundreds of MiB between samples. `examples/leak_probe_address.rs` measures it across exit: a 1 GiB section opened from its view's address in a child process, system commit sampled before and after the child exits (`cargo run --release -p vi-memory --example leak_probe_address`).
+
+### After a restart (2026-11-28, same machine, driver 616.92)
+
+System commit back at 12.3 of 63.9 GB after the restart, so the earlier leak is the driver's and a restart clears it.
+
+| Separate process, 1 GiB section, released, exit | Commit at exit | Commit 3 s later |
+|---|---|---|
+| opened from its view's address, run 1 | +11 MiB | +129 MiB |
+| run 2 | +63 MiB | +403 MiB |
+| run 3 | +22 MiB | −145 MiB |
+| control, `examples/leak_probe.rs` (64 MiB each), opened from the file mapping | +68 MiB | (stays) |
+
+A leak shows as the section's whole size, +1,024 MiB, staying charged; the address path leaves noise only (the later samples move with programs starting after the restart, in both directions). The control confirms the probe sees a leak. With `open_section` on the address path, three full runs of the crate's tests, GPU tests included, moved system commit by +260 MiB with builds in between, against the size of every heap they open.
+
+Bandwidth through an address-opened heap (`examples/spike.rs`, 256 MiB, median of 5): section → VRAM 25.90 GB/s, VRAM → section 23.65 GB/s; coherence through two aliased views as before.
 
 ## What this changes in the architecture
 
 - The section-and-view side (`TitleSpace`, the page table, aliasing) stands as designed.
-- The GPU side needs either a leak-free way to open the memory as a heap (`OpenExistingHeapFromAddress` on a view is the candidate), or a driver fix, before M3 builds on it.
+- The GPU side opens section memory as heaps from a view of the whole section (`OpenExistingHeapFromAddress`), which does not leak; never from the file mapping.
 - GPU memory is committed and resident when it is opened: the memory goal ("the title's own memory plus a bounded overhead") holds, but nothing GPU-visible can be committed lazily the way the old runtime's `SEC_RESERVE` sections were.
 - Title allocations over 4 GiB − 64 KiB are split into several sections. GPU-side contiguity across sections, or across pages mapped out of order, comes from the page table, not from the heap.
 

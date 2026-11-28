@@ -1,13 +1,16 @@
 //! GPU buffers and the section heaps they can be placed in. A section heap
-//! is a section opened as a D3D12 heap
-//! (`ID3D12Device3::OpenExistingHeapFromFileMapping`): a buffer placed in
-//! it is the section's own bytes, the ones every view of the section
-//! shows. The other kinds are ordinary committed buffers, for comparison
+//! is a view of a whole section opened as a D3D12 heap
+//! (`ID3D12Device3::OpenExistingHeapFromAddress`): a buffer placed in it
+//! is the section's own bytes, the ones every view of the section shows.
+//! Opening the section itself (`OpenExistingHeapFromFileMapping`) keeps
+//! its commit charged after release, past the process's end, until
+//! Windows restarts; opening a view's address does not (`SPIKE.md`). The other kinds are ordinary committed buffers, for comparison
 //! and for getting data in and out in tests.
 //!
 //! Every type here owns its D3D12 object (COM reference counting releases
-//! it on drop); a placed buffer also holds its heap, and a heap its
-//! section, so nothing is released while something placed in it lives.
+//! it on drop); a placed buffer also holds its heap, and a heap its view
+//! and its section, so nothing is released while something placed in it
+//! lives.
 
 use std::sync::Arc;
 
@@ -68,14 +71,43 @@ pub struct HeapInfo {
 /// A section opened as a D3D12 heap.
 #[derive(Debug)]
 pub struct SectionHeap {
+    // Fields drop in order: the heap before the view it was opened from.
     heap: ID3D12Heap,
+    view: HeapView,
     section: Arc<Section>,
     info: HeapInfo,
 }
 
+/// The view of a whole section a heap was opened from, unmapped on drop.
+#[derive(Debug)]
+pub(crate) struct HeapView {
+    at: usize,
+}
+
+impl HeapView {
+    /// Owns the view at `at`, which [`crate::os::map_view_anywhere`] made.
+    pub(crate) fn new(at: usize) -> Self {
+        Self { at }
+    }
+
+    /// The view's address.
+    pub(crate) fn address(&self) -> usize {
+        self.at
+    }
+}
+
+impl Drop for HeapView {
+    fn drop(&mut self) {
+        if let Err(e) = crate::os::unmap_view(self.at, false) {
+            tracing::warn!(error = %e, "a section heap's view was not unmapped");
+        }
+    }
+}
+
 impl SectionHeap {
-    /// Wraps an opened heap with the section it shows.
-    pub(crate) fn new(heap: ID3D12Heap, section: Arc<Section>) -> Self {
+    /// Wraps an opened heap with the view it was opened from and the
+    /// section it shows.
+    pub(crate) fn new(heap: ID3D12Heap, view: HeapView, section: Arc<Section>) -> Self {
         // SAFETY: reads the description of a live heap.
         let desc: D3D12_HEAP_DESC = unsafe { heap.GetDesc() };
         let info = HeapInfo {
@@ -88,6 +120,7 @@ impl SectionHeap {
         };
         Self {
             heap,
+            view,
             section,
             info,
         }
@@ -103,6 +136,13 @@ impl SectionHeap {
     #[must_use]
     pub fn section(&self) -> &Arc<Section> {
         &self.section
+    }
+
+    /// Where this process sees the heap's bytes: the view of the whole
+    /// section it was opened from, mapped while the heap lives.
+    #[must_use]
+    pub fn cpu_address(&self) -> usize {
+        self.view.address()
     }
 
     /// The heap object.

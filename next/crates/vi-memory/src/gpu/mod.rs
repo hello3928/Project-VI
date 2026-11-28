@@ -47,6 +47,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
+use buffer::HeapView;
 pub use buffer::{BufferKind, GpuBuffer, HeapInfo, SectionHeap};
 
 use crate::error::{MemoryError, Result};
@@ -54,9 +55,9 @@ use crate::os;
 use crate::section::Section;
 use crate::units::SectionOffset;
 
-/// The largest section `OpenExistingHeapFromFileMapping` opens: 4 GiB
-/// less one page (measured on an RTX 3060, `SPIKE.md`; 4 GiB is refused
-/// with `E_INVALIDARG`).
+/// The largest section opened as a heap: 4 GiB less one page (measured on
+/// an RTX 3060 through the file-mapping path, `SPIKE.md`; 4 GiB is
+/// refused with `E_INVALIDARG`).
 pub const MAX_HEAP_BYTES: u64 = (4 << 30) - crate::units::PAGE_SIZE;
 
 /// How long a submission may take before it counts as hung.
@@ -251,12 +252,16 @@ impl GpuDevice {
         Ok(info)
     }
 
-    /// Opens `section` as a D3D12 heap. The heap holds the section.
+    /// Opens `section` as a D3D12 heap, from a view of all of it that the
+    /// heap holds, with the section, while it lives. A view's address,
+    /// not the section's handle: that one keeps the section's commit
+    /// charged after release, until Windows restarts (`SPIKE.md`).
     ///
     /// # Errors
-    /// [`MemoryError::BadSize`] past [`MAX_HEAP_BYTES`];
-    /// [`MemoryError::Gpu`] with the HRESULT when D3D12 refuses, as it does
-    /// a section with [`crate::Backing::Reserved`] (`E_INVALIDARG`).
+    /// [`MemoryError::BadSize`] past [`MAX_HEAP_BYTES`]; as
+    /// [`os::map_view_anywhere`]; [`MemoryError::Gpu`] with the HRESULT
+    /// when D3D12 refuses, as it does memory that is not committed (a
+    /// section with [`crate::Backing::Reserved`]).
     pub fn open_section(&self, section: Arc<Section>) -> Result<SectionHeap> {
         if section.size() > MAX_HEAP_BYTES {
             return Err(MemoryError::BadSize {
@@ -265,12 +270,19 @@ impl GpuDevice {
                 ceiling: MAX_HEAP_BYTES,
             });
         }
-        let handle = HANDLE(section.handle());
-        // SAFETY: `handle` is a live section handle, which the call does
-        // not take ownership of.
-        let heap = unsafe { self.device.OpenExistingHeapFromFileMapping(handle) }
-            .map_err(|e| MemoryError::gpu("OpenExistingHeapFromFileMapping", &e))?;
-        Ok(SectionHeap::new(heap, section))
+        let len = usize::try_from(section.size()).map_err(|_| MemoryError::BadSize {
+            what: "section opened as a heap",
+            value: section.size(),
+            ceiling: MAX_HEAP_BYTES,
+        })?;
+        let view = HeapView::new(os::map_view_anywhere(section.handle(), 0, len)?);
+        let address = core::ptr::with_exposed_provenance::<core::ffi::c_void>(view.address());
+        // SAFETY: `address` is the base of a live view of the whole
+        // section, which the returned heap keeps mapped until the heap is
+        // released.
+        let heap = unsafe { self.device.OpenExistingHeapFromAddress(address) }
+            .map_err(|e| MemoryError::gpu("OpenExistingHeapFromAddress", &e))?;
+        Ok(SectionHeap::new(heap, view, section))
     }
 
     /// A buffer of `size` bytes placed at `offset` in `heap`.

@@ -459,11 +459,9 @@ impl ConsoleMemory {
         self.sections.get(id).map(Arc::clone)
     }
 
-    /// Opens section `id` as a D3D12 heap on `device`. Nothing calls this
-    /// yet: on the driver measured, the section's commit stays charged
-    /// after the heap is released, until Windows restarts (`SPIKE.md`).
-    /// The GPU side opens sections through here once a way that does not
-    /// leak is measured (`examples/leak_probe_address.rs`).
+    /// Opens section `id` as a D3D12 heap on `device`, from a view's
+    /// address ([`GpuDevice::open_section`]), which releases its commit
+    /// with the heap (`examples/leak_probe_address.rs`, `SPIKE.md`).
     ///
     /// # Errors
     /// [`MemoryError::OutOfRange`] for an unknown section; as
