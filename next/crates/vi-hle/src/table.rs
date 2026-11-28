@@ -2,14 +2,10 @@
 //! group and then by name (bytewise), as [`crate::registry::ExportTable`]
 //! checks when the crate compiles.
 //!
-//! Memory (`xmem.dll`, `VirtualAlloc` of title GPU memory) is not here: it
-//! belongs to `vi-memory`, whose table the image crate's resolver consults
-//! before this one (see [`crate::memory`]).
-
-use crate::registry::Family::{Files, Sync, Threads, Time};
+use crate::registry::Family::{Files, Memory, Sync, Threads, Time};
 use crate::registry::Group::{Crt, Kernel, Msvcp};
-use crate::registry::{Export, Ordinal};
-use crate::{files, sync, threads, time};
+use crate::registry::{Export, Group, Ordinal};
+use crate::{files, memory, sync, threads, time};
 
 /// Our implementation `function` of `group!name`.
 const fn ours(
@@ -539,6 +535,18 @@ pub(crate) const EXPORTS: &[Export] = &[
     ),
     ours(
         Kernel,
+        "VirtualAlloc",
+        Memory,
+        memory::virtual_alloc as *const (),
+    ),
+    ours(
+        Kernel,
+        "VirtualFree",
+        Memory,
+        memory::virtual_free as *const (),
+    ),
+    ours(
+        Kernel,
         "WaitForMultipleObjects",
         Sync,
         sync::wait_for_multiple_objects as *const (),
@@ -602,6 +610,84 @@ pub(crate) const EXPORTS: &[Export] = &[
         files::crt::FIOPEN_WIDE,
         Files,
         files::crt::fiopen_wide as *const (),
+    ),
+    ours(
+        Group::Memory,
+        "XMemAlloc",
+        Memory,
+        memory::xmem_alloc as *const (),
+    ),
+    ours(
+        Group::Memory,
+        "XMemAllocDefault",
+        Memory,
+        memory::xmem_alloc_default as *const (),
+    ),
+    ours(
+        Group::Memory,
+        "XMemAllocatePhysicalPages",
+        Memory,
+        memory::xmem_allocate_physical_pages as *const (),
+    ),
+    ours(
+        Group::Memory,
+        "XMemFree",
+        Memory,
+        memory::xmem_free as *const (),
+    ),
+    ours(
+        Group::Memory,
+        "XMemFreeDefault",
+        Memory,
+        memory::xmem_free_default as *const (),
+    ),
+    ours(
+        Group::Memory,
+        "XMemFreePhysicalPages",
+        Memory,
+        memory::xmem_free_physical_pages as *const (),
+    ),
+    ours(
+        Group::Memory,
+        "XMemGetWorkingSetStatistics",
+        Memory,
+        memory::xmem_get_working_set_statistics as *const (),
+    ),
+    ours(
+        Group::Memory,
+        "XMemIsToolsMemAvailable",
+        Memory,
+        memory::xmem_is_tools_mem_available as *const (),
+    ),
+    ours(
+        Group::Memory,
+        "XMemMapPhysicalPages",
+        Memory,
+        memory::xmem_map_physical_pages as *const (),
+    ),
+    ours(
+        Group::Memory,
+        "XMemMapPhysicalPagesScatter",
+        Memory,
+        memory::xmem_map_physical_pages_scatter as *const (),
+    ),
+    ours(
+        Group::Memory,
+        "XMemTransferMemory",
+        Memory,
+        memory::xmem_transfer_memory as *const (),
+    ),
+    ours(
+        Group::Memory,
+        "XMemVirtualAlloc",
+        Memory,
+        memory::xmem_virtual_alloc as *const (),
+    ),
+    ours(
+        Group::Memory,
+        "XMemVirtualQuery",
+        Memory,
+        memory::xmem_virtual_query as *const (),
     ),
 ];
 

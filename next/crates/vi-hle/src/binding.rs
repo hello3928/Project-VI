@@ -99,7 +99,7 @@ mod tests {
             Resolution::Unresolved
         );
         assert_eq!(
-            resolver.resolve("xmem.dll", &name("XMemAlloc")),
+            resolver.resolve("xmem.dll", &name("XMemNoSuchFunction")),
             Resolution::Unresolved
         );
     }

@@ -609,6 +609,7 @@ dependencies = [
  "tracing",
  "vi-core",
  "vi-image",
+ "vi-memory",
  "windows-sys",
 ]
 
