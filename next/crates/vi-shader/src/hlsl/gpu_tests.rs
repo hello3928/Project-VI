@@ -12,8 +12,11 @@ use super::tests::{
     DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, compile, compute, ds, lanes_program, ok,
     vop1_dpp,
 };
-use super::{HostWave, Options};
+use super::{HostWave, Options, Signatures, translate};
 use crate::asm::{self, Asm, EXEC, LITERAL, VCC, int, op, v};
+use crate::container::{
+    HwStage, NativeProgram, PsInput, SignatureElement, StageIo, Usage, VsOutput,
+};
 use crate::isa::WaveSize;
 
 const LANES: usize = 64;
@@ -586,6 +589,127 @@ fn a_loop_with_two_exit_blocks_matches_the_console_on_the_gpu() {
         |a, _, _, _| Some((32 - a.leading_zeros()).min(8)),
         Options::default(),
     );
+}
+
+/// A vertex program exporting the position and parameters to output
+/// rows `rows` (params 0, 1, ...), all from v1-v4.
+fn exporting_vertex_program(rows: &[u8]) -> NativeProgram {
+    let mut a = Asm::new();
+    for k in 1..=4 {
+        a.w(asm::vop1(op::V_MOV_B32, k, int(0)));
+    }
+    let regs = 1 | 2 << 8 | 3 << 16 | 4 << 24;
+    a.i(&[0x3E << 26 | 1 << 11 | 12 << 4 | 0xF, regs]);
+    for p in 0..rows.len() {
+        let target = 32 + u32::try_from(p).unwrap_or(0);
+        a.i(&[0x3E << 26 | target << 4 | 0xF, regs]);
+    }
+    a.end();
+    let outputs = rows
+        .iter()
+        .enumerate()
+        .map(|(p, &row)| VsOutput {
+            usage: Usage::Generic,
+            row,
+            param: u8::try_from(p).unwrap_or(0),
+            fp16: false,
+            pack2: false,
+        })
+        .collect();
+    NativeProgram {
+        stage: HwStage::Vs,
+        wave: WaveSize::Wave64,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: Vec::new(),
+        resources: Vec::new(),
+        io: StageIo::Vs {
+            inputs: Vec::new(),
+            outputs,
+        },
+    }
+}
+
+/// A pixel program reading channels x and y of input rows `rows` flat
+/// (`v_interp_mov_f32`, one attribute each) and exporting them to MRT 0.
+fn reading_pixel_program(rows: &[u8]) -> NativeProgram {
+    let mut a = Asm::new();
+    for (k, _) in rows.iter().enumerate().take(2) {
+        let k = u32::try_from(k).unwrap_or(0);
+        for chan in 0..2 {
+            let dst = 4 + 2 * k + chan;
+            a.w(0x32 << 26 | dst << 18 | 2 << 16 | k << 10 | chan << 8 | 2);
+        }
+    }
+    a.i(&asm::exp_mrt0(4)).end();
+    let inputs = rows
+        .iter()
+        .enumerate()
+        .map(|(attr, &row)| PsInput {
+            usage: Usage::Generic,
+            row,
+            mask: 3,
+            attr: u8::try_from(attr).unwrap_or(0),
+            flat: true,
+            fp16: false,
+            pack2: false,
+            row2: 0,
+        })
+        .collect();
+    NativeProgram {
+        stage: HwStage::Ps,
+        wave: WaveSize::Wave64,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: Vec::new(),
+        resources: Vec::new(),
+        io: StageIo::Ps {
+            inputs,
+            input_addr: 2,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn a_pixel_program_reading_some_of_the_vertex_programs_parameters_links() {
+    let Some(host) = host() else {
+        eprintln!("no GPU host; skipped");
+        return;
+    };
+    let vs = ok(&exporting_vertex_program(&[0, 2, 5]), Options::default());
+    let target = SignatureElement {
+        name: "SV_Target".into(),
+        index: 0,
+        system_value: 64,
+        component_type: 3,
+        register: 0,
+        mask: 0xF,
+        rw_mask: 0xF,
+        stream: 0,
+        min_precision: 0,
+    };
+    let outputs = [target];
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    let ps = translate(&reading_pixel_program(&[2, 5]), sigs, &Options::default())
+        .expect("the pixel program translates");
+    let (Some(vs_dxil), Some(ps_dxil)) = (compile(&vs), compile(&ps)) else {
+        eprintln!("no DXC; skipped");
+        return;
+    };
+    let h = host
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let made = h.graphics_pipeline(&vs_dxil, &ps_dxil);
+    assert!(made.is_ok(), "{made:?}\n{}\n{}", vs.source, ps.source);
 }
 
 #[test]

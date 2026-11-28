@@ -331,6 +331,56 @@ impl Host {
         Ok(())
     }
 
+    /// Makes a graphics pipeline of vertex program `vs` and pixel program
+    /// `ps` (one 8-bit render target, no depth, no input layout) with the
+    /// host's root signature: fails where their signatures do not link.
+    pub fn graphics_pipeline(&self, vs: &[u8], ps: &[u8]) -> HostResult<()> {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BLEND_DESC, D3D12_COLOR_WRITE_ENABLE_ALL, D3D12_CULL_MODE_NONE,
+            D3D12_FILL_MODE_SOLID, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RASTERIZER_DESC,
+            D3D12_RENDER_TARGET_BLEND_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        let bytecode = |b: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: b.as_ptr().cast(),
+            BytecodeLength: b.len(),
+        };
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            RenderTargetWriteMask: u8::try_from(D3D12_COLOR_WRITE_ENABLE_ALL.0).unwrap_or(0xF),
+            ..D3D12_RENDER_TARGET_BLEND_DESC::default()
+        };
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(self.root.clone())),
+            VS: bytecode(vs),
+            PS: bytecode(ps),
+            BlendState: blend,
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(),
+                ..D3D12_RASTERIZER_DESC::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..D3D12_GRAPHICS_PIPELINE_STATE_DESC::default()
+        };
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        // SAFETY: the description points at `vs` and `ps`, which outlive
+        // the call; every other pointer in it is null.
+        let made: windows::core::Result<ID3D12PipelineState> =
+            unsafe { self.device.CreateGraphicsPipelineState(&raw const desc) };
+        // The description's reference to the root signature is released here.
+        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+        call("CreateGraphicsPipelineState", made).map(|_| ())
+    }
+
     fn pipeline(&self, dxil: &[u8]) -> HostResult<ID3D12PipelineState> {
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(self.root.clone())),

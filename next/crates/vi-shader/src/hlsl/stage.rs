@@ -831,16 +831,16 @@ pub(super) fn entry_open(cx: &mut Cx<'_>) -> Result<Vec<String>, Refusal> {
     Ok(lines)
 }
 
-fn mesh_open(
-    cx: &mut Cx<'_>,
-    lines: &mut Vec<String>,
-    params: &mut Vec<String>,
-) -> Result<(), Refusal> {
-    let m = cx
-        .iface
-        .mesh
-        .ok_or(Refusal::Inconsistent("a mesh program without limits"))?;
+/// The fields of a mesh program's vertex: the position, the linked rows
+/// right after it as the pixel program declares them ([`linked_rows`]),
+/// then the distances.
+fn mesh_vertex_fields(cx: &Cx<'_>) -> Vec<String> {
     let mut vert = vec!["float4 pos : SV_Position;".to_owned()];
+    vert.extend(
+        linked_rows(cx)
+            .iter()
+            .map(|r| format!("uint4 a{r} : ATTR{r};")),
+    );
     for (kind, semantic, sizes) in [
         ("clip", "SV_ClipDistance", cx.st.clip),
         ("cull", "SV_CullDistance", cx.st.cull),
@@ -854,7 +854,19 @@ fn mesh_open(
             vert.push(format!("{ty} {kind}{d} : {semantic}{d};"));
         }
     }
-    vert.extend(cx.st.attrs.iter().map(|r| format!("uint4 a{r} : ATTR{r};")));
+    vert
+}
+
+fn mesh_open(
+    cx: &mut Cx<'_>,
+    lines: &mut Vec<String>,
+    params: &mut Vec<String>,
+) -> Result<(), Refusal> {
+    let m = cx
+        .iface
+        .mesh
+        .ok_or(Refusal::Inconsistent("a mesh program without limits"))?;
+    let vert = mesh_vertex_fields(cx);
     let mut prim = vec!["bool cull : SV_CullPrimitive;".to_owned()];
     prim.extend(
         cx.st
@@ -899,6 +911,12 @@ fn mesh_open(
 }
 
 fn pixel_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
+    // The linked inputs first, as the vertex or mesh program declares its
+    // outputs ([`linked_rows`]); the system values after them.
+    params.push("float4 vi_pos : SV_Position".into());
+    for r in linked_rows(cx) {
+        params.push(format!("nointerpolation uint4 vi_a{r} : ATTR{r}"));
+    }
     for (bit, used) in cx.st.barycentrics.iter().enumerate() {
         if *used {
             let m = BARYCENTRICS[bit];
@@ -909,14 +927,8 @@ fn pixel_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
             );
         }
     }
-    if cx.st.position {
-        params.push("float4 vi_pos : SV_Position".into());
-    }
     if cx.st.front_face {
         params.push("bool vi_front : SV_IsFrontFace".into());
-    }
-    for r in &cx.st.attrs {
-        params.push(format!("nointerpolation uint4 vi_a{r} : ATTR{r}"));
     }
     cx.iface.parameters = cx.st.attrs.iter().copied().collect();
     for (&t, &ty) in &cx.st.targets {
@@ -930,6 +942,18 @@ fn pixel_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
         params.push("out float vi_depth : SV_Depth".into());
         cx.iface.pixel_outputs.push(PixelOutput::Depth);
     }
+}
+
+/// The parameter rows a program declares, so that a vertex (or mesh)
+/// program's outputs and a pixel program's inputs land in the same
+/// registers whatever rows each uses: right after `SV_Position`, `ATTR0`
+/// up to the highest row it writes or reads, every one, in ascending
+/// order (a vertex program writes the rows it does not export as 0).
+fn linked_rows(cx: &Cx<'_>) -> Vec<u32> {
+    cx.st
+        .attrs
+        .last()
+        .map_or_else(Vec::new, |&max| (0..=max).collect())
 }
 
 fn vertex_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
@@ -949,7 +973,7 @@ fn vertex_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
         });
     }
     params.push("out float4 vi_opos : SV_Position".into());
-    for r in &cx.st.attrs {
+    for r in linked_rows(cx) {
         params.push(format!("out uint4 vi_oa{r} : ATTR{r}"));
     }
     cx.iface.parameters = cx.st.attrs.iter().copied().collect();
@@ -970,7 +994,7 @@ pub(super) fn entry_init(cx: &Cx<'_>) -> Vec<String> {
     }
     if cx.stage == Stage::Vertex {
         lines.push("vi_opos = (float4)0;".into());
-        for r in &cx.st.attrs {
+        for r in linked_rows(cx) {
             lines.push(format!("vi_oa{r} = (uint4)0;"));
         }
     }
