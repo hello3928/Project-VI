@@ -121,6 +121,7 @@ fn constants(
 
 /// A buffer of `bytes` in video memory that the pass writes rows into.
 fn rows_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource> {
+    let _timed = crate::timing::STAGING.start();
     let props = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()

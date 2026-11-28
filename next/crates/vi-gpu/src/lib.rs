@@ -23,7 +23,8 @@
 //!   [`binding`]: the binding contract's GPU side (the interface a
 //!   translation declares, the fixed root signatures, user data, slot and
 //!   page tables).
-//! - `window`: the window frames are presented to.
+//! - `window`: the window frames are presented to; [`timing`] the GPU side
+//!   of the frame breakdown `PVI_FRAME_TIMING` turns on.
 //! - [`xbox`]: the D3D12.X objects the title holds (`d3d12_xs.dll`):
 //!   device and its DXGI side, fences, queues and presents, allocators,
 //!   lists, descriptor heaps in title memory, heaps and resources, root
@@ -51,6 +52,7 @@ pub mod section;
 pub mod shader;
 pub mod submit;
 pub mod texture;
+pub mod timing;
 pub mod widen;
 mod window;
 pub mod xbox;

@@ -262,6 +262,7 @@ impl Queue {
         if n == 0 {
             return Err(too_many(0));
         }
+        let _timed = crate::timing::SUBMIT.start();
         self.check_room(n)?;
         for list in held.iter_mut().flatten() {
             list.close()?;

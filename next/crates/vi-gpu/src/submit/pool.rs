@@ -29,6 +29,9 @@
 //! reference and takes no lock: a list is claimed by an atomic exchange,
 //! then reset by the claiming thread alone; D3D12 is never called with a
 //! lock held.
+//!
+//! **Timing.** While `PVI_FRAME_TIMING` is set, every recording also
+//! writes timestamps at its start and end (`crate::submit::gpu_clock`).
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -44,6 +47,7 @@ use windows::core::{HSTRING, Interface};
 use crate::breadcrumbs::{BreadcrumbBuffer, CommandKind, MarkerLog, ShaderHashes};
 use crate::device::HostDevice;
 use crate::error::{GpuError, Result};
+use crate::submit::gpu_clock::GpuClock;
 use crate::submit::reclaim::{Holders, Lists, Stamp};
 
 /// The most command lists one pool makes.
@@ -116,6 +120,8 @@ pub struct CommandPool {
     markers: bool,
     /// The epoch of the last recording handed out (0: none yet).
     epoch: AtomicU64,
+    /// The lists' timestamps, while timing is on.
+    clock: Option<Arc<GpuClock>>,
 }
 
 impl CommandPool {
@@ -148,6 +154,7 @@ impl CommandPool {
             breadcrumbs,
             markers: device.caps().write_buffer_immediate,
             epoch: AtomicU64::new(0),
+            clock: timing_clock(device.device()),
         })
     }
 
@@ -320,6 +327,9 @@ impl CommandPool {
             .clear();
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         entry.shared.epoch.store(epoch, Ordering::SeqCst);
+        if let Some(clock) = &self.clock {
+            clock.started(entry.shared.slot, &entry.list);
+        }
         Ok(Recording {
             list: entry.list.clone(),
             shared: Arc::clone(&entry.shared),
@@ -327,6 +337,7 @@ impl CommandPool {
             markers: self.markers,
             open: true,
             epoch,
+            clock: self.clock.clone(),
         })
     }
 
@@ -371,6 +382,18 @@ impl CommandPool {
     }
 }
 
+/// The lists' timestamps when timing is on; none (logged) if D3D12
+/// refuses them.
+fn timing_clock(device: &ID3D12Device) -> Option<Arc<GpuClock>> {
+    if !vi_core::timing::enabled() {
+        return None;
+    }
+    GpuClock::new(device)
+        .inspect_err(|error| tracing::warn!(%error, "the GPU's time is not measured"))
+        .ok()
+        .map(Arc::new)
+}
+
 /// A closed list and its allocator, named for DRED.
 fn make_list(
     device: &ID3D12Device,
@@ -411,6 +434,7 @@ pub struct Recording {
     markers: bool,
     open: bool,
     epoch: u64,
+    clock: Option<Arc<GpuClock>>,
 }
 
 impl Recording {
@@ -510,6 +534,9 @@ impl Recording {
             return Ok(());
         }
         self.open = false;
+        if let Some(clock) = &self.clock {
+            clock.closing(self.shared.slot, &self.list);
+        }
         // SAFETY: closes the list this recording opened.
         unsafe { self.list.Close() }.map_err(|e| GpuError::call("CommandList::Close", &e))
     }

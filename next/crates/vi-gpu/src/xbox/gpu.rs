@@ -562,6 +562,7 @@ impl Gpu {
         if !texture.detiles_on_gpu() {
             return Ok(false);
         }
+        let _timed = crate::timing::UPLOAD_GPU.start();
         let detiler = self.detiler.get_or_init(|| {
             Detiler::new(&self.device)
                 .inspect_err(|error| tracing::warn!(%error, "textures are detiled on the CPU"))
@@ -648,6 +649,7 @@ impl Gpu {
     /// Every ten seconds, logs what the pools hold, with the process's
     /// commit and the adapter's memory (`crate::xbox::counters`).
     pub(crate) fn retire(&self) {
+        let _timed = crate::timing::RETIRE.start();
         let holders = self.pool().holders();
         let mut buried: [Option<Home>; BURY_BATCH] = [const { None }; BURY_BATCH];
         let count = self.resources().bury(&holders, &mut buried);

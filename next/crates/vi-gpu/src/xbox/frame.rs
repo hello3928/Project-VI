@@ -288,6 +288,7 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> Hresult {
     guard(E_UNEXPECTED, || {
+        let _timed = crate::timing::FRAME_WAIT.start();
         // SAFETY: the title calls the method on the live device.
         let frames = unsafe { device::gpu_of(this) }.frames();
         let limit = Duration::from_millis(u64::from(timeout_ms));

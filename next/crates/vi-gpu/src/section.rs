@@ -415,6 +415,7 @@ fn use_in(open: &mut [Option<Open>], base: u64, bytes: u64) -> Option<Arc<Sectio
 /// The committed mapping that holds all of `at..at + len`: its base and
 /// length.
 fn mapping(at: u64, len: u64) -> Result<(u64, u64)> {
+    let _timed = crate::timing::SECTION_QUERY.start();
     let refused = GpuError::OutOfRange {
         what: "title memory opened as a heap",
         value: at,

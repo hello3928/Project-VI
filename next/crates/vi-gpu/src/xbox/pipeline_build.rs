@@ -208,7 +208,10 @@ fn build_loop(
 ) {
     let mut rectangles = RectangleShaders::default();
     while let Ok(build) = jobs.recv() {
-        match make(device, textures, roots, &build, &mut rectangles) {
+        let timed = crate::timing::PIPELINE_BUILD.start();
+        let made = make(device, textures, roots, &build, &mut rectangles);
+        drop(timed);
+        match made {
             Ok(host) => {
                 let _ = build.host.set(host);
                 build.set_status(Status::Ready);

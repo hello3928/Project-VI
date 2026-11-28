@@ -15,6 +15,8 @@
 //! written logs its offset once and fails with `E_NOTIMPL`, so a run
 //! shows what to write next instead of jumping through a null pointer.
 //! Every method runs behind [`guard`]: nothing unwinds into title code.
+//! With `PVI_FRAME_TIMING` set, the guard also times each method by where
+//! it is called from into [`METHOD_TIMES`] (`vi_core::timing`).
 //!
 //! **Unknown.** Private data (slots 3-5) is not kept yet: those slots log
 //! and fail. Names (slot 6) are accepted and logged at `debug`.
@@ -22,6 +24,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use vi_core::timing::{CallKey, Calls};
 use windows::core::GUID;
 
 use crate::xbox::CONSOLE;
@@ -315,14 +318,31 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> Hresult 
     })
 }
 
+/// Slots of [`METHOD_TIMES`]: more than the places [`guard`] is called
+/// from.
+pub const METHOD_SLOTS: usize = 256;
+
+/// Every guarded method's calls and time, by the file and line that
+/// calls the guard, while timing is on.
+pub static METHOD_TIMES: Calls<METHOD_SLOTS> = Calls::new();
+
 /// Runs a method's `body`; a panic becomes `failure` and never unwinds
-/// into the title (logged, rate-limited).
+/// into the title (logged, rate-limited). Timed by its caller's place
+/// while timing is on.
+#[track_caller]
 pub(crate) fn guard<R>(failure: R, body: impl FnOnce() -> R) -> R {
-    catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|_| {
-        if let Some(count) = CONSOLE.panicked.tick() {
-            tracing::error!(count, "{}", CONSOLE.panicked.message());
-        }
-        failure
+    let at = std::panic::Location::caller();
+    let key = CallKey {
+        name: at.file(),
+        line: at.line(),
+    };
+    METHOD_TIMES.time(key, || {
+        catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|_| {
+            if let Some(count) = CONSOLE.panicked.tick() {
+                tracing::error!(count, "{}", CONSOLE.panicked.message());
+            }
+            failure
+        })
     })
 }
 

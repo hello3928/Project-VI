@@ -103,6 +103,7 @@ impl HostTexture {
         surface: Option<SurfaceDesc>,
         widening: Option<Widening>,
     ) -> Result<Self> {
+        let _timed = crate::timing::TEXTURE_MAKE.start();
         let props = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -229,6 +230,7 @@ impl HostTexture {
     /// was not hashed in `frame` and `budget` (bytes left to hash in the
     /// frame, taken from) allows.
     pub fn check(&self, frame: u64, budget: &AtomicU64) -> bool {
+        let _timed = crate::timing::TEXTURE_CHECK.start();
         if self.gpu_written.load(Ordering::Acquire) {
             return false;
         }
@@ -250,6 +252,7 @@ impl HostTexture {
 
     /// The hash of its title bytes.
     fn title_hash(&self) -> u64 {
+        let _timed = crate::timing::TEXTURE_HASH.start();
         shader_hash(self.title_bytes())
     }
 
@@ -278,6 +281,7 @@ impl HostTexture {
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
     ) -> Result<Option<ID3D12Resource>> {
+        let _timed = crate::timing::UPLOAD_CPU.start();
         let Some(layout) = self.layout.as_ref().filter(|l| l.is_addressable()) else {
             if !self.refused.swap(true, Ordering::Relaxed) {
                 tracing::debug!(
@@ -351,6 +355,7 @@ impl HostTexture {
 
 /// An upload buffer of `bytes`.
 fn staging_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource> {
+    let _timed = crate::timing::STAGING.start();
     let props = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_UPLOAD,
         ..Default::default()

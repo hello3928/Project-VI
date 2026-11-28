@@ -3,6 +3,7 @@
 
 mod execute;
 mod interrupt;
+mod profile;
 mod run;
 
 use std::ffi::OsString;

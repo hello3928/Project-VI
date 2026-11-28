@@ -134,7 +134,9 @@ pub fn execute(
     }
     let main = rt.start_main_thread(stack)?;
     println!("started        main thread, {} KiB of stack", stack >> 10);
+    let profiler = crate::profile::Profiler::start();
     let code = wait_for_end(rt);
+    drop(profiler);
     println!("title ended    code {code:#x}");
     crash.note(&format!(
         "title ended with code {code:#x}; teardown follows"
@@ -229,6 +231,25 @@ fn log_status(rt: &Runtime) {
         retried_faults = memory.console.retried_faults,
         unresolved_calls = unresolved_calls(rt),
         "title running"
+    );
+    if vi_core::timing::enabled() {
+        log_timing();
+    }
+}
+
+/// How many console API exports the timing line names.
+const TOP_EXPORTS: usize = 16;
+
+/// The frame breakdown `PVI_FRAME_TIMING` turns on: the GPU side's lines
+/// (`vi_gpu::timing`), then the console API exports that took longest
+/// since the last line.
+fn log_timing() {
+    vi_gpu::timing::report();
+    let exports = vi_hle::EXPORT_TIMES.take_top::<TOP_EXPORTS>(0);
+    tracing::info!(
+        calls = exports.all().count,
+        ms = format_args!("{:.1}", exports.all().millis()),
+        "console exports (count/ms/longest ms): {exports}"
     );
 }
 
