@@ -77,6 +77,10 @@ pub struct HostTexture {
     /// The pool lists whose recordings used it, as bits
     /// (`crate::submit::Lists`): a released texture waits for them.
     users: AtomicU64,
+    /// The format its shader resource views read it in.
+    read_format: u32,
+    /// The format its unordered access views write it in.
+    write_format: u32,
     /// Its unordered access views write a twin ([`HostTexture::with_twin`]).
     wants_twin: bool,
     /// The twin, once the first such view is made.
@@ -127,6 +131,8 @@ impl HostTexture {
             hresult: 0,
         })?;
         let layout = surface.and_then(|s| Layout::new(&s).ok());
+        let format = u32::try_from(desc.Format.0).unwrap_or(0);
+        let view_format = crate::xbox::formats::read_view_format(format);
         Ok(Self {
             resource,
             desc: *desc,
@@ -140,6 +146,8 @@ impl HostTexture {
             checked: AtomicU64::new(0),
             refused: AtomicBool::new(false),
             users: AtomicU64::new(0),
+            read_format: view_format,
+            write_format: view_format,
             wants_twin: false,
             twin: OnceLock::new(),
         })
@@ -153,6 +161,29 @@ impl HostTexture {
         let format = u32::try_from(self.desc.Format.0).unwrap_or(0);
         self.wants_twin = twin::twin_format(format).is_some();
         self
+    }
+
+    /// It, its views reading it in format `read` and writing it in
+    /// `write`, both in its resource format's group (for a typeless
+    /// resource whose views take a typed format each).
+    #[must_use]
+    pub fn with_view_formats(mut self, read: u32, write: u32) -> Self {
+        self.read_format = read;
+        self.write_format = write;
+        self
+    }
+
+    /// The format its shader resource views (and whole render target
+    /// views) read it in: the resource's, or a depth texture's read format.
+    #[must_use]
+    pub fn read_format(&self) -> u32 {
+        self.read_format
+    }
+
+    /// The format its unordered access views write it in.
+    #[must_use]
+    pub fn write_format(&self) -> u32 {
+        self.write_format
     }
 
     /// Whether unordered access views of it write a twin.
