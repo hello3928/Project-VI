@@ -6,7 +6,8 @@
 //! kind (digits and names stripped); total and median compile time.
 //!
 //! `PVI_CENSUS_LIMIT` caps the programs, `PVI_CENSUS_APPROX=1` lets split
-//! 64-lane waves approximate, `PVI_CENSUS_EMIT_ONLY=1` skips DXC, and `PVI_CENSUS_DUMP` names a folder outside
+//! 64-lane waves approximate, `PVI_CENSUS_EMIT_ONLY=1` skips DXC,
+//! `PVI_CENSUS_STAGE` keeps the programs whose stage key contains it, and `PVI_CENSUS_DUMP` names a folder outside
 //! the repository for a few failing sources, for debugging.
 
 use std::collections::{BTreeMap, HashSet};
@@ -340,7 +341,10 @@ fn the_users_shader_pack_translates_compiles_and_validates() {
         ..Options::default()
     };
     let data = std::fs::read(&path).expect("PVI_SHADER_PACK names a readable file");
-    let items = gather(&data, limit);
+    let stage = std::env::var("PVI_CENSUS_STAGE").unwrap_or_default();
+    let mut items = gather(&data, usize::MAX);
+    items.retain(|i| stage_key(&i.program).contains(&stage));
+    items.truncate(limit);
     let tally = Mutex::new(Tally::default());
     let next = AtomicUsize::new(0);
     let started = Instant::now();
