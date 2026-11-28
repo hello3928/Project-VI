@@ -48,6 +48,7 @@ pub mod op {
     pub const S_CMP_LG_U32: u32 = 0x07;
 
     pub const S_ENDPGM: u32 = 0x01;
+    pub const S_BRANCH: u32 = 0x02;
     pub const S_CBRANCH_SCC0: u32 = 0x04;
     pub const S_CBRANCH_SCC1: u32 = 0x05;
     pub const S_CBRANCH_VCCZ: u32 = 0x06;

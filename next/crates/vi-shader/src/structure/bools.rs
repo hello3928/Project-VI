@@ -13,7 +13,7 @@ use crate::cfg::BlockId;
 use crate::ir::ValueId;
 
 /// The most nodes one program's diagrams may have.
-pub const MAX_NODES: usize = 1 << 20;
+pub const MAX_NODES: usize = 1 << 22;
 /// The most steps one operation may take.
 const MAX_STEPS: usize = 1 << 22;
 /// Cache entries kept before a cache is cleared.
@@ -55,6 +55,10 @@ pub enum Atom {
     Opaque(ValueId),
     /// A mask merged at a loop header that the loop changes.
     LoopPhi(ValueId),
+    /// A mask merged at a loop header, in a lane that does not enter the
+    /// loop: what the wave's later iterations leave in its bit is not
+    /// followed.
+    Unseen(ValueId),
     /// `s_wqm`: the lane is a helper, outside the mask but in a quad with
     /// a lane inside it.
     Helper(ValueId),

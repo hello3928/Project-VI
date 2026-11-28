@@ -20,11 +20,16 @@
 //! listed ([`LaneOp`]) so the HLSL stage can pick a lowering for 32-lane
 //! hosts.
 //!
-//! What it refuses ([`StructureError`]): irreducible control flow; a
-//! scalar value (not a mask) merged where lanes that took different paths
-//! meet, or used after a loop that lanes leave at different iterations,
-//! since a lane alone cannot know what the wave computed; masks merged at
-//! such a join that a lane would see differently from the wave.
+//! Where lanes that took different paths meet, the wave holds what the
+//! path it ran last left in its scalars, which a lane that came another
+//! way may see differently; after a loop that lanes leave at different
+//! iterations, the wave holds its last iteration's. Such stale values are
+//! followed to their reads, and refused ([`StructureError`], naming the
+//! [`StaleRead`]) only where a lane would read a value its wave does not
+//! hold. A loop's scalar that is the same in every iteration is exact; one
+//! computed in every iteration a lane leaves from is handed on as the copy
+//! of a lane that left last ([`LoopExit`]). Irreducible control flow is
+//! refused too.
 //!
 //! A pixel's discard (the live mask narrowed, then an exit when no lane is
 //! left) keeps its lanes running, to be discarded by the host at that
@@ -42,6 +47,7 @@ mod discard;
 mod lanes;
 mod loops;
 mod masks;
+mod stale;
 
 #[cfg(test)]
 mod tests;
@@ -169,6 +175,20 @@ pub struct Waterfall {
     pub compares: Vec<OpRef>,
 }
 
+/// A scalar that a loop lanes leave at different iterations hands on:
+/// code after the loop (ops, branches, and phis on edges that leave it)
+/// reads what the wave computed in its last iteration, which is the copy
+/// of `value` of a lane that left the loop last, of the lanes that entered
+/// it together. Like [`BranchKind::WaveAny`], it depends on the wave's
+/// lanes. Inside the loop each lane reads its own copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopExit {
+    /// The loop's header.
+    pub header: BlockId,
+    /// The value.
+    pub value: ValueId,
+}
+
 /// A pixel's discard: the lanes the op takes out of the live mask, which
 /// here run on (as helpers of their quad, on the host) and are discarded
 /// at this op.
@@ -178,6 +198,36 @@ pub struct Discard {
     pub at: OpRef,
     /// The lanes discarded there.
     pub lanes: Bool,
+}
+
+/// What reads a value the wave holds differently from some lane (one
+/// merged where lanes from different paths meet, or left by a loop at
+/// different iterations), in a lane where it differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum StaleRead {
+    /// A vector op, in a lane that runs it.
+    Vector,
+    /// A vector op, as its EXEC.
+    Exec,
+    /// A branch, in a lane that decides it.
+    Branch,
+    /// A discard, a scalar memory write, a message or a state change.
+    Effect,
+    /// Code after a loop, which reads the copy of a lane that left last:
+    /// that copy can itself differ from the wave's.
+    Exit,
+}
+
+impl std::fmt::Display for StaleRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            StaleRead::Vector => "a vector op reads it where it differs",
+            StaleRead::Exec => "a vector op runs under it where it differs",
+            StaleRead::Branch => "a branch decides on it where it differs",
+            StaleRead::Effect => "an op with an effect reads it where it differs",
+            StaleRead::Exit => "the copy code after the loop reads can differ",
+        })
+    }
 }
 
 /// Why a program cannot be structured.
@@ -192,26 +242,36 @@ pub enum StructureError {
     /// Loop masks did not settle within [`MAX_ROUNDS`] rounds.
     #[error("loop masks did not settle")]
     NoConvergence,
-    /// A mask merged where lanes that took different paths meet would be
-    /// seen differently by a lane than by its wave.
-    #[error("a mask joined at block {0:?} differs between the paths lanes take")]
-    DivergentMaskJoin(BlockId),
-    /// A scalar value merged where lanes that took different paths meet.
-    #[error("scalar {reg} joined at block {block:?} differs between the paths lanes take")]
+    /// A mask merged where lanes that took different paths meet, which a
+    /// lane sees differently from its wave, is read where that matters.
+    #[error("a mask joined at block {block:?} differs between the paths lanes take; {read}")]
+    DivergentMaskJoin {
+        /// The join.
+        block: BlockId,
+        /// What reads it.
+        read: StaleRead,
+    },
+    /// A scalar value merged where lanes that took different paths meet,
+    /// read where the paths' values differ.
+    #[error("scalar {reg} joined at block {block:?} differs between the paths lanes take; {read}")]
     DivergentScalarJoin {
         /// The join.
         block: BlockId,
         /// The register.
         reg: Reg,
+        /// What reads it.
+        read: StaleRead,
     },
-    /// A scalar value a loop changes, used after lanes leave the loop at
-    /// different iterations.
-    #[error("scalar {reg} from the loop at {header:?} is used after lanes leave it")]
+    /// A scalar value that can differ between a loop's iterations, read
+    /// after lanes leave the loop at different iterations.
+    #[error("scalar {reg} from the loop at {header:?} is used after lanes leave it; {read}")]
     TemporalDivergence {
         /// The loop's header.
         header: BlockId,
         /// The register.
         reg: Reg,
+        /// What reads it.
+        read: StaleRead,
     },
     /// The IR and its graph disagree; a bug.
     #[error("the IR does not match its graph")]
@@ -235,6 +295,7 @@ pub struct Structured {
     loops: Vec<LoopInfo>,
     waterfalls: Vec<Waterfall>,
     discards: Vec<Discard>,
+    loop_exits: Vec<LoopExit>,
     rounds: usize,
 }
 
@@ -296,6 +357,13 @@ impl Structured {
     #[must_use]
     pub fn discards(&self) -> &[Discard] {
         &self.discards
+    }
+
+    /// The scalars loops hand on from the wave's last iteration, by
+    /// header and value.
+    #[must_use]
+    pub fn loop_exits(&self) -> &[LoopExit] {
+        &self.loop_exits
     }
 
     /// Rounds the analysis took (one more for each loop mask that changes).

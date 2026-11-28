@@ -55,6 +55,9 @@ pub(super) struct Analysis<'a> {
     pub guards: Vec<Vec<Option<Bool>>>,
     /// Ops that discard lanes ([`super::discard`]).
     pub kills: HashSet<OpRef>,
+    /// Masks merged at divergent joins, with the lanes where a lane's own
+    /// value can differ from its wave's ([`super::stale`]).
+    pub stale_masks: Vec<(BlockId, Key, Bool)>,
 }
 
 pub(super) fn block_id(i: usize) -> BlockId {
@@ -118,6 +121,7 @@ impl<'a> Analysis<'a> {
             divergent: vec![false; n],
             guards: vec![Vec::new(); n],
             kills: HashSet::new(),
+            stale_masks: Vec::new(),
         }
     }
 
@@ -281,7 +285,7 @@ impl<'a> Analysis<'a> {
     }
 
     /// Whether SCC value `scc` is set by a discard.
-    fn discards_at(&self, scc: ValueId) -> bool {
+    pub fn discards_at(&self, scc: ValueId) -> bool {
         matches!(self.ir.value(scc).map(|v| v.def), Some(crate::ir::Def::Op(at)) if self.kills.contains(&at))
     }
 
@@ -393,34 +397,72 @@ impl<'a> Analysis<'a> {
                 continue;
             }
             for phi in &block.phis {
-                let merges_mask = phi.reg == Reg::EXEC_LO
-                    || ir.args(phi).iter().any(|a| derived.contains(&a.value));
+                let merges_mask =
+                    phi.reg.is_exec() || ir.args(phi).iter().any(|a| derived.contains(&a.value));
                 if phi.reg.file() != crate::ir::RegFile::Scalar || !merges_mask {
                     continue;
                 }
-                let hi = if self.wave64 {
-                    let next = phi.reg.next();
-                    match block.phis.iter().find(|p| Some(p.reg) == next) {
-                        Some(p) => *p,
-                        None => continue,
-                    }
-                } else {
-                    *phi
-                };
-                // The two dwords merge halves of one mask on some edge.
-                let pairs = ir.args(phi).iter().zip(ir.args(&hi));
-                let paired = phi.reg == Reg::EXEC_LO
-                    || pairs.into_iter().any(|(l, h)| {
-                        self.memo
-                            .get(&(l.value, h.value))
-                            .is_some_and(|m| m.derived)
-                    });
-                if paired {
-                    self.mask((phi.value, hi.value))?;
+                if let Some(key) = self.join_key(block_id(b), block, phi) {
+                    self.mask(key)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// The mask a scalar phi of a join is a dword of, if some edge brings
+    /// a mask in that pair: in wave64 its other dword is a phi of the same
+    /// block, or, where the edges agree on it, the value one of them pairs
+    /// with the phi's argument.
+    fn join_key(
+        &self,
+        j: BlockId,
+        block: &crate::ir::IrBlock,
+        phi: &crate::ir::Phi,
+    ) -> Option<Key> {
+        let ir = self.ir;
+        if !self.wave64 {
+            let derived = ir.args(phi).iter().any(|a| {
+                self.memo
+                    .get(&(a.value, a.value))
+                    .is_some_and(|m| m.derived)
+            });
+            return (phi.reg.is_exec() || derived).then_some((phi.value, phi.value));
+        }
+        let low = phi.reg.index().is_multiple_of(2);
+        let other = if low {
+            phi.reg.next()?
+        } else {
+            Reg::from_index(phi.reg.index().checked_sub(1)?)?
+        };
+        let order = |a: ValueId, b: ValueId| if low { (a, b) } else { (b, a) };
+        let derived = |k: &Key| self.memo.get(k).is_some_and(|m| m.derived);
+        if let Some(p) = block.phis.iter().find(|p| p.reg == other) {
+            let pairs = ir.args(phi).iter().zip(ir.args(p));
+            let paired = phi.reg.is_exec()
+                || pairs
+                    .into_iter()
+                    .any(|(a, b)| derived(&order(a.value, b.value)));
+            return paired.then_some(order(phi.value, p.value));
+        }
+        // Without a phi of its own the other dword holds one value on every
+        // edge: one defined where it reaches the join from every side.
+        let mine = |k: &Key| if low { k.0 } else { k.1 };
+        let theirs = |k: &Key| if low { k.1 } else { k.0 };
+        let reaches = |v: ValueId| match ir.value(v).map(|i| i.def) {
+            Some(crate::ir::Def::Entry) => true,
+            Some(crate::ir::Def::Op(at)) => at.block != j && self.cfg.dominates(at.block, j),
+            Some(crate::ir::Def::Phi { block, .. }) => block != j && self.cfg.dominates(block, j),
+            None => false,
+        };
+        ir.args(phi).iter().find_map(|a| {
+            let k = self
+                .memo
+                .keys()
+                .filter(|k| mine(k) == a.value && derived(k) && reaches(theirs(k)))
+                .min()?;
+            Some(order(phi.value, theirs(k)))
+        })
     }
 
     fn finish(mut self, rounds: usize) -> Result<Structured, StructureError> {
@@ -428,10 +470,10 @@ impl<'a> Analysis<'a> {
         let first = self.derived();
         self.evaluate_join_masks(&first)?;
         let derived = self.derived();
-        self.check_scalar_joins(&derived)?;
         let loops = loops::find(self.cfg, self.ir)?;
         let loops = self.mark_divergent_loops(loops)?;
-        loops::check_temporal(self.ir, &loops, &derived)?;
+        let mut loop_exits = self.check_stale(&derived, &loops)?;
+        loop_exits.sort_unstable_by_key(|e| (e.header, e.value));
         let waterfalls = loops::waterfalls(self.program, self.ir, &loops);
         let lane_ops = lanes::find(self.program, self.ir, &derived)?;
         let blocks = self.lane_blocks()?;
@@ -459,39 +501,9 @@ impl<'a> Analysis<'a> {
             loops,
             waterfalls,
             discards,
+            loop_exits,
             rounds,
         })
-    }
-
-    /// A scalar phi whose arguments differ, where lanes that took different
-    /// paths meet, is refused unless it is a mask (checked when evaluated).
-    fn check_scalar_joins(&self, derived: &HashSet<ValueId>) -> Result<(), StructureError> {
-        for (b, block) in self.ir.blocks().iter().enumerate() {
-            if !self.divergent[b] {
-                continue;
-            }
-            for phi in &block.phis {
-                if phi.reg.file() == crate::ir::RegFile::Vector || derived.contains(&phi.value) {
-                    continue;
-                }
-                let args = self.ir.args(phi);
-                let forward = args
-                    .iter()
-                    .zip(&block.preds)
-                    .filter(|(_, p)| self.forward(**p, block_id(b)));
-                let mut first = None;
-                for (a, _) in forward {
-                    if first.is_some_and(|f| f != a.value) {
-                        return Err(StructureError::DivergentScalarJoin {
-                            block: block_id(b),
-                            reg: phi.reg,
-                        });
-                    }
-                    first = Some(a.value);
-                }
-            }
-        }
-        Ok(())
     }
 
     /// A loop is left at different iterations when an exit edge is a lane
