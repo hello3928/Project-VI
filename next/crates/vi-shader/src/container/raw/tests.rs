@@ -1,0 +1,389 @@
+//! Raw program tests on blobs and code built here, in the observed
+//! layouts; translations are validated by DXC where it is installed.
+
+use super::super::dxbc::{self, FourCc};
+use super::*;
+use crate::asm::{self, Asm, int, op, v};
+use crate::hlsl::{Options, Signatures, Stage, Translation, UserSource, translate};
+
+const BUFFER_STORE_DWORD: u32 = 0x1c;
+
+/// A root parameter for [`root_signature`].
+enum Param {
+    Table,
+    Constants(u32),
+    Cbv,
+}
+
+/// A serialized root signature (version 1.1) of `params` and `flags`.
+fn root_signature(params: &[Param], flags: u32) -> Vec<u8> {
+    let count = u32::try_from(params.len()).unwrap();
+    let table = 24u32;
+    let mut head = Vec::new();
+    let mut bodies = Vec::new();
+    let mut body_at = table + 12 * count;
+    for p in params {
+        let (kind, body): (u32, Vec<u32>) = match p {
+            // One range, its body after the parameter's: one UAV.
+            Param::Table => (0, vec![1, body_at + 8, 1, 1, 0, 0, 0, u32::MAX]),
+            Param::Constants(n) => (1, vec![0, 0, *n]),
+            Param::Cbv => (2, vec![0, 0, 0]),
+        };
+        head.extend([kind, 0, body_at]);
+        body_at += 4 * u32::try_from(body.len()).unwrap();
+        bodies.extend(body);
+    }
+    let mut rts: Vec<u32> = vec![2, count, table, 0, body_at, flags];
+    rts.extend(head);
+    rts.extend(bodies);
+    let bytes: Vec<u8> = rts.iter().flat_map(|w| w.to_le_bytes()).collect();
+    dxbc::build(&[(FourCc::RTS0, &bytes)])
+}
+
+fn bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// A 0x41 record: `class` through root kind `kind`, at `offset` dwords of
+/// its table, in user data `user_data` of root parameter `slot`.
+fn used(class: u32, kind: u32, offset: u32, user_data: u32, slot: u32) -> [u32; 8] {
+    [
+        RECORD_USED,
+        class | kind << 8,
+        offset,
+        0,
+        4,
+        4 | user_data << 8 | slot << 16,
+        u32::MAX,
+        0,
+    ]
+}
+
+/// A resource blob of `records`, then a declared resource and a hash.
+fn resource_blob(first: u32, records: &[[u32; 8]]) -> Vec<u8> {
+    let mut words = match first {
+        COMPUTE_BLOB => vec![COMPUTE_BLOB, 0, 0, 0, 0, 0],
+        _ => vec![GRAPHICS_BLOB, 0, 0, 0],
+    };
+    for r in records {
+        words.extend(r);
+    }
+    words.extend([RECORD_DECLARED, 0, 0x7_0101, 0, 1, 0, u32::MAX, 0]);
+    words.extend([RECORD_HASH, 1, 2, 3, 4, 0, 0, 0]);
+    let size = u32::try_from(4 * words.len()).unwrap();
+    words[1] = size;
+    bytes(&words)
+}
+
+/// `s_mov_b32 s5, 0; s_load_dwordx4 s[8:11], s[4:5], 0; v_mov_b32 v1, 7;
+/// buffer_store_dword v1, v0, s[8:11] offen`: through the table whose
+/// address is user-data dword 4, word 7 to every lane's offset.
+fn table_store_code() -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 5, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 8, 4, 0))
+        .w(asm::vop1(op::V_MOV_B32, 1, int(7)))
+        .i(&asm::mubuf(BUFFER_STORE_DWORD, 1, 0, 8, int(0)))
+        .end();
+    a.words()
+}
+
+/// A compute state blob: 64x1x1 threads, 32 lanes, 16 VGPRs, 5 user SGPRs
+/// and one thread id component.
+fn compute_state() -> Vec<u8> {
+    let rsrc2 = 5 << 1;
+    bytes(&[0, 0, 0, 64 | 1 << 16, 1 | 1 << 20, 1, rsrc2])
+}
+
+fn dxc_compile(t: &Translation) -> bool {
+    let Ok(dxc) = crate::dxc::Dxc::shared() else {
+        assert!(
+            crate::dxc::find().is_err(),
+            "DXC is installed but did not load"
+        );
+        return false;
+    };
+    let job = crate::dxc::Job {
+        source: &t.source,
+        entry: t.interface.entry,
+        profile: t.interface.profile,
+        arguments: Translation::compile_arguments(),
+    };
+    let r = dxc.compile(&job);
+    assert!(r.is_ok(), "{r:?}\n{}", t.source);
+    true
+}
+
+/// The translation of `raw`, read back from its record first.
+fn translated(raw: RawProgram) -> Translation {
+    let record = Record::Program(raw).encode().unwrap();
+    assert!(Record::is_record(&record));
+    let back = Record::decode(&record).unwrap().into_program().unwrap();
+    let outputs = back.outputs();
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    translate(&back.program, sigs, &Options::default()).expect("translates")
+}
+
+#[test]
+fn user_data_follows_the_root_signature_then_the_heaps() {
+    let root = root_signature(
+        &[Param::Table, Param::Constants(3), Param::Cbv, Param::Table],
+        VIEW_HEAP_INDEXED | SAMPLER_HEAP_INDEXED,
+    );
+    let params = root_layout(&root, GRAPHICS_USER_DATA).unwrap();
+    let got: Vec<_> = params
+        .iter()
+        .map(|p| (p.kind, p.user_data, p.sgprs, p.slot))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (RootKind::Table, 8, 1, 0),
+            (RootKind::Constants, 9, 3, 1),
+            (RootKind::Descriptor, 12, 2, 2),
+            (RootKind::Table, 14, 1, 3),
+            (RootKind::ResourceHeap, 15, 1, u8::MAX),
+            (RootKind::SamplerHeap, 16, 1, u8::MAX),
+        ]
+    );
+    let only_samplers = root_signature(&[Param::Table], SAMPLER_HEAP_INDEXED);
+    let params = root_layout(&only_samplers, COMPUTE_USER_DATA).unwrap();
+    assert_eq!(params[1].kind, RootKind::SamplerHeap);
+    assert_eq!(params[1].user_data, 5);
+    assert!(root_layout(b"not a root signature", 0).is_err());
+}
+
+#[test]
+fn a_compute_program_from_its_blobs_translates_and_validates() {
+    let root = root_signature(&[Param::Table], 0);
+    let code = bytes(&table_store_code());
+    let blob = resource_blob(COMPUTE_BLOB, &[used(3, 3, 0, 4, 0)]);
+    let parts = Parts {
+        code: &code,
+        resources: &blob,
+        root: &root,
+    };
+    let program = compute(&compute_state(), parts).unwrap();
+    assert_eq!(
+        (program.stage, program.wave),
+        (HwStage::Cs, WaveSize::Wave32)
+    );
+    assert_eq!(program.vgprs, 16);
+    let StageIo::Cs(io) = &program.io else {
+        panic!("{:?}", program.io)
+    };
+    assert_eq!((io.threads, io.user_sgprs()), ([64, 1, 1], 5));
+    assert_eq!(program.resources.len(), 1, "only the 0x41 records");
+    let r = program.resources[0];
+    assert_eq!(
+        (r.class, r.root, r.user_data, r.slot),
+        (ResourceClass::Uav, RootKind::Table, 4, 0)
+    );
+    let t = translated(RawProgram {
+        program,
+        targets: [0; 8],
+    });
+    let i = &t.interface;
+    assert_eq!(
+        (i.stage, i.threads, i.wave_size),
+        (Stage::Compute, [64, 1, 1], Some(32))
+    );
+    let table = UserSource::TableBase {
+        parameter: 0,
+        samplers: false,
+    };
+    assert!(
+        i.user_data
+            .iter()
+            .any(|u| u.dword == 4 && u.source == table),
+        "{i:?}"
+    );
+    dxc_compile(&t);
+}
+
+/// A graphics state blob of the vertex layout: 32 VGPRs a stage, 12 user
+/// SGPRs, one interpolated input reading parameter 1, `PERSP_CENTER`.
+fn vertex_state() -> Vec<u8> {
+    let mut words = vec![0u32; 0x184 / 4];
+    words[1] = 4;
+    words[0x038 / 4] = 7;
+    words[0x03c / 4] = 12 << 1;
+    words[0x04c / 4] = 7;
+    words[0x050 / 4] = 12 << 1;
+    words[0x058 / 4] = 2;
+    words[0x05c / 4] = 1;
+    words[0x174 / 4] = 1;
+    bytes(&words)
+}
+
+/// A layout blob with render target 0 of `format` and `elements` (name,
+/// format).
+fn layout_blob(format: u8, elements: &[(&str, u32)]) -> Vec<u8> {
+    let mut b = vec![0u8; 0x50];
+    b[0x10] = format;
+    b[0x1c..0x20].copy_from_slice(&u32::MAX.to_le_bytes());
+    b[0x25] = 1;
+    b[0x26] = 3;
+    b[0x28] = 1;
+    b[0x4c..0x50].copy_from_slice(&u32::try_from(elements.len()).unwrap().to_le_bytes());
+    for (k, (name, format)) in elements.iter().enumerate() {
+        b.extend(u32::try_from(name.len() + 1).unwrap().to_le_bytes());
+        b.extend(name.as_bytes());
+        b.push(0);
+        let offset = 12 * u32::try_from(k).unwrap();
+        for f in [0, *format, 0, offset, 0, 0] {
+            b.extend(f.to_le_bytes());
+        }
+    }
+    b
+}
+
+/// `exp pos0 v1-v4 done; exp param1 v2-v5` after setting v1-v5.
+fn vertex_code() -> Vec<u32> {
+    let mut a = Asm::new();
+    for (r, value) in [(1, 0), (2, 1), (3, 0), (4, 1), (5, 1)] {
+        a.w(asm::vop1(op::V_MOV_B32, r, int(value)));
+    }
+    a.i(&[
+        0x3E << 26 | 1 << 11 | 12 << 4 | 0xF,
+        1 | 2 << 8 | 3 << 16 | 4 << 24,
+    ])
+    .i(&[0x3E << 26 | 33 << 4 | 0xF, 2 | 3 << 8 | 4 << 16 | 5 << 24])
+    .end();
+    a.words()
+}
+
+/// `v_interp_p1_f32`/`p2` of attribute 0's x and y, then `exp mrt0`.
+fn pixel_code() -> Vec<u32> {
+    let p1 = |dst: u32, chan: u32| 0x32 << 26 | dst << 18 | chan << 8;
+    let p2 = |dst: u32, chan: u32| 0x32 << 26 | dst << 18 | 1 << 16 | chan << 8 | 1;
+    let mut a = Asm::new();
+    a.w(p1(2, 0))
+        .w(p2(2, 0))
+        .w(p1(3, 1))
+        .w(p2(3, 1))
+        .w(asm::vop1(op::V_MOV_B32, 4, v(2)))
+        .w(asm::vop1(op::V_MOV_B32, 5, v(3)))
+        .i(&asm::exp_mrt0(2))
+        .end();
+    a.words()
+}
+
+#[test]
+fn a_vertex_and_a_pixel_program_link_by_parameter_number() {
+    let state = vertex_state();
+    let registers = Registers::parse(&state).unwrap();
+    assert_eq!(registers.kind(), StateKind::Vertex);
+    let root = root_signature(&[], 0);
+    let (vs_code, ps_code) = (bytes(&vertex_code()), bytes(&pixel_code()));
+    let blob = resource_blob(GRAPHICS_BLOB, &[]);
+    let parts = |code| Parts {
+        code,
+        resources: &blob,
+        root: &root,
+    };
+    let vs = vertex(&registers, parts(&vs_code)).unwrap();
+    let ps = pixel(&registers, parts(&ps_code)).unwrap();
+    assert_eq!((vs.wave, vs.vgprs, ps.vgprs), (WaveSize::Wave64, 32, 32));
+    let StageIo::Ps {
+        inputs, input_addr, ..
+    } = &ps.io
+    else {
+        panic!("{:?}", ps.io)
+    };
+    assert_eq!(
+        (inputs.len(), inputs[0].row, inputs[0].attr, *input_addr),
+        (1, 1, 0, 2)
+    );
+    let layout = Layout::parse(&layout_blob(28, &[])).unwrap();
+    let targets = layout.targets.map(record::component_type);
+    let vt = translated(RawProgram {
+        program: vs,
+        targets: [0; 8],
+    });
+    let pt = translated(RawProgram {
+        program: ps,
+        targets,
+    });
+    assert_eq!(
+        vt.interface.parameters,
+        vec![1],
+        "the exported parameter's row"
+    );
+    assert_eq!(pt.interface.parameters, vec![1], "the row it interpolates");
+    dxc_compile(&vt);
+    dxc_compile(&pt);
+}
+
+#[test]
+fn a_layout_blob_gives_formats_and_its_input_elements() {
+    let layout = Layout::parse(&layout_blob(30, &[("POSITION", 6), ("TEXCOORD", 16)])).unwrap();
+    assert_eq!(
+        (layout.targets[0], layout.target_count, layout.topology_type),
+        (30, 1, 3)
+    );
+    assert_eq!((layout.sample_mask, layout.samples), (u32::MAX, [1, 0]));
+    let names: Vec<_> = layout
+        .elements
+        .iter()
+        .map(|e| (e.name.as_str(), e.format, e.offset))
+        .collect();
+    assert_eq!(names, [("POSITION", 6, 0), ("TEXCOORD", 16, 12)]);
+    assert_eq!(record::component_type(30), 1, "R8G8B8A8_UINT");
+    assert_eq!(record::component_type(28), 3, "R8G8B8A8_UNORM");
+    assert_eq!(record::component_type(0), 0);
+    let mut short = layout_blob(0, &[("POSITION", 6)]);
+    short.truncate(short.len() - 4);
+    assert!(Layout::parse(&short).is_err());
+}
+
+#[test]
+fn records_say_why_a_program_was_not_taken_and_reject_other_bytes() {
+    let unread = Record::Unread {
+        stage: HwStage::Ms,
+        reason: UNREAD_MESH,
+    };
+    let back = Record::decode(&unread.encode().unwrap()).unwrap();
+    assert_eq!(back, unread);
+    assert_eq!(back.into_program(), Err(RawError::Unread(UNREAD_MESH)));
+    let foreign = Record::Unread {
+        stage: HwStage::Ms,
+        reason: "a reason of no record",
+    };
+    assert!(foreign.encode().is_err());
+    assert!(!Record::is_record(b"DXBC"));
+    assert!(Record::decode(b"DXBC....").is_err());
+    let mut bad = unread.encode().unwrap();
+    bad[4] = 9;
+    assert!(matches!(
+        Record::decode(&bad),
+        Err(ContainerError::Version { .. })
+    ));
+    bad.truncate(10);
+    assert!(Record::decode(&bad).is_err());
+}
+
+#[test]
+fn blobs_of_unknown_layouts_are_errors_and_mesh_state_is_unread() {
+    let mut state = vertex_state();
+    state[4] = 5;
+    assert!(matches!(
+        Registers::parse(&state),
+        Err(ContainerError::Version { .. })
+    ));
+    assert!(Registers::parse(&state[..0x40]).is_err());
+    state[4] = 6;
+    let mesh = Registers::parse(&state).unwrap();
+    assert_eq!(mesh.ps_inputs(), Err(RawError::Unread(UNREAD_MESH_PIXEL)));
+    assert_eq!(mesh.vs_rsrc1(), Err(RawError::Unread(UNREAD_NO_VERTEX)));
+    assert!(matches!(
+        resources(&bytes(&[7, 0, 0, 0])),
+        Err(ContainerError::Version { .. })
+    ));
+    let mut odd = resource_blob(GRAPHICS_BLOB, &[]);
+    odd[16] = 0x44;
+    assert!(matches!(resources(&odd), Err(ContainerError::Malformed(_))));
+}

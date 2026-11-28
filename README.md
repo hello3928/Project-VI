@@ -77,7 +77,7 @@ The title's own x86-64 code runs unchanged inside our process. Project VI suppli
 
 Project VI is being rewritten from scratch in [`next/`](next/), designed around what the current runtime taught us. The central change: the CPU and the GPU share **one copy** of the game's memory, so the shadow copies, change tracking and copy-back that cost the current runtime most of its frame time and gigabytes of memory are gone. Every line follows a strict [coding standard](next/docs/coding-standard.md) in the spirit of NASA/JPL's *Power of Ten*: no recursion, bounded loops, no allocation on hot paths, no leaks. See [next/docs/architecture.md](next/docs/architecture.md).
 
-*As of 2026-11-29, on an RTX 3060 (driver 616.92) and title 1.0.2.1. About 107,000 lines of Rust and 848 tests, all passing under `clippy -D warnings` with pedantic lints.*
+*As of 2026-11-29, on an RTX 3060 (driver 616.92) and title 1.0.2.1. About 107,000 lines of Rust and 860 tests, all passing under `clippy -D warnings` with pedantic lints.*
 
 ### Milestones
 
@@ -192,6 +192,8 @@ The title caps itself at **30 fps**, so the target is **33.3 ms a frame**. Measu
 
 - [x] **Rewrite: menus at 30 fps** (M5): the first menu screen renders and holds the title's 30 fps cap
 - [ ] **Rewrite: the world** measured against the current runtime (M6)
+- [x] **Raw pipelines:** the title's 28,139 pipelines of bare machine code with register blobs (device slots 0x1c8 and 0x218, 25,450 graphics and 2,689 compute, all refused before) are made, their programs translated like container ones and bound by the same contract (`next/docs/shader-abi.md`, "Raw programs"); none is drawn on the first menu screen. `PVI_NATIVE_CENSUS=1` builds them all at boot and counts the results: 1,754 of the 8,043 distinct compute, vertex and pixel programs translate and compile, and 1,303 pipelines are made
+- [ ] **Raw pipelines, the rest:** mesh programs (12,062 of the graphics pipelines), vertex programs that fetch their vertices through the console's vertex buffer table, and the translator's refusals of the others
 - [x] **Frame-rate setting** in `pvi-next`, for testing only: `PVI_FRAME_INTERVAL=60` (any rate from 10 to 1000) or `uncapped` replaces the title's 30 fps, since the frame clock it waits on is ours. The title's physics follow its frame rate, so anything but 30 runs the game faster or slower
 - [ ] **Exact cross-half compute on 32-lane GPUs:** the 345 programs that exchange across the halves, translated exactly instead of refused or approximated
 - [ ] **Video memory growth** over long sessions: find what grows and fix it

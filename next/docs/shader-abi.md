@@ -69,6 +69,20 @@ A mesh program's `exp pos1`-`pos3` are, in this order, the vectors `PA_CL_VS_OUT
 - vertex inputs (semantic, signature register, component type), the parameters it writes or reads (`ATTR<r>`), pixel outputs and their component types; mesh output limits; group-shared memory;
 - the source program's hash, for breadcrumbs and the cache.
 
+## Raw programs
+
+Besides shader containers, the title makes pipelines of bare GFX10 machine code with the console's register and resource blobs: device slot 0x1c8 (graphics) and 0x218 (compute), each `(desc, iid, out)`, the description the root signature and then (pointer, size) pairs: a state blob, a layout blob, then per program its code and its resource blob (graphics in the order pixel, vertex, mesh). About 25,000 graphics and 2,700 compute pipelines come this way at boot. `vi_shader::container::raw` reads them into the same `NativeProgram` a container gives, so they go through the same translator, declare the same `Interface` and are bound by this contract; `vi-gpu` (`xbox/native_pipeline.rs`) hands each program to the translator as a record of what translating it takes (`raw::Record`), in place of a container. What the blobs hold is written down there; what binding needs:
+
+- **User data.** A program's root parameters arrive in user SGPRs from dword 8 (vertex and pixel programs) or 4 (compute), in root signature order, each taking its size (a table 1 dword, a root descriptor 2, root constants their count), then the view heap's address and the sampler heap's, each where the root signature's flags let programs index that heap. This is the layout the container's root layout table gives, so `Interface::user_data` names root parameters as it does for container programs. A heap's dword names no root parameter (its `UserSource::TableBase` has parameter 255), so it binds as heap index 0, the heap's start, which is what the program adds its index to. Dwords 0 to 7 (0 to 3 in compute) are the console's own (a vertex program's vertex buffer table and base vertex); no root parameter covers them, and a program that reads them is refused.
+- **Resources.** The resource blob's records are the container's used-resource entries (class, root kind, table offset, register, descriptor size, user-data dword, root parameter).
+- **Stage to stage.** A raw vertex program's outputs are the parameters its code exports, each in the row of its number, and a pixel program's input `k` reads the row `SPI_PS_INPUT_CNTL_k` names (the vertex parameter it reads), so the two link by parameter number, as `ATTR<r>` above.
+- **Pixel outputs** are typed by the pipeline's render target formats (the layout blob's), as a container's by its output signature: unsigned integer formats `uint`, signed `int`, the rest `float`.
+- **Wave size.** A compute program's is in its state blob (bit 20 of the dword after the group size), a pixel program's in `SPI_PS_IN_CONTROL` (bit 15); vertex programs are taken as 64 lanes wide (no bit for them is known, and no instruction of the title's tells).
+
+Mesh programs (slot 2 of a graphics description) are not read yet: their pipelines are made and their draws skipped, the program refused with that reason.
+
+At boot (RTX 3060, `PVI_NATIVE_CENSUS=1`, a 6-minute run), of the distinct raw programs: compute 297 of 2,680 translate and compile (191 more translate and fail in DXC), vertex 423 of 1,830, pixel 1,034 of 3,533 (501 fail in DXC); the 12,062 mesh programs are not read. 300 of the 2,689 compute and 1,003 of the 13,388 vertex-and-pixel pipelines are made. The largest refusals: pixel programs reading a system value the stage does not supply, mostly `POS_FIXED_PT` (833), vertex programs fetching through the vertex buffer table (732), lane masks too complex for compute (444), and a translation of a descriptor load DXC rejects for an undeclared address (345 pixel, 191 compute).
+
 ## Versioning
 
 `vi_shader::ABI_VERSION` is a number in the cache key and in every `Interface`. The GPU side refuses an `Interface` of another version (counted, never a crash), so an old cache entry can never be bound wrongly.

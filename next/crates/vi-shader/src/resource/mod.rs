@@ -12,7 +12,9 @@
 //!
 //! Every scalar dword a descriptor operand or address names is traced back
 //! through the SSA values to an [`Origin`]: copies, additions of constants
-//! and descriptor patching (`s_and_b32` with a constant) are followed, phis
+//! and descriptor patching (`s_and_b32` with a constant) are followed,
+//! scalar ops of constants only are folded (as compilers build a fixed
+//! sampler's words: `s_movk_i32`, `s_bfm_b32`, shifts and masks), phis
 //! whose arguments agree are looked through, and anything else ends the
 //! trace. The walk uses an explicit stack and one memo entry per value.
 //! The result is a typed list: each access's [`Role`] and [`Source`], and
@@ -695,6 +697,12 @@ impl<'a> Tracer<'a> {
             Fields::Salu(s) if reg.file() == RegFile::Scalar && s.dst.is_some() => {
                 Ok(self.salu_step(at, op, name, s.src, dword(s.dst)))
             }
+            Fields::Sopk(k) if name == "s_movk_i32" => {
+                let wide = i32::from(i16::from_ne_bytes(k.imm.to_ne_bytes()));
+                Ok(Step::Done(Origin::Constant(u32::from_ne_bytes(
+                    wide.to_ne_bytes(),
+                ))))
+            }
             _ => Ok(Step::Done(Origin::Computed { at })),
         }
     }
@@ -725,6 +733,11 @@ impl<'a> Tracer<'a> {
         src: [Option<Operand>; 2],
         dword: u8,
     ) -> Step {
+        let a = self.input(op, src[0], 0);
+        let b = self.input(op, src[1], 0);
+        if let Some(c) = fold(name, a, b) {
+            return Step::Done(Origin::Constant(c));
+        }
         let kind = match name {
             "s_mov_b32" | "s_mov_b64" => SaluKind::Copy,
             "s_getpc_b64" => return Step::Done(Origin::ProgramCounter { high: dword == 1 }),
@@ -786,6 +799,34 @@ impl<'a> Tracer<'a> {
             }
             _ => computed,
         }
+    }
+}
+
+/// The value of the 32-bit scalar op `name` of constants `a` and `b`
+/// (`b` unused by one-source ops); `None` for other ops or inputs.
+fn fold(name: &str, a: Input, b: Input) -> Option<u32> {
+    let Input::Const(x) = a else {
+        return None;
+    };
+    let y = match b {
+        Input::Const(y) => Some(y),
+        _ => None,
+    };
+    match name {
+        "s_not_b32" => Some(!x),
+        "s_brev_b32" => Some(x.reverse_bits()),
+        "s_bfm_b32" => {
+            let y = y?;
+            Some(1u32.checked_shl(x & 31).map_or(u32::MAX, |m| m - 1) << (y & 31))
+        }
+        "s_lshl_b32" => Some(x << (y? & 31)),
+        "s_lshr_b32" => Some(x >> (y? & 31)),
+        "s_or_b32" => Some(x | y?),
+        "s_and_b32" => Some(x & y?),
+        "s_xor_b32" => Some(x ^ y?),
+        "s_andn2_b32" => Some(x & !y?),
+        "s_mul_i32" => Some(x.wrapping_mul(y?)),
+        _ => None,
     }
 }
 
