@@ -5,8 +5,7 @@
 //! [`Gpu`], made with its host device; children reach it through their
 //! device reference.
 //!
-//! Locks are taken one at a time, never nested, except that the pool's
-//! may be taken before the resource table's.
+//! Locks are taken one at a time, never nested; the pool takes none.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -51,7 +50,7 @@ pub struct GpuDiagnostics {
 /// The device-wide host state.
 #[derive(Debug)]
 pub(crate) struct Gpu {
-    pool: Mutex<CommandPool>,
+    pool: CommandPool,
     fences: FenceWatch,
     resources: Mutex<Resources>,
     views: Mutex<DescriptorCache>,
@@ -75,7 +74,7 @@ impl Gpu {
     /// What the pool or the fence event thread fail with.
     pub(crate) fn new(host: &HostDevice) -> Result<Self> {
         Ok(Self {
-            pool: Mutex::new(CommandPool::new(host, MAX_COMMAND_LISTS)?),
+            pool: CommandPool::new(host, MAX_COMMAND_LISTS)?,
             fences: FenceWatch::new()?,
             resources: Mutex::new(Resources::default()),
             views: Mutex::new(DescriptorCache::new(
@@ -105,10 +104,9 @@ impl Gpu {
         })
     }
 
-    /// The pool, locked (also after a panic elsewhere: its state changes
-    /// in single steps).
-    pub(crate) fn pool(&self) -> MutexGuard<'_, CommandPool> {
-        self.pool.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The pool, which takes no lock of its own.
+    pub(crate) fn pool(&self) -> &CommandPool {
+        &self.pool
     }
 
     /// A recording for a title list, or `None` (counted, logged at most

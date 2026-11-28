@@ -153,7 +153,7 @@ fn make(device: This, desc: QueueDesc, iid: *const GUID, out: *mut This) -> Hres
         return S_FALSE;
     }
     let device = DeviceRef::new(device);
-    let made = Queue::new(device.host(), &device.gpu().pool());
+    let made = Queue::new(device.host(), device.gpu().pool());
     let host = match made {
         Ok(host) => host,
         Err(error) => {
