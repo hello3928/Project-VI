@@ -35,6 +35,10 @@ pub(crate) const FIXED_SAMPLER_PROGRAM: &[u8] = b"a compute program of fixed sam
 /// so both unordered access views; four threads.
 pub(crate) const TYPED_WRITE_PROGRAM: &[u8] = b"a compute program writing a typed view";
 
+/// A compute program reading a typed view: the bits of `y` of element `i`
+/// of view 0 go to word `i` of the raw view 1; four threads.
+pub(crate) const TYPED_READ_PROGRAM: &[u8] = b"a compute program reading a typed view";
+
 /// The texture [`FIXED_SAMPLER_PROGRAM`] samples is this wide and high.
 pub(crate) const SAMPLED_SIZE: (u32, u32) = (64, 32);
 
@@ -129,6 +133,17 @@ void main(uint i : SV_DispatchThreadID) {
     RWBuffer<float4> dst = ResourceDescriptorHeap[ViewSlots[u[0].x + 2]];
     float4 v = src[i];
     dst[i] = float4(v.y, v.x, v.w * 0.5, 1.0);
+}
+";
+
+const TYPED_READ_HLSL: &str = r"
+cbuffer UserData : register(b0) { uint4 u[8]; };
+StructuredBuffer<uint> ViewSlots : register(t0, space1);
+[numthreads(4, 1, 1)]
+void main(uint i : SV_DispatchThreadID) {
+    Buffer<float4> src = ResourceDescriptorHeap[ViewSlots[u[0].x]];
+    RWByteAddressBuffer result = ResourceDescriptorHeap[ViewSlots[u[0].x + 1]];
+    result.Store(i * 4, asuint(src[i].y));
 }
 ";
 
@@ -301,6 +316,14 @@ fn programs() -> Option<Vec<(&'static [u8], Translated)>> {
                 // In a program that writes a typed view, every typed view
                 // is written, as the translator marks them.
                 table_interface(5, &[(ViewKind::Typed, 0, true), (ViewKind::Typed, 2, true)]),
+            )?,
+        ),
+        (
+            TYPED_READ_PROGRAM,
+            made(
+                TYPED_READ_HLSL,
+                "cs_6_6",
+                table_interface(6, &[(ViewKind::Typed, 0, false), (ViewKind::Raw, 1, true)]),
             )?,
         ),
     ])

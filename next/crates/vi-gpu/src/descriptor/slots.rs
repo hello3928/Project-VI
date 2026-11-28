@@ -19,6 +19,19 @@
 //! retiring slot is freed only then, so a slot is never rewritten while a
 //! submission in flight reads it.
 //!
+//! **Twins.** One title descriptor may be read through two host views:
+//! a program that samples a texture and one that writes it, a typed
+//! buffer read here and written there. The cache keys each access by the
+//! words with bits of word 7 flipped ([`ACCESS_BITS`]), and a key that
+//! differs from an entry's only there is the same descriptor for another
+//! access: its slot becomes the entry's **twin**, live beside it, instead
+//! of retiring it. The entry names one of the two, the one used last
+//! (a reference to the other swaps them, counted); the other is on no
+//! title entry but stays live and on the use list, evicted like any slot.
+//! A third access retires the unnamed twin. Shaders read the entry when
+//! they run, so a draw recorded before a swap and run after it reads the
+//! other view: each swap is counted ([`SlotCounts::swaps`]).
+//!
 //! A slot names its resource by [`ResourceId`] only: it holds no
 //! reference, so it never keeps a resource alive. When the resource dies,
 //! [`SlotBook::release_resource`] retires every slot that views it, in
@@ -43,6 +56,11 @@ pub const MAX_TRACKED_RESOURCES: u32 = 1 << 20;
 
 /// "No slot", "no list member", "no resource".
 const NONE: u32 = u32::MAX;
+
+/// The bits of a key's word 7 that say how the descriptor is used
+/// (`crate::descriptor::cache`'s access): keys that differ only there are
+/// one descriptor, for two accesses.
+pub(crate) const ACCESS_BITS: u32 = 3 << 30;
 
 /// A slot of a host shader-visible heap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,8 +104,11 @@ pub struct ResourceId(pub u32);
 pub struct SlotCounts {
     /// Host slots in all.
     pub capacity: u32,
-    /// Slots a title heap entry names.
+    /// Live slots: those a title heap entry names, and their twins.
     pub live: u32,
+    /// Live slots holding a named descriptor for another access, named by
+    /// no entry (one per pair of twins).
+    pub twins: u32,
     /// Slots waiting for the GPU to pass their last use.
     pub retiring: u32,
     /// Slots holding nothing.
@@ -100,6 +121,9 @@ pub struct SlotCounts {
     pub misses: u64,
     /// Live slots taken back for another descriptor.
     pub evictions: u64,
+    /// References answered by an entry's twin, which the entry then
+    /// names.
+    pub swaps: u64,
     /// Slots dropped because the title rewrote the descriptor.
     pub stale: u64,
     /// Slots retired because their resource died.
@@ -125,6 +149,8 @@ struct Slot {
     state: State,
     title_heap: u32,
     title_index: u32,
+    /// The slot holding the same descriptor for another access.
+    twin: u32,
     resource: u32,
     res_prev: u32,
     res_next: u32,
@@ -138,6 +164,7 @@ const EMPTY: Slot = Slot {
     state: State::Free,
     title_heap: NONE,
     title_index: NONE,
+    twin: NONE,
     resource: NONE,
     res_prev: NONE,
     res_next: NONE,
@@ -314,7 +341,7 @@ impl SlotBook {
         for at in 0..table.len() {
             let slot = table.get(at);
             if slot != NONE {
-                self.retire(slot);
+                self.retire_pair(slot);
             }
         }
         Ok(table)
@@ -327,9 +354,12 @@ impl SlotBook {
         (to_usize(index) < table.len()).then(|| table.get(to_usize(index)))
     }
 
-    /// Finds entry `index` of `heap` holding `words`, touching it for a
-    /// use by the submission with fence value `use_at`. An entry that
-    /// holds other words was rewritten by the title: its slot retires.
+    /// Finds entry `index` of `heap` holding `words`, or its twin holding
+    /// them (the entry then names the twin), touching it for a use by the
+    /// submission with fence value `use_at`. An entry that holds the same
+    /// descriptor for another access is a miss that keeps it, for
+    /// [`SlotBook::commit`] to pair; one that holds other words was
+    /// rewritten by the title: it and its twin retire.
     pub(crate) fn lookup(
         &mut self,
         heap: TitleHeapId,
@@ -337,14 +367,23 @@ impl SlotBook {
         words: &ViewWords,
         use_at: u64,
     ) -> Result<Lookup> {
-        let slot = self.entry(heap, index)?;
+        let mut slot = self.entry(heap, index)?;
         if slot == NONE {
             return Ok(Lookup::Miss);
         }
-        if self.slots[to_usize(slot)].words != *words {
-            self.counts.stale += 1;
-            self.retire(slot);
-            return Ok(Lookup::Miss);
+        let held = self.slots[to_usize(slot)];
+        if held.words != *words {
+            if held.twin != NONE && self.slots[to_usize(held.twin)].words == *words {
+                self.set_entry(heap, index, held.twin);
+                self.counts.swaps += 1;
+                slot = held.twin;
+            } else if same_descriptor(&held.words, words) {
+                return Ok(Lookup::Miss);
+            } else {
+                self.counts.stale += 1;
+                self.retire_pair(slot);
+                return Ok(Lookup::Miss);
+            }
         }
         self.touch(slot, use_at);
         self.counts.hits += 1;
@@ -403,9 +442,7 @@ impl SlotBook {
             check_bound("resource id", id.0, to_u32(self.resources.len()))?;
         }
         let entry = self.entry(heap, index)?;
-        if entry != NONE {
-            self.retire(entry);
-        }
+        let twin = self.make_room(entry, words);
         let s = &mut self.slots[to_usize(slot.0)];
         *s = Slot {
             words: *words,
@@ -415,6 +452,9 @@ impl SlotBook {
             last_use: use_at,
             ..EMPTY
         };
+        if twin != NONE {
+            self.pair(slot.0, twin);
+        }
         self.set_entry(heap, index, slot.0);
         if let Some(id) = resource {
             self.link_resource(slot.0, id.0);
@@ -423,6 +463,59 @@ impl SlotBook {
         self.counts.live += 1;
         self.counts.misses += 1;
         Ok(())
+    }
+
+    /// Clears the way for a slot of `words` at an entry naming `entry`:
+    /// returns the slot that stays as its twin (`NONE` for none), and
+    /// retires the rest. The same descriptor for another access stays (its
+    /// own twin, a third access, retires); a slot of the same words, made
+    /// meanwhile by another thread, retires and its twin stays; other words
+    /// retire with their twin.
+    fn make_room(&mut self, entry: u32, words: &ViewWords) -> u32 {
+        if entry == NONE {
+            return NONE;
+        }
+        let held = self.slots[to_usize(entry)];
+        if held.words == *words {
+            self.retire(entry);
+            held.twin
+        } else if same_descriptor(&held.words, words) {
+            if held.twin != NONE {
+                self.retire(held.twin);
+            }
+            entry
+        } else {
+            self.retire_pair(entry);
+            NONE
+        }
+    }
+
+    /// Makes `a` and `b`, neither with a twin, each other's twin.
+    fn pair(&mut self, a: u32, b: u32) {
+        debug_assert!(self.slots[to_usize(a)].twin == NONE && self.slots[to_usize(b)].twin == NONE);
+        self.slots[to_usize(a)].twin = b;
+        self.slots[to_usize(b)].twin = a;
+        self.counts.twins += 1;
+    }
+
+    /// Parts `slot` from its twin; the twin, or `NONE`.
+    fn unpair(&mut self, slot: u32) -> u32 {
+        let twin = self.slots[to_usize(slot)].twin;
+        if twin != NONE {
+            self.slots[to_usize(slot)].twin = NONE;
+            self.slots[to_usize(twin)].twin = NONE;
+            self.counts.twins -= 1;
+        }
+        twin
+    }
+
+    /// Retires `slot` and its twin.
+    fn retire_pair(&mut self, slot: u32) {
+        let twin = self.slots[to_usize(slot)].twin;
+        self.retire(slot);
+        if twin != NONE {
+            self.retire(twin);
+        }
     }
 
     /// Retires every slot that views `resource`.
@@ -490,16 +583,18 @@ impl SlotBook {
         push_back(&mut self.slots, &mut self.live, slot);
     }
 
-    /// Takes a live slot out of its title entry, its resource's list and
-    /// the use list; it is then on no list.
+    /// Takes a live slot out of its title entry (which then names its
+    /// twin, if it has one), its resource's list and the use list; it is
+    /// then on no list and has no twin.
     fn unlink_entry(&mut self, slot: u32) {
         let s = self.slots[to_usize(slot)];
         debug_assert_eq!(s.state, State::Live);
+        let twin = self.unpair(slot);
         if let Some(Some(table)) = self.titles.get_mut(to_usize(s.title_heap))
             && to_usize(s.title_index) < table.len()
             && table.get(to_usize(s.title_index)) == slot
         {
-            table.set(to_usize(s.title_index), NONE);
+            table.set(to_usize(s.title_index), twin);
         }
         self.unlink_resource(slot);
         unlink(&mut self.slots, &mut self.live, slot);
@@ -600,8 +695,29 @@ impl SlotBook {
             .flatten()
             .map(|t| (0..t.len()).filter(|&i| t.get(i) != NONE).count())
             .sum();
-        assert_eq!(named, to_usize(self.counts.live));
+        assert_eq!(
+            named + to_usize(self.counts.twins),
+            to_usize(self.counts.live)
+        );
+        let paired = self.slots.iter().filter(|s| s.twin != NONE).count();
+        assert_eq!(paired, 2 * to_usize(self.counts.twins));
+        for (at, s) in self.slots.iter().enumerate() {
+            if s.twin != NONE {
+                assert_eq!(
+                    self.slots[to_usize(s.twin)].twin,
+                    to_u32(at),
+                    "twins name each other"
+                );
+                assert_eq!(s.state, State::Live);
+            }
+        }
     }
+}
+
+/// Whether keys `a` and `b` are one descriptor for two accesses: equal but
+/// for the access bits of word 7, and not equal.
+fn same_descriptor(a: &ViewWords, b: &ViewWords) -> bool {
+    a[..7] == b[..7] && a[7] != b[7] && (a[7] ^ b[7]) & !ACCESS_BITS == 0
 }
 
 /// Appends `slot` to `list`.

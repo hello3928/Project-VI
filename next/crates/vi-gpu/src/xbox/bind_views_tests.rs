@@ -1,7 +1,8 @@
 //! What version 3 of the binding contract added, bound end to end on the
 //! real GPU (WARP when there is none): fixed samplers read from the
-//! fixed-sampler table, and typed buffer views read and written in their
-//! formats. The programs are HLSL of our own
+//! fixed-sampler table, typed buffer views read and written in their
+//! formats, and one title descriptor read by one program and written by
+//! another with both host views kept. The programs are HLSL of our own
 //! (`crate::xbox::test_programs`) and every descriptor is made by the
 //! title's own calls here; the tests skip without DXC (or a device).
 
@@ -9,12 +10,14 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::GUID;
 
 use super::tests::{compute_pipeline, ready, view_heap};
+use crate::descriptor::CacheKind;
 use crate::xbox::device::gpu_of;
 use crate::xbox::layout::ResourceDesc;
 use crate::xbox::object::{Hresult, S_OK, This};
 use crate::xbox::resource::tests::{committed_buffer, title_bytes, wait_fence};
 use crate::xbox::test_programs::{
-    FIXED_SAMPLER_PROGRAM, FIXED_SAMPLES, SAMPLED_SIZE, TYPED_WRITE_PROGRAM, installed,
+    FIXED_SAMPLER_PROGRAM, FIXED_SAMPLES, SAMPLED_SIZE, TYPED_READ_PROGRAM, TYPED_WRITE_PROGRAM,
+    installed,
 };
 use crate::xbox::testing::{Status, device, iid, method, release, serial};
 
@@ -259,6 +262,55 @@ fn a_program_writing_a_typed_view_writes_its_format_and_the_cpu_reads_it_back() 
     assert_eq!(word(address(buffers[2]) + 16), 0, "nothing past the view");
     runner.release();
     for object in [pipeline, heap].into_iter().chain(buffers) {
+        release(object, 1);
+    }
+    release(device, 1);
+}
+
+#[test]
+fn a_descriptor_read_by_one_program_and_written_by_another_keeps_both_views() {
+    let _serial = serial();
+    if !installed() {
+        return;
+    }
+    let Some(device) = device() else {
+        return;
+    };
+    // SAFETY: the live device the test holds.
+    let gpu = unsafe { gpu_of(device) };
+    let (heap, start, buffers) = typed_views(device);
+    let (reader, writer) = (
+        compute_pipeline(device, TYPED_READ_PROGRAM),
+        compute_pipeline(device, TYPED_WRITE_PROGRAM),
+    );
+    let mut runner = Runner::new(device);
+    let read_back = |runner: &mut Runner| {
+        title_bytes(address(buffers[1]), 16).fill(0);
+        runner.dispatch(heap, reader, start, 1);
+        for i in 0..4u32 {
+            let at = address(buffers[1]) + u64::from(i) * 4;
+            assert_eq!(word(at), source(i)[1].to_bits(), "element {i} read typed");
+        }
+    };
+    read_back(&mut runner);
+    runner.dispatch(heap, writer, start, 1);
+    assert_eq!(title_bytes(address(buffers[2]), 1), [1], "written");
+    let made = gpu.cache(CacheKind::Views).counts();
+    assert!(
+        made.twins >= 1,
+        "the source's read and written views are twins"
+    );
+    read_back(&mut runner);
+    let after = gpu.cache(CacheKind::Views).counts();
+    assert_eq!(after.misses, made.misses, "nothing made again");
+    assert_eq!(
+        after.swaps,
+        made.swaps + 1,
+        "the entry names the read view again"
+    );
+    assert_eq!(after.twins, made.twins);
+    runner.release();
+    for object in [reader, writer, heap].into_iter().chain(buffers) {
         release(object, 1);
     }
     release(device, 1);

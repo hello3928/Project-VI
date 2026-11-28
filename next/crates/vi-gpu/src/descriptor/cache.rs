@@ -44,7 +44,8 @@ use crate::descriptor::decode::{
 };
 use crate::descriptor::host::sampler_desc;
 use crate::descriptor::slots::{
-    HostSlot, Lookup, MAX_TITLE_HEAPS, ResourceId, SlotBook, SlotCounts, TableMemory, TitleHeapId,
+    ACCESS_BITS, HostSlot, Lookup, MAX_TITLE_HEAPS, ResourceId, SlotBook, SlotCounts, TableMemory,
+    TitleHeapId,
 };
 use crate::device::HostDevice;
 use crate::error::{GpuError, Result};
@@ -597,21 +598,22 @@ impl Access {
         matches!(self, Self::TypedRead | Self::TypedWrite)
     }
 
-    /// The bits of word 7 its key flips, of the top two.
+    /// The bits of word 7 its key flips, of the book's [`ACCESS_BITS`].
     fn key_bits(self) -> u32 {
-        match self {
-            Self::Read => 0,
-            Self::Write => 1 << 31,
-            Self::TypedRead => 1 << 30,
-            Self::TypedWrite => 3 << 30,
-        }
+        ACCESS_BITS
+            & match self {
+                Self::Read => 0,
+                Self::Write => 1 << 31,
+                Self::TypedRead => 1 << 30,
+                Self::TypedWrite => 3 << 30,
+            }
     }
 }
 
 /// A view's words as the book keys them: word 7's two top bits flipped
 /// by the access ([`Access::key_bits`]), so a slot made for one access is
-/// never taken for another. A descriptor used by turns with two accesses
-/// is remade each time.
+/// never taken for another; the book keeps the two slots of one
+/// descriptor's two accesses as twins (`crate::descriptor::slots`).
 fn view_key(words: &ViewWords, access: Access) -> ViewWords {
     let mut key = *words;
     key[7] ^= access.key_bits();
