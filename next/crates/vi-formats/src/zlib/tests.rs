@@ -387,7 +387,7 @@ fn inflate_throughput() {
             f(&mut out);
             best = best.min(started.elapsed().as_secs_f64());
         }
-        data.len() as f64 / best / 1e6
+        f64::from(u32::try_from(data.len()).unwrap()) / best / 1e6
     };
     let ours = rate(&mut |out| {
         inflate_zlib(&stream, out).unwrap();

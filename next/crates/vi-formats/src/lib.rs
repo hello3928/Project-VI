@@ -10,6 +10,7 @@
 //! - [`copy`]: the CPU reference detiler and tiler.
 //! - [`bcpack`]: the `BCPack` decoder for block-compressed textures.
 //! - [`zlib`]: zlib and DEFLATE decoding, as `DirectStorage` inflates.
+//! - [`xma`]: the XMA2 audio frame decoder.
 
 #![forbid(unsafe_code)]
 
@@ -18,6 +19,7 @@ pub mod copy;
 pub mod desc;
 pub mod layout;
 pub mod swizzle;
+pub mod xma;
 pub mod zlib;
 
 pub use copy::{LinearPitch, Subresource};
