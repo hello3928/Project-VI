@@ -12,8 +12,11 @@ use super::tests::{
     DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, compile, compute, ds, lanes_program, ok,
     vop1_dpp,
 };
-use super::{HostWave, Options};
+use super::{HostWave, Options, Signatures, translate};
 use crate::asm::{self, Asm, EXEC, LITERAL, VCC, int, op, v};
+use crate::container::{
+    HwStage, NativeProgram, PsInput, SignatureElement, StageIo, Usage, VsOutput,
+};
 use crate::isa::WaveSize;
 
 const LANES: usize = 64;
@@ -544,6 +547,239 @@ fn exec_masked_flow_matches_the_console_on_the_gpu() {
         &bits,
         |a, _, _, _| Some(32 - a.leading_zeros()),
         split,
+    );
+}
+
+/// The bit-length loop, also left when v5 reaches 8: two exit blocks
+/// (`end_long` and `end`), each taken when the last lanes leave by it.
+fn two_exit_loop() -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B64, 6, EXEC))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(0)))
+        .label("loop")
+        .w(asm::vopc(0xc5, int(0), 2))
+        .w(asm::sop2(op::S_AND_B64, EXEC, EXEC, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::vop2(0x25, 5, int(1), 5))
+        .w(asm::vop2(0x16, 2, int(1), 2))
+        .w(asm::vopc(op::V_CMP_EQ_U32, int(8), 5))
+        .w(asm::sop2(op::S_ANDN2_B64, EXEC, EXEC, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end_long")
+        .branch(0x02, "loop")
+        .label("end_long")
+        .w(asm::sop1(op::S_MOV_B32, 9, int(1)))
+        .branch(0x02, "end")
+        .label("end")
+        .w(asm::sop1(op::S_MOV_B64, EXEC, 6));
+    a.words()
+}
+
+#[test]
+fn a_loop_with_two_exit_blocks_matches_the_console_on_the_gpu() {
+    let words = two_exit_loop();
+    let p = compute(lanes_program(&words), WaveSize::Wave64, 64, 0);
+    let t = ok(&p, Options::default());
+    assert!(t.source.contains("ex0 = 1u;"), "{}", t.source);
+    let bits = [ints(61), ints(62), ints(63)];
+    check(
+        "two-exit loop",
+        &words,
+        WaveSize::Wave64,
+        &bits,
+        |a, _, _, _| Some((32 - a.leading_zeros()).min(8)),
+        Options::default(),
+    );
+}
+
+/// A vertex program exporting the position and parameters to output
+/// rows `rows` (params 0, 1, ...), all from v1-v4.
+fn exporting_vertex_program(rows: &[u8]) -> NativeProgram {
+    let mut a = Asm::new();
+    for k in 1..=4 {
+        a.w(asm::vop1(op::V_MOV_B32, k, int(0)));
+    }
+    let regs = 1 | 2 << 8 | 3 << 16 | 4 << 24;
+    a.i(&[0x3E << 26 | 1 << 11 | 12 << 4 | 0xF, regs]);
+    for p in 0..rows.len() {
+        let target = 32 + u32::try_from(p).unwrap_or(0);
+        a.i(&[0x3E << 26 | target << 4 | 0xF, regs]);
+    }
+    a.end();
+    let outputs = rows
+        .iter()
+        .enumerate()
+        .map(|(p, &row)| VsOutput {
+            usage: Usage::Generic,
+            row,
+            param: u8::try_from(p).unwrap_or(0),
+            fp16: false,
+            pack2: false,
+        })
+        .collect();
+    NativeProgram {
+        stage: HwStage::Vs,
+        wave: WaveSize::Wave64,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: Vec::new(),
+        resources: Vec::new(),
+        io: StageIo::Vs {
+            inputs: Vec::new(),
+            outputs,
+        },
+    }
+}
+
+/// A pixel program reading channels x and y of input rows `rows` flat
+/// (`v_interp_mov_f32`, one attribute each) and exporting them to MRT 0.
+fn reading_pixel_program(rows: &[u8]) -> NativeProgram {
+    let mut a = Asm::new();
+    for (k, _) in rows.iter().enumerate().take(2) {
+        let k = u32::try_from(k).unwrap_or(0);
+        for chan in 0..2 {
+            let dst = 4 + 2 * k + chan;
+            a.w(0x32 << 26 | dst << 18 | 2 << 16 | k << 10 | chan << 8 | 2);
+        }
+    }
+    a.i(&asm::exp_mrt0(4)).end();
+    let inputs = rows
+        .iter()
+        .enumerate()
+        .map(|(attr, &row)| PsInput {
+            usage: Usage::Generic,
+            row,
+            mask: 3,
+            attr: u8::try_from(attr).unwrap_or(0),
+            flat: true,
+            fp16: false,
+            pack2: false,
+            row2: 0,
+        })
+        .collect();
+    NativeProgram {
+        stage: HwStage::Ps,
+        wave: WaveSize::Wave64,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: Vec::new(),
+        resources: Vec::new(),
+        io: StageIo::Ps {
+            inputs,
+            input_addr: 2,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn a_pixel_program_reading_some_of_the_vertex_programs_parameters_links() {
+    let Some(host) = host() else {
+        eprintln!("no GPU host; skipped");
+        return;
+    };
+    let vs = ok(&exporting_vertex_program(&[0, 2, 5]), Options::default());
+    let target = SignatureElement {
+        name: "SV_Target".into(),
+        index: 0,
+        system_value: 64,
+        component_type: 3,
+        register: 0,
+        mask: 0xF,
+        rw_mask: 0xF,
+        stream: 0,
+        min_precision: 0,
+    };
+    let outputs = [target];
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    let ps = translate(&reading_pixel_program(&[2, 5]), sigs, &Options::default())
+        .expect("the pixel program translates");
+    let (Some(vs_dxil), Some(ps_dxil)) = (compile(&vs), compile(&ps)) else {
+        eprintln!("no DXC; skipped");
+        return;
+    };
+    let h = host
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let made = h.graphics_pipeline(&vs_dxil, &ps_dxil);
+    assert!(made.is_ok(), "{made:?}\n{}\n{}", vs.source, ps.source);
+}
+
+#[test]
+fn the_first_lane_of_a_mask_in_its_own_register_matches_the_console_on_the_gpu() {
+    fn first(i: usize) -> u32 {
+        let wave = i & !31;
+        let less = |l: usize| f(floats()[l]) < f(floats()[LANES - 1 - l]);
+        (0..32)
+            .find(|&k| less(wave + k))
+            .map_or(u32::MAX, |k| u32::try_from(k).unwrap_or(0))
+    }
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    // v_cmp_lt_f32 vcc, v2, v3; s_mov_b32 s8, vcc_lo; s_ff1_i32_b32 s8,
+    // s8; v_mov_b32 v5, s8: the op reads the mask it overwrites.
+    valu(
+        "s_ff1_i32_b32 in place",
+        &[
+            asm::vopc(op::V_CMP_LT_F32, v(2), 3),
+            asm::sop1(op::S_MOV_B32, 8, VCC),
+            asm::sop1(0x13, 8, 8),
+            asm::vop1(op::V_MOV_B32, 5, 8),
+        ],
+        &[fa, fb, ints(81)],
+        |_, _, _, i| Some(first(i)),
+    );
+}
+
+#[test]
+fn wave_values_across_the_halves_of_a_split_wave_match_the_console_on_the_gpu() {
+    fn less(i: usize) -> bool {
+        f(floats()[i]) < f(floats()[LANES - 1 - i])
+    }
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    let ins = || [fa.clone(), fb.clone(), ints(71)];
+    // v_cmp_lt_f32 vcc, v2, v3; v_mov_b32 v5, vcc_hi: the upper lanes'
+    // ballot, in every lane.
+    check(
+        "ballot high dword",
+        &[
+            asm::vopc(op::V_CMP_LT_F32, v(2), 3),
+            asm::vop1(op::V_MOV_B32, 5, VCC + 1),
+        ],
+        WaveSize::Wave64,
+        &ins(),
+        |_, _, _, _| {
+            Some(
+                (32..LANES)
+                    .filter(|&l| less(l))
+                    .map(|l| 1u32 << (l - 32))
+                    .sum(),
+            )
+        },
+        Options::default(),
+    );
+    // EXEC = lanes 36-39; v_readfirstlane_b32 s8, v2; EXEC = all;
+    // v_mov_b32 v5, s8: lane 36's a, in every lane.
+    let mut a = Asm::new();
+    // s_bfm_b64 s[10:11], 4, 36: four lanes from 36.
+    a.w(asm::sop2(0x25, 10, int(4), int(36)))
+        .w(asm::sop1(op::S_MOV_B64, EXEC, 10))
+        .w(asm::vop1(op::V_READFIRSTLANE_B32, 8, v(2)))
+        .w(asm::sop1(op::S_MOV_B64, EXEC, int(-1)))
+        .w(asm::vop1(op::V_MOV_B32, 5, 8));
+    check(
+        "first lane in the upper half",
+        &a.words(),
+        WaveSize::Wave64,
+        &ins(),
+        |_, _, _, _| Some(floats()[36]),
+        Options::default(),
     );
 }
 

@@ -4,12 +4,12 @@
 
 use super::{
     HostConstant, HostWave, Interface, Options, Refusal, Signatures, Stage, Translation,
-    UserSource, translate,
+    UserSource, ViewKind, translate,
 };
 use crate::asm::{self, Asm, EXEC, NULL, VCC, int, op, v};
 use crate::container::{
-    ComputeIo, HwStage, NativeProgram, PsInput, RootKind, RootParam, SignatureElement, StageIo,
-    Usage, VsOutput,
+    ComputeIo, HwStage, MeshIo, NativeProgram, PsInput, RootKind, RootParam, SignatureElement,
+    StageIo, Usage, VsOutput,
 };
 use crate::isa::WaveSize;
 
@@ -218,14 +218,26 @@ fn an_exec_mask_if_else_becomes_lane_branches() {
 }
 
 #[test]
-fn a_ballot_across_halves_is_refused_unless_approximated() {
+fn a_ballot_across_halves_goes_through_group_shared_memory() {
     // v_mov_b32 v5, vcc_lo after a compare: the low dword of a ballot.
     let body = [
         asm::vopc(op::V_CMP_LT_F32, v(2), 3),
         asm::vop1(op::V_MOV_B32, 5, VCC),
     ];
     let p = compute(lanes_program(&body), WaveSize::Wave64, 64, 0);
-    let r = translate(&p, Signatures::default(), &Options::default());
+    let t = ok(&p, Options::default());
+    assert!(t.source.contains("vi_share("), "{}", t.source);
+    compile(&t);
+    // Inside a lane branch not every thread reaches the exchange.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_GT_F32, v(2), 4))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 6, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .i(&body)
+        .label("end")
+        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 6));
+    let branchy = compute(lanes_program(&a.words()), WaveSize::Wave64, 64, 0);
+    let r = translate(&branchy, Signatures::default(), &Options::default());
     assert!(matches!(r, Err(Refusal::CrossHalf(_))), "{r:?}");
     let approx = Options {
         approximate_halves: true,
@@ -429,4 +441,277 @@ fn refusals_are_typed() {
     let r = translate(&p, Signatures::default(), &Options::default());
     assert_eq!(r.map(|_| ()), Err(Refusal::Entry(crate::ir::Reg::vgpr(9))));
     let _ = NULL;
+}
+
+/// `exp <target>` of the VGPRs from `first`, channels `en`.
+fn exp(target: u32, en: u32, first: u32) -> [u32; 2] {
+    [
+        0x3E << 26 | 1 << 12 | target << 4 | en,
+        first | (first + 1) << 8 | (first + 2) << 16 | (first + 3) << 24,
+    ]
+}
+
+/// A mesh program of 64 lanes that allocates 64 vertices and triangles,
+/// sets v1-v4 to 1, 2, 3, 4 and runs `body`.
+pub(super) fn mesh(body: &[u32], clip_cntl: u32) -> NativeProgram {
+    const S_SENDMSG: u32 = 0x10;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 124, asm::LITERAL))
+        .w(64 | 64 << 12)
+        .w(asm::sopp(S_SENDMSG, 9));
+    for k in 1..=4 {
+        a.w(asm::vop1(
+            op::V_MOV_B32,
+            k,
+            int(i32::try_from(k).unwrap_or(0)),
+        ));
+    }
+    a.i(body).end();
+    mesh_of(a.words(), clip_cntl)
+}
+
+/// The mesh program `code`: 64 lanes, 64 vertices and triangles.
+fn mesh_of(code: Vec<u32>, clip_cntl: u32) -> NativeProgram {
+    NativeProgram {
+        stage: HwStage::Ms,
+        wave: WaveSize::Wave64,
+        code,
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: Vec::new(),
+        resources: Vec::new(),
+        io: StageIo::Ms(MeshIo {
+            outputs: Vec::new(),
+            clip_cntl,
+            threads: 64,
+            max_vertices: 64,
+            max_primitives: 64,
+            topology: 2,
+        }),
+    }
+}
+
+#[test]
+fn mesh_output_counts_dominate_the_exports_wherever_the_request_is_sent() {
+    // The allocation sent only by wave 0 (s3 bits 24-27, after a scalar
+    // branch), then pos0 and a primitive from every lane.
+    const S_SENDMSG: u32 = 0x10;
+    const S_BFE_U32: u32 = 0x27;
+    let mut a = Asm::new();
+    a.w(asm::sop2(S_BFE_U32, 8, 3, asm::LITERAL))
+        .w(0x18 | 4 << 16)
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(0)))
+        .branch(op::S_CBRANCH_SCC1, "exports")
+        .w(asm::sop1(op::S_MOV_B32, 124, asm::LITERAL))
+        .w(64 | 64 << 12)
+        .w(asm::sopp(S_SENDMSG, 9))
+        .label("exports");
+    for k in 1..=4 {
+        a.w(asm::vop1(op::V_MOV_B32, k, int(0)));
+    }
+    a.i(&exp(12, 0xF, 1)).i(&exp(20, 1, 1)).end();
+    let t = ok(&mesh_of(a.words(), 0), Options::default());
+    let counts = t.source.find("SetMeshOutputCounts(64u, 64u);");
+    let first_branch = t.source.find("[branch] if");
+    assert!(counts.is_some() && counts < first_branch, "{}", t.source);
+    compile(&t);
+}
+
+#[test]
+fn mesh_clip_and_cull_distances_follow_the_clip_control_register() {
+    // Distances 0-2 clip, 3 culls: pos1 is the first distance vector.
+    let mut body = Vec::new();
+    body.extend(exp(12, 0xF, 1));
+    body.extend(exp(13, 0xF, 1));
+    body.extend(exp(20, 1, 1));
+    let p = mesh(&body, 0x0040_0807);
+    let t = ok(&p, Options::default());
+    assert!(
+        t.source.contains("float3 clip0 : SV_ClipDistance0;"),
+        "{}",
+        t.source
+    );
+    assert!(
+        t.source.contains("float4 cull0 : SV_CullDistance0;"),
+        "{}",
+        t.source
+    );
+    assert!(t.source.contains("vi_verts[vi_gi].cull0.x = 0.0f;"));
+    compile(&t);
+    // The misc vector (pos1 here) may carry only the point size.
+    let mut body = Vec::new();
+    body.extend(exp(12, 0xF, 1));
+    body.extend(exp(13, 0x4, 1));
+    let r = translate(
+        &mesh(&body, 1 << 21),
+        Signatures::default(),
+        &Options::default(),
+    );
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::Output("an edge flag, layer or viewport export"))
+    );
+}
+
+/// Translates the pixel program `code` (barycentrics in v0-v1, a view
+/// table at user data 0, a float render target 0).
+fn table_pixel(code: Vec<u32>) -> Translation {
+    let p = NativeProgram {
+        stage: HwStage::Ps,
+        wave: WaveSize::Wave32,
+        code,
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: vec![RootParam {
+            kind: RootKind::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        resources: Vec::new(),
+        io: StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 2,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+    };
+    let outputs = [signature("SV_Target", 0, 64, 3)];
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    translate(&p, sigs, &Options::default()).expect("translates")
+}
+
+#[test]
+fn a_gather_writes_four_texels_whatever_channel_it_picks() {
+    // image_gather4_lz v[4:7], v[0:1], s[8:15], s[16:19] dmask:0x2 (green)
+    // with a fixed sampler; exp mrt0 v4-v7.
+    let mut gather = asm::mimg(0x47, 4, 0, 8, 16);
+    gather[0] = gather[0] & !(0xF << 8) | 0x2 << 8;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20));
+    for s in 16..20 {
+        a.w(asm::sop1(op::S_MOV_B32, s, int(0)));
+    }
+    a.i(&gather).i(&asm::exp_mrt0(4)).end();
+    let t = table_pixel(a.words());
+    assert!(t.source.contains("GatherGreen"), "{}", t.source);
+    compile(&t);
+}
+
+#[test]
+fn sixteen_bit_addresses_unpack_and_residency_reads_as_resident() {
+    // image_sample v[4:8], v0, s[8:15], s[16:19] a16 tfe: (u, v) as two
+    // halves of v0, the residency code in v8; exp mrt0 v5-v8.
+    let mut sample = asm::mimg(op::IMAGE_SAMPLE, 4, 0, 8, 16);
+    sample[0] |= 1 << 16;
+    sample[1] |= 1 << 30;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20));
+    for s in 16..20 {
+        a.w(asm::sop1(op::S_MOV_B32, s, int(0)));
+    }
+    a.i(&sample).i(&asm::exp_mrt0(5)).end();
+    let t = table_pixel(a.words());
+    assert!(t.source.contains("f16tof32(x"), "{}", t.source);
+    compile(&t);
+    // image_load v[4:7], v0, s[8:15] a16: integer halves, sign extended.
+    let mut load = asm::mimg(0x00, 4, 0, 8, 16);
+    load[1] |= 1 << 30;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20))
+        .i(&load)
+        .i(&asm::exp_mrt0(4))
+        .end();
+    let t = table_pixel(a.words());
+    assert!(t.source.contains(" << 16) >> 16)"), "{}", t.source);
+    compile(&t);
+}
+
+#[test]
+fn a_typed_store_writes_through_a_writable_typed_view() {
+    // buffer_load_format_x v4, v0, s[8:11] offen; v_mov_b32 v5-v7, 1-3;
+    // buffer_store_format_xyzw v[4:7], v0, s[8:11] offen: one typed view,
+    // read and written, so read as an unordered access view too.
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 8, 0, 0x20))
+        .i(&asm::mubuf(0x00, 4, 0, 8, NULL));
+    for k in 5..8 {
+        a.w(asm::vop1(
+            op::V_MOV_B32,
+            k,
+            int(i32::try_from(k).unwrap_or(0)),
+        ));
+    }
+    a.i(&asm::mubuf(0x07, 4, 0, 8, NULL)).end();
+    let t = table_pixel(a.words());
+    assert!(t.source.contains("vi_typed_store("), "{}", t.source);
+    assert!(t.source.contains("RWBuffer<float4> b"));
+    let typed: Vec<_> = t
+        .interface
+        .views
+        .iter()
+        .filter(|v| v.kind == ViewKind::Typed)
+        .collect();
+    assert!(
+        !typed.is_empty() && typed.iter().all(|v| v.writes),
+        "{typed:?}"
+    );
+    compile(&t);
+}
+
+#[test]
+fn fixed_samplers_past_the_host_constants_come_from_the_sampler_table() {
+    // A texture from the table at user data 0, sampled at (v0, v1) with
+    // six samplers the code fixes (s[16:19] = k, 0, 0, 0).
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20));
+    for k in 0..6 {
+        a.w(asm::sop1(op::S_MOV_B32, 16, int(k + 1)))
+            .w(asm::sop1(op::S_MOV_B32, 17, int(0)))
+            .w(asm::sop1(op::S_MOV_B32, 18, int(0)))
+            .w(asm::sop1(op::S_MOV_B32, 19, int(0)))
+            .i(&asm::mimg(op::IMAGE_SAMPLE, 4, 0, 8, 16));
+    }
+    a.i(&asm::exp_mrt0(4)).end();
+    let t = table_pixel(a.words());
+    let in_constants = t
+        .interface
+        .host_constants
+        .iter()
+        .filter(|(_, c)| matches!(c, HostConstant::ImmediateSampler(_)))
+        .count();
+    assert_eq!(in_constants, 4);
+    assert_eq!(t.interface.fixed_samplers, vec![[5, 0, 0, 0], [6, 0, 0, 0]]);
+    assert!(t.source.contains("vi_fixed_samplers[1]"), "{}", t.source);
+    compile(&t);
+}
+
+#[test]
+fn an_unset_vgpr_that_lanes_only_keep_reads_as_zero() {
+    // v_cmpx_eq_u32 0, v2; v_mov_b32 v9, v2; v_mov_b32 v5, v9: the lanes
+    // outside EXEC keep v9's entry value, which nothing then reads.
+    let p = compute(
+        lanes_program(&[
+            asm::vopc(op::V_CMPX_EQ_U32, int(0), 2),
+            asm::vop1(op::V_MOV_B32, 9, v(2)),
+            asm::vop1(op::V_MOV_B32, 5, v(9)),
+        ]),
+        WaveSize::Wave32,
+        32,
+        0,
+    );
+    let t = ok(&p, Options::default());
+    compile(&t);
 }

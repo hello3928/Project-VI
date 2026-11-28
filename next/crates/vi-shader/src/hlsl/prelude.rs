@@ -14,6 +14,7 @@ StructuredBuffer<uint> vi_view_slots : register(t0, space1);
 StructuredBuffer<uint> vi_sampler_slots : register(t1, space1);
 StructuredBuffer<uint2> vi_pages : register(t2, space1);
 StructuredBuffer<uint> vi_view_strides : register(t3, space1);
+StructuredBuffer<uint> vi_fixed_samplers : register(t4, space1);
 static uint vi_lane;
 uint vi_ud(uint d) { return vi_user[d >> 2][d & 3u]; }
 uint vi_hc(uint d) { return vi_host[d >> 2][d & 3u]; }
@@ -170,12 +171,6 @@ uint vi_view_atomic(uint op, uint i, uint a, uint v, uint c) {
   RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)];
   return vi_atomic_raw(b, op, a & ~3u, v, c);
 }
-float4 vi_typed_load(uint i, uint e) {
-  uint s = vi_view_slots[i];
-  if (s == 0xFFFFFFFFu) return 0.0f;
-  Buffer<float4> b = ResourceDescriptorHeap[NonUniformResourceIndex(s)];
-  return b.Load(e);
-}
 uint2 vi_page(uint lo, uint hi) {
   uint blo = vi_hc(0); uint bhi = vi_hc(1);
   uint dlo = lo - blo; uint dhi = hi - bhi - (lo < blo ? 1u : 0u);
@@ -274,6 +269,55 @@ uint4 vi_swizzle(uint4 r, uint word3, uint fmt) {
 }
 ";
 
+/// The exchange of wave-wide values through group-shared memory, for a
+/// console wave that runs as several host waves: every lane stores its
+/// value in `vi_wx` (by its index in the group) and sets its bit of the
+/// console wave's lane mask in `vi_wb` where `g` holds. Three barriers
+/// keep each use apart: the previous readers are done before the stores,
+/// the mask is cleared before the bits are set, and all of it is written
+/// before anyone reads. It is written for any host wave size.
+fn wave_share(waves: u32) -> Vec<String> {
+    vec![
+        format!("groupshared uint vi_wx[{}];", 64 * waves),
+        format!("groupshared uint vi_wb[{}];", 2 * waves),
+        "static uint vi_gidx;".into(),
+        "uint vi_wave_base() { return vi_gidx & ~63u; }".into(),
+        "uint2 vi_share(uint v, bool g) {".into(),
+        "  uint w = (vi_gidx >> 6) * 2u;".into(),
+        "  GroupMemoryBarrierWithGroupSync();".into(),
+        "  if (vi_lane == 0u) { vi_wb[w] = 0u; vi_wb[w + 1u] = 0u; }".into(),
+        "  vi_wx[vi_gidx] = v;".into(),
+        "  GroupMemoryBarrierWithGroupSync();".into(),
+        "  if (g) InterlockedOr(vi_wb[w + (vi_lane >> 5)], 1u << (vi_lane & 31u));".into(),
+        "  GroupMemoryBarrierWithGroupSync();".into(),
+        "  return uint2(vi_wb[w], vi_wb[w + 1u]);".into(),
+        "}".into(),
+        "uint vi_first64(uint2 m) { return m.x != 0u ? firstbitlow(m.x) : (m.y != 0u ? 32u + firstbitlow(m.y) : 0u); }".into(),
+        "bool vi_bit2(uint2 m, uint l) { return (((l < 32u ? m.x : m.y) >> (l & 31u)) & 1u) != 0u; }".into(),
+    ]
+}
+
+/// Typed buffer views: `Buffer<float4>`, or `RWBuffer<float4>` in a
+/// program that writes one (every typed view it reads is then an
+/// unordered access view too, as its `Interface` says).
+fn typed_views(written: bool) -> Vec<String> {
+    let ty = if written { "RWBuffer" } else { "Buffer" };
+    vec![
+        "float4 vi_typed_load(uint i, uint e) {".into(),
+        "  uint s = vi_view_slots[i];".into(),
+        "  if (s == 0xFFFFFFFFu) return 0.0f;".into(),
+        format!("  {ty}<float4> b = ResourceDescriptorHeap[NonUniformResourceIndex(s)];"),
+        "  return b.Load(e);".into(),
+        "}".into(),
+        "void vi_typed_store(uint i, uint e, float4 v) {".into(),
+        "  uint s = vi_view_slots[i];".into(),
+        "  if (s == 0xFFFFFFFFu) return;".into(),
+        "  RWBuffer<float4> b = ResourceDescriptorHeap[NonUniformResourceIndex(s)];".into(),
+        "  b[e] = v;".into(),
+        "}".into(),
+    ]
+}
+
 /// The source lines the program starts with.
 pub(super) fn lines(cx: &Cx<'_>) -> Vec<String> {
     let mut out: Vec<String> = COMMON.lines().map(str::to_owned).collect();
@@ -289,6 +333,10 @@ pub(super) fn lines(cx: &Cx<'_>) -> Vec<String> {
             cx.p.code.len()
         ));
     }
+    if cx.wave_share {
+        out.extend(wave_share(super::lanes::console_waves(cx)));
+    }
+    out.extend(typed_views(super::emit::writes_typed_views(&cx.iface)));
     if cx.lds_used {
         let n = cx.st.lds_dwords.max(1);
         out.push(format!("groupshared uint vi_lds[{n}];"));

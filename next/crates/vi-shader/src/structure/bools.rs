@@ -111,16 +111,69 @@ enum BinOp {
     Xor,
 }
 
+/// A multiply-rotate hash of the small integer keys of the node table
+/// and the caches: they are node and variable numbers, never chosen by a
+/// party that could make them collide on purpose, and hashing them with
+/// the standard library's keyed hash is most of the cost of an operation.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct WordHasher(u64);
+
+impl WordHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    fn add(&mut self, w: u64) {
+        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(Self::K);
+    }
+}
+
+impl std::hash::Hasher for WordHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.add(u64::from(b));
+        }
+    }
+
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    fn write_isize(&mut self, i: isize) {
+        self.add(i.cast_unsigned() as u64);
+    }
+}
+
+/// A map keyed by node and variable numbers.
+pub(crate) type WordMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<WordHasher>>;
+
 /// The diagrams of one program.
 #[derive(Debug, Clone)]
 pub struct Bools {
     /// Nodes 0 and 1 are the constants (their `var` is `u32::MAX`).
     nodes: Vec<Node>,
-    unique: HashMap<(u32, Bool, Bool), Bool>,
-    cache: HashMap<(BinOp, Bool, Bool), Bool>,
-    exists: HashMap<Bool, Bool>,
+    unique: WordMap<(u32, Bool, Bool), Bool>,
+    cache: WordMap<(BinOp, Bool, Bool), Bool>,
+    exists: WordMap<Bool, Bool>,
     atoms: Vec<Atom>,
     ids: HashMap<Atom, u32>,
+    /// The task and result stacks [`Bools::apply`] reuses.
+    tasks: Vec<Task>,
+    results: Vec<Bool>,
 }
 
 impl Default for Bools {
@@ -131,6 +184,7 @@ impl Default for Bools {
 
 const TERMINAL: u32 = u32::MAX;
 
+#[derive(Debug, Clone, Copy)]
 enum Task {
     Visit(Bool, Bool),
     Make(u32, Bool, Bool),
@@ -147,11 +201,13 @@ impl Bools {
         };
         Bools {
             nodes: vec![terminal(Bool::FALSE), terminal(Bool::TRUE)],
-            unique: HashMap::new(),
-            cache: HashMap::new(),
-            exists: HashMap::new(),
+            unique: WordMap::default(),
+            cache: WordMap::default(),
+            exists: WordMap::default(),
             atoms: Vec::new(),
             ids: HashMap::new(),
+            tasks: Vec::new(),
+            results: Vec::new(),
         }
     }
 
@@ -246,11 +302,29 @@ impl Bools {
     }
 
     fn apply(&mut self, op: BinOp, a: Bool, b: Bool) -> Result<Bool, TooComplex> {
+        if let Some(r) = Self::shortcut(op, a.min(b), a.max(b)) {
+            return Ok(r);
+        }
         if self.cache.len() >= MAX_CACHE {
             self.cache.clear();
         }
-        let mut tasks = vec![Task::Visit(a, b)];
-        let mut results: Vec<Bool> = Vec::new();
+        let mut tasks = std::mem::take(&mut self.tasks);
+        let mut results = std::mem::take(&mut self.results);
+        tasks.clear();
+        results.clear();
+        tasks.push(Task::Visit(a, b));
+        let r = self.apply_with(op, &mut tasks, &mut results);
+        self.tasks = tasks;
+        self.results = results;
+        r
+    }
+
+    fn apply_with(
+        &mut self,
+        op: BinOp,
+        tasks: &mut Vec<Task>,
+        results: &mut Vec<Bool>,
+    ) -> Result<Bool, TooComplex> {
         for _ in 0..MAX_STEPS {
             let Some(task) = tasks.pop() else {
                 return results.pop().ok_or(TooComplex);

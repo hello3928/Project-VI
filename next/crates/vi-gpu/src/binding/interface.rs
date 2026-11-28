@@ -44,6 +44,7 @@ pub fn empty(stage: ProgramStage, source_hash: u64) -> Interface {
         page_writes: false,
         view_strides: false,
         host_constants: Vec::new(),
+        fixed_samplers: Vec::new(),
         vertex_inputs: Vec::new(),
         parameters: Vec::new(),
         pixel_outputs: Vec::new(),
@@ -80,6 +81,11 @@ pub fn check(interface: &Interface) -> Option<&'static str> {
     };
     if interface.host_constants.iter().any(misplaced) {
         return Some("a host constant at a dword the host does not give it");
+    }
+    // The root signatures bind t0-t3, space1; not yet the fixed-sampler
+    // table at t4.
+    if !interface.fixed_samplers.is_empty() {
+        return Some("fixed samplers in the fixed-sampler table, not bound yet");
     }
     None
 }

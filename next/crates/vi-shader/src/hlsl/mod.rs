@@ -13,12 +13,15 @@
 //! `for (;;)` with `break` and `continue` ([`flow`]).
 //!
 //! Lanes: a 64-lane program on a 32-lane host runs as two 32-lane halves
-//! ([`Halves`]). Operations within a row, a quad or a half are exact;
-//! those that exchange across the halves are refused
-//! ([`Refusal::CrossHalf`]) unless [`Options::approximate_halves`] lets
-//! each half act as if the other were inactive. Graphics stages, and
-//! groups of at most 32 threads, use one half only, which the console
-//! itself can run (a wave with half its lanes), so they are exact.
+//! ([`Halves`]), and a 64-lane mesh program on any host (it cannot choose
+//! its wave size). Operations within a row, a quad or a half are exact;
+//! those that exchange across the halves go through group-shared memory
+//! where every thread of the group reaches them together, and are refused
+//! elsewhere ([`Refusal::CrossHalf`]) unless
+//! [`Options::approximate_halves`] lets each half act as if the other
+//! were inactive. Graphics stages, and groups of at most 32 threads, use
+//! one half only, which the console itself can run (a wave with half its
+//! lanes), so they are exact.
 //!
 //! Relies on the front end ([`crate::ir`], [`crate::structure`],
 //! [`crate::resource`]); does not compile (see [`crate::dxc`]).
@@ -51,8 +54,8 @@ mod tests;
 
 pub use interface::{
     ABI_VERSION, FIRST_PROGRAM_CONSTANT, HOST_CONSTANT_DWORDS, HostConstant, Interface,
-    MAX_USER_DATA, MeshLimits, PixelOutput, SamplerUse, Stage, TextureDim, UserData, UserSource,
-    VertexInput, ViewKind, ViewUse, program_hash,
+    MAX_FIXED_SAMPLERS, MAX_USER_DATA, MeshLimits, PixelOutput, SamplerUse, Stage, TextureDim,
+    UserData, UserSource, VertexInput, ViewKind, ViewUse, program_hash,
 };
 pub use refusal::Refusal;
 
@@ -173,7 +176,9 @@ pub fn translate(
             vgprs: program.vgprs.max(1),
         },
     )?;
-    let structured = Structured::build(&decoded, &cfg, &ir)?;
+    let mut structured = Structured::build(&decoded, &cfg, &ir)?;
+    // The emitter extends the diagrams; moving them saves copying them.
+    let bools = structured.take_bools();
     let resources = resource::trace(&decoded, &ir, program.stage, &program.user_data)?;
     let parts = emit::Parts {
         native: program,
@@ -186,5 +191,5 @@ pub fn translate(
         signatures,
         options: *options,
     };
-    emit::emit(&parts)
+    emit::emit(&parts, bools)
 }

@@ -6,7 +6,8 @@
 //! kind (digits and names stripped); total and median compile time.
 //!
 //! `PVI_CENSUS_LIMIT` caps the programs, `PVI_CENSUS_APPROX=1` lets split
-//! 64-lane waves approximate, and `PVI_CENSUS_DUMP` names a folder outside
+//! 64-lane waves approximate, `PVI_CENSUS_EMIT_ONLY=1` skips DXC,
+//! `PVI_CENSUS_STAGE` keeps the programs whose stage key contains it, and `PVI_CENSUS_DUMP` names a folder outside
 //! the repository for a few failing sources, for debugging.
 
 use std::collections::{BTreeMap, HashSet};
@@ -40,6 +41,11 @@ struct Tally {
     compiled: BTreeMap<String, usize>,
     validated: BTreeMap<String, usize>,
     refused: BTreeMap<String, usize>,
+    refused_by_stage: BTreeMap<String, BTreeMap<String, usize>>,
+    emit_by_stage: BTreeMap<String, Duration>,
+    slowest: Vec<(Duration, u64, String)>,
+    slow_compiles: Vec<(Duration, u64, String)>,
+    done: usize,
     dxc_errors: BTreeMap<String, usize>,
     validator_errors: BTreeMap<String, usize>,
     times: Vec<Duration>,
@@ -140,6 +146,7 @@ fn run_one(dxc: &Dxc, item: &Item, options: Options, tally: &Mutex<Tally>) {
     let started = Instant::now();
     let t = translate(&item.program, sigs, &options);
     let emit_time = started.elapsed();
+    note_emit(tally, &key, &item.program, emit_time);
     let lock = || {
         tally
             .lock()
@@ -149,12 +156,24 @@ fn run_one(dxc: &Dxc, item: &Item, options: Options, tally: &Mutex<Tally>) {
         Ok(t) => t,
         Err(e) => {
             let mut g = lock();
-            *g.total.entry(key).or_default() += 1;
+            *g.total.entry(key.clone()).or_default() += 1;
             *g.refused.entry(e.reason()).or_default() += 1;
+            *g.refused_by_stage
+                .entry(key.clone())
+                .or_default()
+                .entry(e.reason())
+                .or_default() += 1;
             g.emit_time += emit_time;
             return;
         }
     };
+    if emit_only() {
+        let mut g = lock();
+        g.emit_time += emit_time;
+        *g.total.entry(key.clone()).or_default() += 1;
+        *g.emitted.entry(key).or_default() += 1;
+        return;
+    }
     let job = Job {
         source: &t.source,
         entry: t.interface.entry,
@@ -171,6 +190,29 @@ fn run_one(dxc: &Dxc, item: &Item, options: Options, tally: &Mutex<Tally>) {
     count_compile(&mut g, key, r, elapsed, &t);
 }
 
+/// `PVI_CENSUS_EMIT_ONLY=1`: translate without compiling.
+fn emit_only() -> bool {
+    std::env::var("PVI_CENSUS_EMIT_ONLY").is_ok_and(|v| v == "1")
+}
+
+/// Slowest emissions kept for the report.
+const SLOWEST: usize = 8;
+
+/// Records one emission's time by stage, and the slowest programs.
+fn note_emit(tally: &Mutex<Tally>, key: &str, p: &NativeProgram, t: Duration) {
+    let mut g = tally
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *g.emit_by_stage.entry(key.to_owned()).or_default() += t;
+    let hash = super::program_hash(&p.code);
+    g.slowest.push((t, hash, key.to_owned()));
+    g.slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
+    g.slowest.truncate(SLOWEST);
+}
+
+/// Compiles between progress lines.
+const PROGRESS_EVERY: usize = 2000;
+
 /// Counts one compile's outcome.
 #[allow(
     clippy::many_single_char_names,
@@ -183,6 +225,14 @@ fn count_compile(
     elapsed: Duration,
     t: &Translation,
 ) {
+    g.slow_compiles
+        .push((elapsed, t.interface.source_hash, key.clone()));
+    g.slow_compiles.sort_by_key(|s| std::cmp::Reverse(s.0));
+    g.slow_compiles.truncate(SLOWEST);
+    g.done += 1;
+    if g.done.is_multiple_of(PROGRESS_EVERY) {
+        eprintln!("hlsl census: progress {} compiled", g.done);
+    }
     match r {
         Ok(c) => {
             *g.compiled.entry(key.clone()).or_default() += 1;
@@ -227,6 +277,24 @@ fn report(t: &mut Tally, wall: Duration, programs: usize) {
     refused.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
     for (r, n) in refused.iter().take(60) {
         eprintln!("hlsl census: refused {r}: {n}");
+    }
+    for (k, m) in &t.refused_by_stage {
+        let mut v: Vec<_> = m.iter().collect();
+        v.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        for (r, n) in v.iter().take(12) {
+            eprintln!("hlsl census: {k}: refused {r}: {n}");
+        }
+    }
+    for (k, d) in &t.emit_by_stage {
+        eprintln!("hlsl census: {k}: emission {:.1} s", d.as_secs_f64());
+    }
+    for (what, list) in [("emission", &t.slowest), ("compile", &t.slow_compiles)] {
+        for (d, h, k) in list {
+            eprintln!(
+                "hlsl census: slow {what} {h:016x} ({k}): {:.2} s",
+                d.as_secs_f64()
+            );
+        }
     }
     for (m, title) in [
         (&t.dxc_errors, "dxc error"),
@@ -273,7 +341,10 @@ fn the_users_shader_pack_translates_compiles_and_validates() {
         ..Options::default()
     };
     let data = std::fs::read(&path).expect("PVI_SHADER_PACK names a readable file");
-    let items = gather(&data, limit);
+    let stage = std::env::var("PVI_CENSUS_STAGE").unwrap_or_default();
+    let mut items = gather(&data, usize::MAX);
+    items.retain(|i| stage_key(&i.program).contains(&stage));
+    items.truncate(limit);
     let tally = Mutex::new(Tally::default());
     let next = AtomicUsize::new(0);
     let started = Instant::now();
@@ -294,8 +365,10 @@ fn the_users_shader_pack_translates_compiles_and_validates() {
 }
 
 /// Debugging aid: `PVI_CENSUS_SHOW=<reason part>` writes the SSA text of
-/// a program refused for that reason to `PVI_CENSUS_DUMP` (outside the
-/// repository; `PVI_CENSUS_SKIP` skips the first ones).
+/// programs refused for that reason to `PVI_CENSUS_DUMP` (outside the
+/// repository): `PVI_CENSUS_STAGE` keeps those whose stage key contains
+/// it, `PVI_CENSUS_SKIP` skips the first ones and `PVI_CENSUS_COUNT`
+/// writes that many (`show<n>.txt`, default 1).
 #[test]
 fn show_a_refused_program() {
     let (Some(path), Ok(want), Some(dir)) = (
@@ -306,12 +379,20 @@ fn show_a_refused_program() {
         return;
     };
     let data = std::fs::read(&path).expect("readable pack");
-    let skip: usize = std::env::var("PVI_CENSUS_SKIP")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let number = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(default)
+    };
+    let skip = number("PVI_CENSUS_SKIP", 0);
+    let count = number("PVI_CENSUS_COUNT", 1);
+    let stage = std::env::var("PVI_CENSUS_STAGE").unwrap_or_default();
     let mut found = 0;
     for item in gather(&data, usize::MAX) {
+        if !stage_key(&item.program).contains(&stage) {
+            continue;
+        }
         let sigs = Signatures {
             inputs: &item.inputs,
             outputs: &item.outputs,
@@ -339,9 +420,167 @@ fn show_a_refused_program() {
         )
         .expect("ir");
         let _ = std::fs::create_dir_all(&dir);
-        let text = format!("{e:?}\n{}", ir.text(&p));
-        let _ = std::fs::write(std::path::Path::new(&dir).join("show.txt"), text);
+        let text = format!("{e:?}\n{:?}\n{}", item.program.io, ir.text(&p));
+        let name = format!("show{}.txt", found - skip);
+        let _ = std::fs::write(std::path::Path::new(&dir).join(name), text);
         eprintln!("written: {e:?}");
-        return;
+        if found - skip >= count {
+            return;
+        }
     }
+}
+
+/// The GPU side's hash of a container's bytes (`vi_gpu::shader_hash`),
+/// which its logs name pipelines' shaders by.
+fn container_hash(bytes: &[u8]) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = 0xcbf2_9ce4_8422_2325 ^ bytes.len() as u64;
+    let (words, rest) = bytes.as_chunks::<8>();
+    for w in words {
+        hash = (hash ^ u64::from_le_bytes(*w)).wrapping_mul(PRIME);
+    }
+    for &b in rest {
+        hash = (hash ^ u64::from(b)).wrapping_mul(PRIME);
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^ hash >> 33
+}
+
+/// The first program of the pack's container whose GPU-side hash is
+/// `want`.
+fn container_item(data: &[u8], want: &str) -> Option<Item> {
+    for at in find_all(data, MARKER) {
+        let Some(bytes) = record(data, at) else {
+            continue;
+        };
+        if format!("{:016x}", container_hash(&bytes)) != want {
+            continue;
+        }
+        let c = ShaderContainer::parse(&bytes).ok()?;
+        return c.programs.first().map(|p| Item {
+            program: p.clone(),
+            inputs: c.inputs.clone(),
+            outputs: c.outputs.clone(),
+            prims: c.primitive_outputs.clone(),
+        });
+    }
+    None
+}
+
+/// Debugging aid: `PVI_CENSUS_HASH=<program hash>` prints how long each
+/// stage of the translation takes for that program (a hash of its code,
+/// or the GPU side's hash of its container), and with `PVI_CENSUS_DUMP`
+/// writes its HLSL there and compiles it.
+#[test]
+fn time_one_program() {
+    let (Some(path), Ok(want)) = (
+        std::env::var_os("PVI_SHADER_PACK"),
+        std::env::var("PVI_CENSUS_HASH"),
+    ) else {
+        return;
+    };
+    let data = std::fs::read(&path).expect("readable pack");
+    let Some(item) = find_item(&data, &want) else {
+        eprintln!("no program of that hash");
+        return;
+    };
+    let p = &item.program;
+    let mut t = Instant::now();
+    let mut lap = |what: &str| {
+        eprintln!("{what}: {:.3} s", t.elapsed().as_secs_f64());
+        t = Instant::now();
+    };
+    let code = p.patched_code();
+    let decoded = crate::isa::Program::decode(&code, p.wave).expect("decodes");
+    let cfg = crate::cfg::Cfg::build(&decoded).expect("graph");
+    let options = crate::ir::IrOptions {
+        vgprs: p.vgprs.max(1),
+    };
+    let ir = crate::ir::Ir::build(&decoded, &cfg, options).expect("ir");
+    lap("decode, graph and SSA");
+    if let Some(dir) = std::env::var_os("PVI_CENSUS_DUMP") {
+        let _ = std::fs::create_dir_all(&dir);
+        let path = std::path::Path::new(&dir).join(format!("{want}.ir.txt"));
+        let _ = std::fs::write(path, ir.text(&decoded));
+    }
+    let st = crate::structure::Structured::build(&decoded, &cfg, &ir);
+    lap("structure");
+    let r = crate::resource::trace(&decoded, &ir, p.stage, &p.user_data);
+    lap("resources");
+    let sigs = Signatures {
+        inputs: &item.inputs,
+        outputs: &item.outputs,
+        primitive_outputs: &item.prims,
+    };
+    let full = translate(p, sigs, &Options::default());
+    lap("whole translation");
+    eprintln!(
+        "{} instructions, {} blocks, structure {:?}, resources ok {}, result {:?}",
+        decoded.instructions().len(),
+        cfg.blocks().len(),
+        st.as_ref().map(|s| (s.bools().len(), s.rounds())),
+        r.is_ok(),
+        full.as_ref()
+            .map(|t| t.source.len())
+            .map_err(super::Refusal::reason)
+    );
+    if let Ok(t) = full {
+        dump_and_compile(&want, &t);
+    }
+}
+
+/// The program `want` names: in a container saved outside the
+/// repository (`PVI_CENSUS_CONTAINER`, as the title passed it; its compute
+/// program), by the GPU side's container hash, or by its code's hash.
+fn find_item(data: &[u8], want: &str) -> Option<Item> {
+    let saved = std::env::var_os("PVI_CENSUS_CONTAINER")
+        .and_then(|f| std::fs::read(f).ok())
+        .and_then(|b| ShaderContainer::parse(&b).ok())
+        .and_then(|c| {
+            let p = c
+                .programs
+                .iter()
+                .find(|p| p.stage == crate::container::HwStage::Cs)?;
+            Some(Item {
+                program: p.clone(),
+                inputs: c.inputs.clone(),
+                outputs: c.outputs.clone(),
+                prims: c.primitive_outputs.clone(),
+            })
+        });
+    saved.or_else(|| container_item(data, want)).or_else(|| {
+        gather(data, usize::MAX).into_iter().find(|i| {
+            // As stored, or as translated (`Interface::source_hash`).
+            let stored = super::program_hash(&i.program.code);
+            let patched = super::program_hash(&i.program.patched_code());
+            [stored, patched]
+                .iter()
+                .any(|h| format!("{h:016x}") == want)
+        })
+    })
+}
+
+/// Writes `t`'s HLSL to `PVI_CENSUS_DUMP` (outside the repository) and
+/// compiles it, printing the time.
+fn dump_and_compile(want: &str, t: &Translation) {
+    let (Some(dir), Ok(dxc)) = (std::env::var_os("PVI_CENSUS_DUMP"), Dxc::shared()) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let name = format!("{want}.{}.hlsl", t.interface.profile);
+    let _ = std::fs::write(std::path::Path::new(&dir).join(name), &t.source);
+    let job = Job {
+        source: &t.source,
+        entry: t.interface.entry,
+        profile: t.interface.profile,
+        arguments: Translation::compile_arguments(),
+    };
+    let started = Instant::now();
+    let r = dxc.compile(&job);
+    eprintln!(
+        "compile {:.3} s: {:?}",
+        started.elapsed().as_secs_f64(),
+        r.map(|c| c.dxil.len())
+    );
 }

@@ -9,7 +9,9 @@
 //! (the console's inactive lanes) reads as out of range, from a ballot of
 //! the running lanes. What needs the other half of a split 64-lane wave
 //! (a ballot's other dword, a lane read across halves, the first active
-//! lane where the other half may hold it) is refused or, with
+//! lane where the other half may hold it, a wave test) goes through
+//! group-shared memory ([`share`]) where every thread of the group gets
+//! there together; elsewhere it is refused or, with
 //! [`super::Options::approximate_halves`], reads as if the other half were
 //! inactive. A `v_readfirstlane_b32` of a waterfall loop reads the lane's
 //! own value (the loop then runs once), and one of a value that is the
@@ -29,10 +31,99 @@ const MAX_UNIFORM_ROUNDS: usize = 64;
 
 /// Fails on a split wave unless the approximation is allowed.
 pub(super) fn cross(cx: &Cx<'_>, kind: LaneOpKind) -> Result<(), Refusal> {
-    if cx.halves == Halves::Split && !cx.p.options.approximate_halves {
+    if exchanges(cx) {
         return Err(Refusal::CrossHalf(kind));
     }
     Ok(())
+}
+
+/// Whether wave-wide values of a split wave go through group-shared
+/// memory ([`share`]): a split wave the translation may not approximate.
+fn exchanges(cx: &Cx<'_>) -> bool {
+    cx.halves == Halves::Split && !cx.p.options.approximate_halves
+}
+
+/// Every lane's `value` and whether `active` holds in it, exchanged
+/// through group-shared memory between the host waves a console wave
+/// runs as (`vi_share`): the name of the `uint2` of the console wave's
+/// `active` lanes; `vi_wx[vi_wave_base() + n]` is then lane `n`'s value.
+/// It waits for the whole group twice, so the op must be one every thread
+/// of the group reaches together ([`group_reaches`]); else `kind` is
+/// refused.
+fn share(cx: &mut Cx<'_>, value: &str, active: &str, kind: LaneOpKind) -> Result<String, Refusal> {
+    if !group_reaches(cx) {
+        return Err(Refusal::CrossHalf(kind));
+    }
+    cx.wave_share = true;
+    let m = cx.out.temp();
+    cx.out
+        .line(&format!("uint2 {m} = vi_share({value}, {active});"))?;
+    Ok(m)
+}
+
+/// The current op's EXEC as a `bool` expression.
+fn guard_expr(cx: &mut Cx<'_>) -> Result<String, Refusal> {
+    match cx.guard.filter(|&g| g != Bool::TRUE) {
+        Some(g) => bools::expr(cx, g),
+        None => Ok("true".into()),
+    }
+}
+
+/// Whether every thread of the group runs the op being lowered together:
+/// its block is reached on conditions that are the same in every thread,
+/// and no loop around it lets lanes leave at different iterations.
+fn group_reaches(cx: &Cx<'_>) -> bool {
+    let b = cx.block;
+    let divergent_loop =
+        cx.p.structured
+            .loops()
+            .iter()
+            .any(|l| l.divergent_exit && l.blocks.binary_search(&b).is_ok());
+    !divergent_loop && group_alike(cx, cx.reach())
+}
+
+/// Whether `b` tests only atoms over values the same in every thread of
+/// the group.
+fn group_alike(cx: &Cx<'_>, b: Bool) -> bool {
+    use crate::structure::Atom;
+    let same = |v: ValueId| cx.group_uniform.get(v.index()) == Some(&true);
+    let one_wave = console_waves(cx) == 1;
+    let mut stack = vec![b];
+    let mut seen = std::collections::HashSet::new();
+    // Each node is visited once; the diagrams hold at most `len` nodes.
+    for _ in 0..=cx.bools.len() {
+        let Some(n) = stack.pop() else {
+            return true;
+        };
+        let Some(node) = cx.bools.node(n) else {
+            continue;
+        };
+        if !seen.insert(n) {
+            continue;
+        }
+        let atom = cx
+            .bools
+            .atoms()
+            .get(usize::try_from(node.var).unwrap_or(usize::MAX));
+        let ok = match atom {
+            Some(Atom::Scc(v) | Atom::Zero(v) | Atom::UniformLane(v)) => same(*v),
+            Some(Atom::Equal {
+                value,
+                uniform: true,
+                ..
+            }) => same(*value),
+            // The exchange decides it for the console wave, which is the
+            // group when the group is one wave.
+            Some(Atom::WaveAny(_)) => one_wave,
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+        stack.push(node.lo);
+        stack.push(node.hi);
+    }
+    false
 }
 
 /// The lanes running the current op on the host.
@@ -72,13 +163,28 @@ pub(super) fn wave_any(
     bits: Bool,
     kind: LaneOpKind,
 ) -> Result<String, Refusal> {
-    cross(cx, kind)?;
     all_running(cx, bits, "a wave test of lanes not running")?;
     let e = bools::expr(cx, bits)?;
     let t = cx.out.temp();
+    if exchanges(cx) {
+        let m = share(cx, "0u", &e, kind)?;
+        cx.out.line(&format!("bool {t} = ({m}.x | {m}.y) != 0u;"))?;
+        return Ok(t);
+    }
     cx.out
         .line(&format!("bool {t} = WaveActiveAnyTrue({e});"))?;
     Ok(t)
+}
+
+/// Whether some lane of the wave has `mask` set, for a wave-wide branch
+/// at the end of the current block: a wave intrinsic, or on a split wave
+/// the exchange (each half alone would decide for itself).
+pub(super) fn branch_any(cx: &mut Cx<'_>, mask: &str) -> Result<String, Refusal> {
+    if exchanges(cx) {
+        let m = share(cx, "0u", mask, LaneOpKind::WaveTest)?;
+        return Ok(format!("({m}.x | {m}.y) != 0u"));
+    }
+    Ok(format!("WaveActiveAnyTrue({mask})"))
 }
 
 /// Dword `dword` of a derived mask, as data: a ballot.
@@ -90,6 +196,10 @@ pub(super) fn ballot(cx: &mut Cx<'_>, v: ValueId) -> Result<String, Refusal> {
     let high = v == hi && v != lo;
     all_running(cx, bits, "a ballot of lanes not running")?;
     let e = bools::expr(cx, bits)?;
+    if exchanges(cx) {
+        let m = share(cx, "0u", &e, LaneOpKind::Ballot)?;
+        return Ok(format!("{m}.{}", if high { "y" } else { "x" }));
+    }
     let b = cx.out.temp();
     cx.out
         .line(&format!("uint4 {b} = WaveActiveBallot({e});"))?;
@@ -291,7 +401,12 @@ fn read_first(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
         out.def(dst, s);
         return Ok(out);
     }
-    cross(cx, LaneOpKind::ReadFirstLane)?;
+    if exchanges(cx) {
+        let exec = guard_expr(cx)?;
+        let lanes = share(cx, &s, &exec, LaneOpKind::ReadFirstLane)?;
+        out.def(dst, format!("vi_wx[vi_wave_base() + vi_first64({lanes})]"));
+        return Ok(out);
+    }
     let e = match cx.guard.filter(|&g| g != Bool::TRUE) {
         None => format!("WaveReadLaneFirst({s})"),
         Some(g) => {
@@ -321,8 +436,10 @@ fn read_lane_op(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
         x.fields.src[1].ok_or(Refusal::Inconsistent("v_readlane lane"))?,
         0,
     )?;
-    if cx.halves == Halves::Split {
-        cross(cx, LaneOpKind::ReadLane)?;
+    if exchanges(cx) {
+        let _ = share(cx, &s, "true", LaneOpKind::ReadLane)?;
+        out.def(dst, format!("vi_wx[vi_wave_base() + ({lane} & 63u)]"));
+        return Ok(out);
     }
     let mask = host_lanes(cx) - 1;
     out.def(dst, format!("WaveReadLaneAt({s}, {lane} & {mask}u)"));
@@ -477,8 +594,19 @@ pub(super) fn ds_lanes(
                 d.data[0].ok_or(Refusal::Inconsistent("ds_bpermute data"))?,
                 0,
             )?;
-            if cx.halves == Halves::Split {
-                cross(cx, LaneOpKind::Permute)?;
+            if exchanges(cx) {
+                // A source lane outside EXEC reads 0, as on the host path.
+                let exec = guard_expr(cx)?;
+                let lanes = share(cx, &own, &exec, LaneOpKind::Permute)?;
+                let offset = u32::from(d.offset0) | u32::from(d.offset1) << 8;
+                let from = cx.out.temp();
+                cx.out
+                    .line(&format!("uint {from} = (({addr} + {offset}u) >> 2) & 63u;"))?;
+                out.def(
+                    dst,
+                    format!("(vi_bit2({lanes}, {from}) ? vi_wx[vi_wave_base() + {from}] : 0u)"),
+                );
+                return Ok(out);
             }
             let mask = host_lanes(cx) - 1;
             (
@@ -518,22 +646,56 @@ fn swizzle_lane(l: &str, offset: u32) -> Result<String, Refusal> {
 /// Which values are the same in every lane, optimistically, refined to a
 /// fixed point.
 pub(super) fn find_uniform(cx: &mut Cx<'_>) -> Result<(), Refusal> {
+    cx.uniform = uniform_values(cx, Same::Wave)?;
+    cx.group_uniform = match (cx.halves, console_waves(cx)) {
+        (Halves::Split, n) if n > 1 => uniform_values(cx, Same::Group)?,
+        _ => cx.uniform.clone(),
+    };
+    Ok(())
+}
+
+/// Over which threads [`uniform_values`] finds values the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Same {
+    /// The lanes of a wave: the scalars of a wave are, whatever its lanes
+    /// hold.
+    Wave,
+    /// Every thread of the group: a scalar is only where its sources are
+    /// (two waves read their own lanes, and their own wave index).
+    Group,
+}
+
+/// Console waves in the group of a compute or mesh program.
+pub(super) fn console_waves(cx: &Cx<'_>) -> u32 {
+    let threads: u32 = match &cx.p.native.io {
+        crate::container::StageIo::Cs(c) => c.threads.iter().product(),
+        crate::container::StageIo::Ms(m) => m.threads,
+        _ => 1,
+    };
+    let lanes = if cx.wave64 { 64 } else { 32 };
+    threads.div_ceil(lanes).max(1)
+}
+
+fn uniform_values(cx: &Cx<'_>, same: Same) -> Result<Vec<bool>, Refusal> {
     let ir = cx.p.ir;
-    let group_input = cx.stage == super::Stage::Mesh;
+    let mut uniform = vec![true; ir.values().len()];
+    let mesh = cx.stage == super::Stage::Mesh;
     for u in ir.inputs() {
-        // A mesh program's v5 is the group id times the group size.
-        let uniform = group_input && u.reg == crate::ir::Reg::vgpr(5);
-        if u.reg.file() == RegFile::Vector && !uniform {
-            set(&mut cx.uniform, u.value, false);
+        // A mesh program's v5 is the group id times the group size; its s3
+        // holds the wave's index in the group.
+        let group_base = mesh && u.reg == crate::ir::Reg::vgpr(5);
+        let wave_index = mesh && same == Same::Group && Some(u.reg) == crate::ir::Reg::sgpr(3);
+        if (u.reg.file() == RegFile::Vector && !group_base) || wave_index {
+            set(&mut uniform, u.value, false);
         }
     }
     for _ in 0..MAX_UNIFORM_ROUNDS {
         let mut changed = false;
         for &b in cx.p.cfg.reverse_post_order() {
-            changed |= uniform_block(cx, b)?;
+            changed |= uniform_block(cx, b, same, &mut uniform)?;
         }
         if !changed {
-            return Ok(());
+            return Ok(uniform);
         }
     }
     Err(Refusal::Inconsistent("uniformity did not settle"))
@@ -564,7 +726,12 @@ fn divergent_join(cx: &Cx<'_>, b: BlockId) -> bool {
     })
 }
 
-fn uniform_block(cx: &mut Cx<'_>, b: BlockId) -> Result<bool, Refusal> {
+fn uniform_block(
+    cx: &Cx<'_>,
+    b: BlockId,
+    same: Same,
+    uniform: &mut [bool],
+) -> Result<bool, Refusal> {
     let ir = cx.p.ir;
     let block = ir.block(b).ok_or(Refusal::Inconsistent("a block"))?;
     let mut changed = false;
@@ -573,9 +740,9 @@ fn uniform_block(cx: &mut Cx<'_>, b: BlockId) -> Result<bool, Refusal> {
         let args_uniform = ir
             .args(phi)
             .iter()
-            .all(|a| cx.uniform.get(a.value.index()) == Some(&true));
+            .all(|a| uniform.get(a.value.index()) == Some(&true));
         if join || !args_uniform {
-            changed |= set(&mut cx.uniform, phi.value, false);
+            changed |= set(uniform, phi.value, false);
         }
     }
     let lanes =
@@ -589,13 +756,12 @@ fn uniform_block(cx: &mut Cx<'_>, b: BlockId) -> Result<bool, Refusal> {
             block: b,
             op: u32::try_from(i).unwrap_or(u32::MAX),
         };
-        let uniform = op_uniform(cx, at, op, lanes.get(i).copied().flatten());
-        if !uniform {
+        if !op_uniform(cx, (at, op), lanes.get(i).copied().flatten(), same, uniform) {
             for w in ir.writes(op) {
                 let scalar_result = w.reg.file() != RegFile::Vector && op.class == OpClass::Vector;
-                let keep = scalar_result && !cx.waterfall_reads.contains(&at);
+                let keep = same == Same::Wave && scalar_result && !cx.waterfall_reads.contains(&at);
                 if !keep {
-                    changed |= set(&mut cx.uniform, w.value, false);
+                    changed |= set(uniform, w.value, false);
                 }
             }
         }
@@ -603,7 +769,17 @@ fn uniform_block(cx: &mut Cx<'_>, b: BlockId) -> Result<bool, Refusal> {
     Ok(changed)
 }
 
-fn op_uniform(cx: &Cx<'_>, at: OpRef, op: &Op, guard: Option<Bool>) -> bool {
+/// Whether `op` computes the same in every lane, given which values do.
+/// A lane mask it reads is: a scalar op sees the wave's mask, a vector op
+/// its own lane's bit, which is the same in every lane only where the
+/// mask's condition is.
+fn op_uniform(
+    cx: &Cx<'_>,
+    (at, op): (OpRef, &Op),
+    guard: Option<Bool>,
+    same: Same,
+    uniform: &[bool],
+) -> bool {
     let ir = cx.p.ir;
     if cx.waterfall_reads.contains(&at) {
         return false;
@@ -622,13 +798,24 @@ fn op_uniform(cx: &Cx<'_>, at: OpRef, op: &Op, guard: Option<Bool>) -> bool {
     if lane_dependent || matches!(op.class, OpClass::Interp) {
         return false;
     }
+    // Over the group, a lane condition is only known alike where it is
+    // constant: each wave has its own lanes.
+    let alike = |b: Bool| match same {
+        Same::Wave => cx.bools.is_uniform(b),
+        Same::Group => b == Bool::TRUE || b == Bool::FALSE,
+    };
     if let Some(g) = guard
-        && !cx.bools.is_uniform(g)
+        && !alike(g)
     {
         return false;
     }
+    let mask_ok = |v: ValueId| {
+        cx.masks
+            .get(&v)
+            .is_some_and(|m| (same == Same::Wave && op.class != OpClass::Vector) || alike(m.2))
+    };
     ir.reads(op)
         .iter()
         .filter(|u| !u.reg.is_exec())
-        .all(|u| cx.is_mask(u.value) || cx.uniform.get(u.value.index()) == Some(&true))
+        .all(|u| mask_ok(u.value) || uniform.get(u.value.index()) == Some(&true))
 }

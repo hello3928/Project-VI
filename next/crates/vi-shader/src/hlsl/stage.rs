@@ -17,12 +17,14 @@
 //!   where the stage data puts them; `exp pos0` is `SV_Position`, `exp
 //!   param<n>` the `ATTR<row>` its output row names, raw dwords.
 //! - Mesh: v5 the group id times the group size, s3 the wave index in
-//!   bits 24-27; lane n exports vertex n and primitive n; `GS_ALLOC_REQ`
-//!   (`m0 = vertices | primitives << 12`) sets the output counts.
+//!   bits 24-27; lane n exports vertex n and primitive n. The output
+//!   counts are the program's maxima from the start, every primitive
+//!   degenerate and culled until exported, so the console's own request
+//!   (`GS_ALLOC_REQ`, `m0 = vertices | primitives << 12`) adds nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::emit::{Cx, OpOut};
+use super::emit::{Cx, OpOut, Reader};
 use super::interface::{HostConstant, MeshLimits, PixelOutput, Stage, UserSource, VertexInput};
 use super::text::hex;
 use super::{MAX_USER_DWORDS, Refusal, bools, valu};
@@ -67,6 +69,34 @@ pub(super) struct StageState {
     pub inputs: BTreeMap<u32, (String, u32, u32)>,
     pub lds_dwords: u32,
     pub code: bool,
+    /// Components of the mesh vertex's clip and cull distance vectors 0
+    /// and 1 (`SV_ClipDistance<d>`, `SV_CullDistance<d>`), as
+    /// `PA_CL_VS_OUT_CNTL` enables them; 0 where it enables none.
+    pub clip: [u8; 2],
+    pub cull: [u8; 2],
+}
+
+/// `PA_CL_VS_OUT_CNTL`: the misc vector (point size, edge flag, layer,
+/// viewport) and the two distance vectors are position exports 1-3, in
+/// that order, as these bits enable them.
+const VS_OUT_MISC_VEC_ENA: u32 = 1 << 21;
+const VS_OUT_CCDIST0_VEC_ENA: u32 = 1 << 22;
+const VS_OUT_CCDIST1_VEC_ENA: u32 = 1 << 23;
+/// Distances a vertex may carry, clip and cull together (D3D12).
+const MAX_DISTANCES: u32 = 8;
+
+/// The components each distance vector needs, from the enabled clip
+/// distances (bits 0-7) or cull distances (bits 8-15) of `cntl`.
+fn distance_sizes(cntl: u32, first_bit: u32) -> [u8; 2] {
+    [0, 1].map(|d| {
+        let vec_on = cntl & [VS_OUT_CCDIST0_VEC_ENA, VS_OUT_CCDIST1_VEC_ENA][d] != 0;
+        let bits = (cntl >> (first_bit + 4 * u32::try_from(d).unwrap_or(0))) & 0xF;
+        if vec_on {
+            u8::try_from(u32::BITS - bits.leading_zeros()).unwrap_or(0)
+        } else {
+            0
+        }
+    })
 }
 
 pub(super) fn prepare(cx: &mut Cx<'_>) -> Result<(), Refusal> {
@@ -89,10 +119,25 @@ pub(super) fn prepare(cx: &mut Cx<'_>) -> Result<(), Refusal> {
                     "a mesh topology other than lines or triangles",
                 ));
             }
+            cx.st.clip = distance_sizes(m.clip_cntl, 0);
+            cx.st.cull = distance_sizes(m.clip_cntl, 8);
+            let total: u32 = cx
+                .st
+                .clip
+                .iter()
+                .chain(&cx.st.cull)
+                .map(|&n| u32::from(n))
+                .sum();
+            if total > MAX_DISTANCES {
+                return Err(Refusal::Output("more clip and cull distances than eight"));
+            }
         }
         _ => {}
     }
-    if matches!(cx.stage, Stage::Compute | Stage::Mesh) {
+    // Shader model 6.6 lets only compute programs choose a wave size: a
+    // mesh program is written for whichever the host picks (see
+    // `emit::halves`).
+    if cx.stage == Stage::Compute {
         let lanes = if cx.halves == super::Halves::Whole {
             if cx.wave64 { 64 } else { 32 }
         } else {
@@ -279,6 +324,13 @@ fn vs_vgpr(cx: &mut Cx<'_>, inputs: &[crate::container::VsInput], n: u8) -> Opti
 }
 
 /// Assigns every value read on entry from its host source.
+///
+/// A VGPR with no host source that only reaches code as an old value
+/// (what a guarded write keeps in the lanes it skips, or a phi argument)
+/// is one the compiler merely carries along: in those lanes the register
+/// was never written, the console leaves it undefined, and it reads as 0.
+/// One an op reads as a source is a system value the stage would have to
+/// supply; it stays unassigned, and [`Refusal::Entry`] names it.
 pub(super) fn entry_values(cx: &mut Cx<'_>) -> Result<(), Refusal> {
     let inputs = cx.p.ir.inputs().to_vec();
     for u in inputs {
@@ -291,7 +343,11 @@ pub(super) fn entry_values(cx: &mut Cx<'_>) -> Result<(), Refusal> {
                 .reg
                 .sgpr_number()
                 .and_then(|n| sgpr_entry(cx, u16::from(n))),
-            RegFile::Vector => u.reg.vgpr_number().and_then(|n| vgpr_entry(cx, n)),
+            RegFile::Vector => u
+                .reg
+                .vgpr_number()
+                .and_then(|n| vgpr_entry(cx, n))
+                .or_else(|| (!read_as_source(cx, u.value)).then(|| "0u".to_owned())),
         };
         if let Some(e) = expr {
             let name = cx.name_def(u.value)?;
@@ -299,6 +355,19 @@ pub(super) fn entry_values(cx: &mut Cx<'_>) -> Result<(), Refusal> {
         }
     }
     Ok(())
+}
+
+/// Whether an op reads `v` as a source, or a branch decides on it (rather
+/// than only keeping it or merging it in a phi).
+fn read_as_source(cx: &Cx<'_>, v: ValueId) -> bool {
+    let ir = cx.p.ir;
+    cx.readers_of(v).iter().any(|r| match *r {
+        Reader::Op(at) => ir
+            .op(at)
+            .is_some_and(|op| ir.reads(op).iter().any(|u| u.value == v)),
+        Reader::Branch(_) => true,
+        Reader::Phi(_) => false,
+    })
 }
 
 /// The attribute row an interpolation attribute index reads.
@@ -535,6 +604,10 @@ pub(super) fn export(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<OpO
             }
         }
         (Stage::Vertex | Stage::Mesh, 13..=15) if e.en == 0 => {}
+        (Stage::Mesh, t @ 13..=15) => {
+            distance_export(cx, t - 12, &ch, e.en, &mut out)?;
+            wrap_vertex(cx, &mut out.effects);
+        }
         (Stage::Vertex | Stage::Mesh, 32..=63) => {
             param_export(cx, e.target - 32, &ch, e.en, &mut out)?;
         }
@@ -542,6 +615,68 @@ pub(super) fn export(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<OpO
         _ => return Err(Refusal::Output("an export target of this stage")),
     }
     Ok(out)
+}
+
+/// `exp pos<slot>` (1-3) of a mesh program: the misc vector or a
+/// distance vector, in the order `PA_CL_VS_OUT_CNTL` enables them. A
+/// distance the register enables as a clip (or cull) distance is that
+/// component of `SV_ClipDistance<d>` (`SV_CullDistance<d>`); the other
+/// components of the vector are 0, which neither clips nor culls. The
+/// misc vector's point size has no host counterpart and is dropped.
+fn distance_export(
+    cx: &mut Cx<'_>,
+    slot: u8,
+    ch: &[String; 4],
+    en: u8,
+    out: &mut OpOut,
+) -> Result<(), Refusal> {
+    let StageIo::Ms(m) = &cx.p.native.io else {
+        return Err(Refusal::Inconsistent("a mesh program without mesh data"));
+    };
+    let cntl = m.clip_cntl;
+    let vectors: Vec<Option<usize>> = [
+        (VS_OUT_MISC_VEC_ENA, None),
+        (VS_OUT_CCDIST0_VEC_ENA, Some(0)),
+        (VS_OUT_CCDIST1_VEC_ENA, Some(1)),
+    ]
+    .iter()
+    .filter(|(bit, _)| cntl & bit != 0)
+    .map(|&(_, v)| v)
+    .collect();
+    let which = vectors.get(usize::from(slot) - 1).ok_or(Refusal::Output(
+        "a position export the stage does not enable",
+    ))?;
+    let Some(d) = *which else {
+        if en & !1 != 0 {
+            return Err(Refusal::Output("an edge flag, layer or viewport export"));
+        }
+        return Ok(());
+    };
+    for (kind, sizes, first_bit) in [("clip", cx.st.clip, 0), ("cull", cx.st.cull, 8)] {
+        for (c, chan) in ch.iter().enumerate().take(usize::from(sizes[d])) {
+            let bit = first_bit + 4 * d + c;
+            let on = en >> c & 1 != 0 && cntl >> bit & 1 != 0;
+            let value = if on {
+                format!("asfloat({chan})")
+            } else {
+                "0.0f".to_owned()
+            };
+            out.effects.push(format!(
+                "vi_verts[vi_gi].{kind}{d}{} = {value};",
+                swizzle(sizes[d], c)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The component `c` of a vector of `n` floats (none for a scalar).
+fn swizzle(n: u8, c: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        [".x", ".y", ".z", ".w"][c & 3]
+    }
 }
 
 fn wrap_vertex(cx: &Cx<'_>, effects: &mut Vec<String>) {
@@ -616,11 +751,11 @@ fn prim_export(cx: &mut Cx<'_>, data: &str, out: &mut OpOut) {
     out.effects.push("}".into());
 }
 
-pub(super) fn message(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<OpOut, Refusal> {
+pub(super) fn message(cx: &mut Cx<'_>, _op: &Op, inst: &Instruction) -> Result<OpOut, Refusal> {
     let Fields::Sopp(s) = inst.fields else {
         return Ok(OpOut::default());
     };
-    let mut out = OpOut::default();
+    let out = OpOut::default();
     if inst.name() != "s_sendmsg" || s.imm & 0xF != GS_ALLOC_REQ {
         return Ok(out);
     }
@@ -629,21 +764,32 @@ pub(super) fn message(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<Op
             "an output allocation outside a mesh program",
         ));
     }
-    let m0 =
-        cx.p.ir
-            .read(op, Reg::M0)
-            .ok_or(Refusal::Inconsistent("GS_ALLOC_REQ without m0"))?;
-    let m0 = cx.val(m0)?;
-    let lim = cx.iface.mesh.unwrap_or(MeshLimits {
-        vertices: 0,
-        primitives: 0,
-        topology: 2,
-    });
-    out.pure.push(format!(
-        "SetMeshOutputCounts(min({m0} & 0xFFFu, {}u), min(({m0} >> 12) & 0xFFFu, {}u));",
-        lim.vertices, lim.primitives
-    ));
+    // The counts are set once at entry to the program's maxima, with every
+    // primitive degenerate and culled until the program exports it
+    // ([`mesh_prologue`]): what the console allocates below the maxima
+    // draws the same. The host's call must dominate every output write,
+    // which the console's request (sent from one lane, after a branch)
+    // need not.
     Ok(out)
+}
+
+/// The mesh program's first statements: `SetMeshOutputCounts` at its
+/// maxima, and every primitive degenerate (`(0, 0, 0)`) and culled.
+fn mesh_prologue(cx: &Cx<'_>, lines: &mut Vec<String>) {
+    let Some(m) = cx.iface.mesh else {
+        return;
+    };
+    let (v, p) = (m.vertices.max(1), m.primitives.max(1));
+    let threads = cx.iface.threads[0].max(1);
+    let zero = if m.topology == 1 {
+        "uint2(0u, 0u)"
+    } else {
+        "uint3(0u, 0u, 0u)"
+    };
+    lines.push(format!("SetMeshOutputCounts({v}u, {p}u);"));
+    lines.push(format!(
+        "for (uint k = vi_gi; k < {p}u; k += {threads}u) {{ vi_tris[k] = {zero}; vi_prims[k].cull = true; }}"
+    ));
 }
 
 pub(super) fn discard(cx: &mut Cx<'_>, lanes: Bool) -> Result<(), Refusal> {
@@ -685,6 +831,32 @@ pub(super) fn entry_open(cx: &mut Cx<'_>) -> Result<Vec<String>, Refusal> {
     Ok(lines)
 }
 
+/// The fields of a mesh program's vertex: the position, the linked rows
+/// right after it as the pixel program declares them ([`linked_rows`]),
+/// then the distances.
+fn mesh_vertex_fields(cx: &Cx<'_>) -> Vec<String> {
+    let mut vert = vec!["float4 pos : SV_Position;".to_owned()];
+    vert.extend(
+        linked_rows(cx)
+            .iter()
+            .map(|r| format!("uint4 a{r} : ATTR{r};")),
+    );
+    for (kind, semantic, sizes) in [
+        ("clip", "SV_ClipDistance", cx.st.clip),
+        ("cull", "SV_CullDistance", cx.st.cull),
+    ] {
+        for (d, &n) in sizes.iter().enumerate().filter(|(_, n)| **n > 0) {
+            let ty = if n == 1 {
+                "float".to_owned()
+            } else {
+                format!("float{n}")
+            };
+            vert.push(format!("{ty} {kind}{d} : {semantic}{d};"));
+        }
+    }
+    vert
+}
+
 fn mesh_open(
     cx: &mut Cx<'_>,
     lines: &mut Vec<String>,
@@ -694,8 +866,7 @@ fn mesh_open(
         .iface
         .mesh
         .ok_or(Refusal::Inconsistent("a mesh program without limits"))?;
-    let mut vert = vec!["float4 pos : SV_Position;".to_owned()];
-    vert.extend(cx.st.attrs.iter().map(|r| format!("uint4 a{r} : ATTR{r};")));
+    let vert = mesh_vertex_fields(cx);
     let mut prim = vec!["bool cull : SV_CullPrimitive;".to_owned()];
     prim.extend(
         cx.st
@@ -740,6 +911,12 @@ fn mesh_open(
 }
 
 fn pixel_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
+    // The linked inputs first, as the vertex or mesh program declares its
+    // outputs ([`linked_rows`]); the system values after them.
+    params.push("float4 vi_pos : SV_Position".into());
+    for r in linked_rows(cx) {
+        params.push(format!("nointerpolation uint4 vi_a{r} : ATTR{r}"));
+    }
     for (bit, used) in cx.st.barycentrics.iter().enumerate() {
         if *used {
             let m = BARYCENTRICS[bit];
@@ -750,14 +927,8 @@ fn pixel_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
             );
         }
     }
-    if cx.st.position {
-        params.push("float4 vi_pos : SV_Position".into());
-    }
     if cx.st.front_face {
         params.push("bool vi_front : SV_IsFrontFace".into());
-    }
-    for r in &cx.st.attrs {
-        params.push(format!("nointerpolation uint4 vi_a{r} : ATTR{r}"));
     }
     cx.iface.parameters = cx.st.attrs.iter().copied().collect();
     for (&t, &ty) in &cx.st.targets {
@@ -771,6 +942,18 @@ fn pixel_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
         params.push("out float vi_depth : SV_Depth".into());
         cx.iface.pixel_outputs.push(PixelOutput::Depth);
     }
+}
+
+/// The parameter rows a program declares, so that a vertex (or mesh)
+/// program's outputs and a pixel program's inputs land in the same
+/// registers whatever rows each uses: right after `SV_Position`, `ATTR0`
+/// up to the highest row it writes or reads, every one, in ascending
+/// order (a vertex program writes the rows it does not export as 0).
+fn linked_rows(cx: &Cx<'_>) -> Vec<u32> {
+    cx.st
+        .attrs
+        .last()
+        .map_or_else(Vec::new, |&max| (0..=max).collect())
 }
 
 fn vertex_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
@@ -790,7 +973,7 @@ fn vertex_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
         });
     }
     params.push("out float4 vi_opos : SV_Position".into());
-    for r in &cx.st.attrs {
+    for r in linked_rows(cx) {
         params.push(format!("out uint4 vi_oa{r} : ATTR{r}"));
     }
     cx.iface.parameters = cx.st.attrs.iter().copied().collect();
@@ -800,6 +983,9 @@ fn vertex_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
 /// lane index.
 pub(super) fn entry_init(cx: &Cx<'_>) -> Vec<String> {
     let mut lines = Vec::new();
+    if cx.stage == Stage::Mesh {
+        mesh_prologue(cx, &mut lines);
+    }
     for (&t, &ty) in &cx.st.targets {
         lines.push(format!("vi_o{t} = ({})0;", type_of(ty)));
     }
@@ -808,7 +994,7 @@ pub(super) fn entry_init(cx: &Cx<'_>) -> Vec<String> {
     }
     if cx.stage == Stage::Vertex {
         lines.push("vi_opos = (float4)0;".into());
-        for r in &cx.st.attrs {
+        for r in linked_rows(cx) {
             lines.push(format!("vi_oa{r} = (uint4)0;"));
         }
     }
@@ -818,6 +1004,9 @@ pub(super) fn entry_init(cx: &Cx<'_>) -> Vec<String> {
         _ => "WaveGetLaneIndex()",
     };
     lines.push(format!("vi_lane = {lane};"));
+    if cx.wave_share {
+        lines.push("vi_gidx = vi_gi;".into());
+    }
     let _ = (HwStage::Cs, hex(0));
     lines
 }

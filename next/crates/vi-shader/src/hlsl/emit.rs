@@ -73,6 +73,9 @@ pub(super) struct Cx<'a> {
     pub discards: HashMap<OpRef, Bool>,
     pub readers: HashMap<ValueId, Vec<Reader>>,
     pub uniform: Vec<bool>,
+    /// Values the same in every thread of the group (the same as
+    /// `uniform` for a group of one wave).
+    pub group_uniform: Vec<bool>,
     pub halves: Halves,
     pub stage: Stage,
     pub wave64: bool,
@@ -92,6 +95,8 @@ pub(super) struct Cx<'a> {
     pub cur: OpRef,
     pub guard: Option<Bool>,
     pub lds_used: bool,
+    /// Wave-wide values pass through group-shared memory (`vi_share`).
+    pub wave_share: bool,
     /// Descriptor loads from tables, with the table's user-data dword.
     pub desc_loads: HashMap<OpRef, u8>,
     /// Descriptor loads whose dwords are also read as data.
@@ -137,14 +142,22 @@ pub(super) fn op_reg(o: Operand, dword: u8) -> Option<Reg> {
     }
 }
 
-pub(super) fn emit(parts: &Parts<'_>) -> Result<Translation, Refusal> {
-    let mut cx = Cx::new(parts)?;
+/// Writes the program of `parts`; `bools` are the structuring stage's
+/// diagrams, which every [`Bool`] of `parts` is a node of.
+pub(super) fn emit(parts: &Parts<'_>, bools: Bools) -> Result<Translation, Refusal> {
+    let mut cx = Cx::new(parts, bools)?;
     stage::prepare(&mut cx)?;
     memory::check_descriptor_values(&mut cx)?;
     bools::plan_atoms(&mut cx);
     stage::entry_values(&mut cx)?;
     flow::emit_body(&mut cx)?;
     cx.check_forms()?;
+    cx.check_group_shared()?;
+    if writes_typed_views(&cx.iface) {
+        for v in &mut cx.iface.views {
+            v.writes |= v.kind == super::ViewKind::Typed;
+        }
+    }
     if cx.iface.page_table {
         // The page table is indexed from the base the host passes.
         cx.iface.host_constant(super::HostConstant::PageBaseLow);
@@ -157,6 +170,15 @@ pub(super) fn emit(parts: &Parts<'_>) -> Result<Translation, Refusal> {
     })
 }
 
+/// Whether the program writes a typed buffer view: it then reads every
+/// typed view as an unordered access view.
+pub(super) fn writes_typed_views(iface: &Interface) -> bool {
+    iface
+        .views
+        .iter()
+        .any(|v| v.kind == super::ViewKind::Typed && v.writes)
+}
+
 fn hw_stage(native: &NativeProgram) -> Result<Stage, Refusal> {
     match (native.stage, &native.io) {
         (HwStage::Vs, _) => Ok(Stage::Vertex),
@@ -167,9 +189,14 @@ fn hw_stage(native: &NativeProgram) -> Result<Stage, Refusal> {
     }
 }
 
+/// How the console wave maps onto host waves. A mesh program cannot
+/// choose its wave size (shader model 6.6), so it is written for the
+/// narrowest host: a 64-lane wave of more than 32 threads as two halves
+/// on any host, which a 64-lane host runs as well.
 fn halves(parts: &Parts<'_>, stage: Stage) -> Halves {
     let wave64 = parts.native.wave == WaveSize::Wave64;
-    if !wave64 || parts.options.host_wave == HostWave::Lanes64 {
+    let host_known = stage != Stage::Mesh;
+    if !wave64 || (host_known && parts.options.host_wave == HostWave::Lanes64) {
         return Halves::Whole;
     }
     let threads: u32 = match &parts.native.io {
@@ -185,7 +212,7 @@ fn halves(parts: &Parts<'_>, stage: Stage) -> Halves {
 }
 
 impl<'a> Cx<'a> {
-    fn new(p: &'a Parts<'a>) -> Result<Cx<'a>, Refusal> {
+    fn new(p: &'a Parts<'a>, bools: Bools) -> Result<Cx<'a>, Refusal> {
         let stage = hw_stage(p.native)?;
         let st = p.structured;
         let mut masks = HashMap::new();
@@ -207,13 +234,14 @@ impl<'a> Cx<'a> {
         let hash = super::program_hash(p.code);
         let mut cx = Cx {
             p,
-            bools: st.bools().clone(),
+            bools,
             masks,
             lane_ops,
             waterfall_reads,
             discards,
             readers: HashMap::new(),
             uniform: vec![true; n],
+            group_uniform: Vec::new(),
             halves: halves(p, stage),
             stage,
             wave64: p.native.wave == WaveSize::Wave64,
@@ -232,6 +260,7 @@ impl<'a> Cx<'a> {
             },
             guard: None,
             lds_used: false,
+            wave_share: false,
             desc_loads: HashMap::new(),
             desc_data: HashSet::new(),
             addr_vars: Vec::new(),
@@ -507,6 +536,29 @@ impl<'a> Cx<'a> {
                     _ => Refusal::Inconsistent("a value read before it has a form"),
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// The group-shared memory the program declares fits the host's
+    /// 32 KiB: the console's LDS and the wave exchange together.
+    fn check_group_shared(&self) -> Result<(), Refusal> {
+        const HOST_BYTES: u32 = 32 << 10;
+        let lds = if self.lds_used {
+            self.st.lds_dwords.max(1)
+        } else {
+            0
+        };
+        let share = if self.wave_share {
+            66 * lanes::console_waves(self)
+        } else {
+            0
+        };
+        if (lds + share).saturating_mul(4) > HOST_BYTES {
+            return Err(Refusal::Form {
+                op: "group-shared memory",
+                what: "more than the host's 32 KiB with the wave exchange",
+            });
         }
         Ok(())
     }

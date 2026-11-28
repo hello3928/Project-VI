@@ -9,6 +9,10 @@
 //! offset, bias, compare value, derivatives, coordinates, then LOD or
 //! clamp. Cube coordinates arrive as the console's face coordinates
 //! (`v_cube*` and the face id) and are turned back into a direction.
+//! With `A16` the coordinates, LOD and clamp are 16-bit halves, two per
+//! dword, while offset, bias (a half in its own dword) and compare value
+//! keep a dword each. `TFE` adds a residency code after the data, 0 since
+//! every host texture is resident.
 //!
 //! Typed buffer loads and stores read raw dwords and convert them as the
 //! format says: the instruction's (`tbuffer_*`), or the descriptor's word 3
@@ -91,6 +95,22 @@ impl Addr {
         Ok(part.to_vec())
     }
 
+    /// The dwords from here on as 16-bit components, two per dword, low
+    /// half first (`A16`): floats widened to 32 bits, or integers sign
+    /// extended.
+    fn halves(&mut self, float: bool) {
+        let rest = self.words.split_off(self.next);
+        for w in rest {
+            if float {
+                self.words.push(format!("asuint(f16tof32({w}))"));
+                self.words.push(format!("asuint(f16tof32({w} >> 16))"));
+            } else {
+                self.words.push(format!("asuint((asint({w}) << 16) >> 16)"));
+                self.words.push(format!("asuint(asint({w}) >> 16)"));
+            }
+        }
+    }
+
     /// The next `n` dwords where `present`.
     fn take_if(&mut self, present: bool, n: usize) -> Result<Option<Vec<String>>, Refusal> {
         if present {
@@ -131,14 +151,19 @@ fn sampler_slot(cx: &mut Cx<'_>, at: OpRef) -> Result<String, Refusal> {
             cx.iface.add_sampler(table, fixed);
             Ok(format!("vi_sampler_slot({i})"))
         }
+        // A fixed sampler takes a free host constant, else an entry of
+        // the fixed-sampler table.
         Desc::Constant(words) => {
-            let k = cx
+            if let Some(k) = cx
                 .iface
                 .host_constant(HostConstant::ImmediateSampler(words))
-                .ok_or(Refusal::Descriptor(
-                    "more fixed samplers than host constants",
-                ))?;
-            Ok(format!("vi_hc({k})"))
+            {
+                return Ok(format!("vi_hc({k})"));
+            }
+            let k = cx.iface.fixed_sampler(words).ok_or(Refusal::Descriptor(
+                "more fixed samplers than the table holds",
+            ))?;
+            Ok(format!("vi_fixed_samplers[{k}]"))
         }
         Desc::Words(_) => Err(Refusal::Descriptor("a sampler built in code")),
     }
@@ -183,19 +208,18 @@ pub(super) fn lower(
         return Err(Refusal::Inconsistent("an image op without image fields"));
     };
     let name = inst.name();
-    if i.tfe || i.lwe || i.a16 || shape.extras & ex::G16 != 0 {
-        return Err(Refusal::Form {
-            op: name,
-            what: "TFE, LWE or 16-bit addresses",
-        });
-    }
+    check_modes(name, &i, shape.kind, shape.extras)?;
     let mut dim = DIMS[usize::from(i.dim & 7)];
     if dim == TextureDim::Cube && name.contains("array") {
         dim = TextureDim::CubeArray;
     }
     let words = address_values(cx, op, &i)?;
     let mut addr = Addr { words, next: 0 };
-    match shape.kind {
+    // Samples take their 32-bit extras (offset, bias, compare) first.
+    if i.a16 && !matches!(shape.kind, ImageKind::Sample | ImageKind::Gather) {
+        addr.halves(shape.kind == ImageKind::GetLod);
+    }
+    let mut out = match shape.kind {
         ImageKind::Sample | ImageKind::Gather => sample(
             cx,
             at,
@@ -211,6 +235,45 @@ pub(super) fn lower(
         ImageKind::ResInfo => resinfo(cx, at, op, &i, dim, &mut addr),
         ImageKind::GetLod => get_lod(cx, at, op, &i, dim, &mut addr),
         _ => Err(Refusal::Opcode(name)),
+    }?;
+    if i.tfe {
+        residency(cx, op, &i, shape.kind, &mut out);
+    }
+    Ok(out)
+}
+
+/// The modes an image op may use: TFE on reads, 16-bit addresses where no
+/// derivatives come with them; not LWE or 16-bit derivatives.
+fn check_modes(name: &'static str, i: &Image, kind: ImageKind, extras: u8) -> Result<(), Refusal> {
+    let refuse = |what| Err(Refusal::Form { op: name, what });
+    if i.lwe {
+        return refuse("LWE (a LOD warning)");
+    }
+    if extras & ex::G16 != 0 || (i.a16 && extras & ex::DERIV != 0) {
+        return refuse("16-bit derivatives");
+    }
+    let reads = matches!(
+        kind,
+        ImageKind::Sample | ImageKind::Gather | ImageKind::Load
+    );
+    if i.tfe && !reads {
+        return refuse("TFE on an op that returns no texels");
+    }
+    Ok(())
+}
+
+/// `TFE`: the dword after the data is the texel's residency code, 0 for a
+/// resident texel, which every host texture is.
+fn residency(cx: &Cx<'_>, op: &Op, i: &Image, kind: ImageKind, out: &mut OpOut) {
+    let texels = if kind == ImageKind::Gather {
+        4
+    } else {
+        i.dmask.count_ones()
+    };
+    let dwords = if i.d16 { texels.div_ceil(2) } else { texels };
+    let status = u8::try_from(dwords).unwrap_or(u8::MAX);
+    if let Some(v) = op_reg(i.data, status).and_then(|r| cx.p.ir.write(op, r)) {
+        out.def(v, "0u");
     }
 }
 
@@ -312,6 +375,35 @@ fn sample_call(
     Ok(call)
 }
 
+/// What a sample takes before its derivatives: the offset (as the
+/// call's argument), bias and compare value, a dword each; with `A16` the
+/// bias is a half, and the address from there on is unpacked.
+type Extras = (Option<String>, Option<Vec<String>>, Option<Vec<String>>);
+
+fn sample_extras(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    i: &Image,
+    (extras, dim): (u8, TextureDim),
+    a: &mut Addr,
+) -> Result<Extras, Refusal> {
+    let offset = if extras & ex::OFFSET != 0 {
+        a.take(1)?;
+        Some(offset_arg(cx, op, i, dim)?)
+    } else {
+        None
+    };
+    let mut bias = a.take_if(extras & ex::BIAS != 0, 1)?;
+    let cmp = a.take_if(extras & ex::COMPARE != 0, 1)?;
+    if i.a16 {
+        if let Some(b) = bias.as_mut() {
+            b[0] = format!("asuint(f16tof32({}))", b[0]);
+        }
+        a.halves(true);
+    }
+    Ok((offset, bias, cmp))
+}
+
 fn sample(
     cx: &mut Cx<'_>,
     at: OpRef,
@@ -328,14 +420,7 @@ fn sample(
             what: "sampling a multisampled image",
         });
     }
-    let offset = if extras & ex::OFFSET != 0 {
-        a.take(1)?;
-        Some(offset_arg(cx, op, i, dim)?)
-    } else {
-        None
-    };
-    let bias = a.take_if(extras & ex::BIAS != 0, 1)?;
-    let cmp = a.take_if(extras & ex::COMPARE != 0, 1)?;
+    let (offset, bias, cmp) = sample_extras(cx, op, i, (extras, dim), a)?;
     let deriv = match a.take_if(extras & ex::DERIV != 0, nderiv)? {
         Some(dx) => Some((dx, a.take(nderiv)?)),
         None => None,
@@ -375,13 +460,28 @@ fn sample(
     out.pure.push(format!(
         "[branch] if (ts != 0xFFFFFFFFu && ss != 0xFFFFFFFFu) {{ {ty}<float4> T = ResourceDescriptorHeap[NonUniformResourceIndex(ts)]; {sampler_ty} S = SamplerDescriptorHeap[NonUniformResourceIndex(ss)]; {r} = T.{call}; }} }}"
     ));
-    write_channels(cx, op, i, &r, &mut out);
+    if kind == ImageKind::Gather {
+        write_gather(cx, op, i, &r, &mut out);
+    } else {
+        write_channels(cx, op, i, &r, &mut out);
+    }
     Ok(out)
 }
 
 /// Writes the channels of `dmask` from the `float4` `r` (or `uint4` bits).
 fn write_channels(cx: &Cx<'_>, op: &Op, i: &Image, r: &str, out: &mut OpOut) {
     let chans: Vec<usize> = (0..4).filter(|c| i.dmask >> c & 1 != 0).collect();
+    write_these(cx, op, i, r, &chans, out);
+}
+
+/// The four texels of a gather: its mask picks the channel gathered, and
+/// all four values are written.
+fn write_gather(cx: &Cx<'_>, op: &Op, i: &Image, r: &str, out: &mut OpOut) {
+    write_these(cx, op, i, r, &[0, 1, 2, 3], out);
+}
+
+/// Writes components `chans` of the `float4` `r` to the data VGPRs.
+fn write_these(cx: &Cx<'_>, op: &Op, i: &Image, r: &str, chans: &[usize], out: &mut OpOut) {
     let comp = ["x", "y", "z", "w"];
     if i.d16 {
         let dsts = data_dsts(cx, op, i, chans.len().div_ceil(2));
@@ -654,6 +754,56 @@ fn get_lod(
 }
 
 /// `buffer_*_format_*` and `tbuffer_*`: typed buffer accesses.
+/// `buffer_store_format_xyzw` (and `_d16_`) through a typed view of a
+/// table: the four channels as floats, which the view converts to its
+/// format (16-bit data as halves). Fewer channels would leave the
+/// format's others unchanged, which a typed view cannot write alone, and
+/// a typed store to memory would need the format's encoding: both are
+/// refused.
+fn typed_store(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    (name, chans, d16): (&'static str, usize, bool),
+    b: &Buffer,
+    desc: &Desc,
+    (index, offset): (&str, &str),
+) -> Result<OpOut, Refusal> {
+    let refuse = |what| Err(Refusal::Form { op: name, what });
+    if chans != 4 {
+        return refuse("a typed store of fewer channels than four");
+    }
+    let Desc::Table {
+        address,
+        table,
+        offset: fixed_at,
+    } = desc
+    else {
+        return refuse("a typed store to memory");
+    };
+    let data = b
+        .data
+        .ok_or(Refusal::Inconsistent("a typed store without data"))?;
+    let mut values = Vec::new();
+    for k in 0..4u8 {
+        let v = if d16 {
+            let word = cx.operand(op, data, k / 2)?;
+            format!("f16tof32({word} >> {}u)", 16 * (k % 2))
+        } else {
+            format!("asfloat({})", cx.operand(op, data, k)?)
+        };
+        values.push(v);
+    }
+    let (i, fixed) = view_index(cx, address, *table, *fixed_at, false)?;
+    cx.iface.add_view(*table, fixed, ViewKind::Typed, true);
+    cx.iface.view_strides = true;
+    let mut out = OpOut::default();
+    out.effects.push(format!(
+        "vi_typed_store({i}, {index} + ({offset}) / max(vi_view_stride({i}), 1u), float4({}));",
+        values.join(", ")
+    ));
+    Ok(out)
+}
+
 pub(super) fn buffer_format(
     cx: &mut Cx<'_>,
     op: &Op,
@@ -668,10 +818,7 @@ pub(super) fn buffer_format(
     let store = name.contains("store");
     let mut out = OpOut::default();
     if store {
-        return Err(Refusal::Form {
-            op: name,
-            what: "a typed store",
-        });
+        return typed_store(cx, op, (name, chans, d16), b, desc, (index, offset));
     }
     let fmt = match (b.format, desc) {
         (Some(f), _) => hex(u32::from(f)),

@@ -315,6 +315,12 @@ impl Structured {
         &self.bools
     }
 
+    /// Moves the per-lane booleans out (for a stage that extends them),
+    /// leaving only the constants: [`Structured::bools`] is then empty.
+    pub fn take_bools(&mut self) -> Bools {
+        std::mem::take(&mut self.bools)
+    }
+
     /// The blocks, indexed like the IR's; unreachable blocks are `Stop`.
     #[must_use]
     pub fn blocks(&self) -> &[LaneBlock] {

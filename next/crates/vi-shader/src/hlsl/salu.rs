@@ -423,6 +423,17 @@ fn sources(
 }
 
 /// The destination's previous value, for ops that may keep it.
+/// Whether the expression (or SCC rule) of scalar op `name` reads its old
+/// destination (`{d}`, `{D}`).
+fn uses_old_destination(name: &str) -> bool {
+    let reads = |e: &str| e.contains("{d}") || e.contains("{D}");
+    [OPS32, OPS64, OPS64_32]
+        .iter()
+        .flat_map(|t| t.iter())
+        .filter(|(n, ..)| *n == name)
+        .any(|(_, e, scc)| reads(e) || matches!(scc, Scc::Expr(x) if reads(x)))
+}
+
 fn old_destination(
     cx: &mut Cx<'_>,
     op: &Op,
@@ -431,6 +442,12 @@ fn old_destination(
 ) -> Result<(), Refusal> {
     "0u".clone_into(&mut s.d);
     "0u".clone_into(&mut s.hi_d);
+    // Only the ops that keep part of their destination read it: for the
+    // rest the register is a source at most (`s_ff1_i32_b32 s0, s0` of a
+    // lane mask reads it as a ballot, as a source).
+    if !uses_old_destination(inst.name()) {
+        return Ok(());
+    }
     let dst = match inst.fields {
         Fields::Salu(f) => f.dst,
         Fields::Sopk(k) => k.reg,

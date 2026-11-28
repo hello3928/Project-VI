@@ -4,32 +4,41 @@
 //! A branch's arms meet again at the branch block's immediate
 //! post-dominator in the graph without back edges; the code from there
 //! follows the `if`. A loop header opens a `for (;;)` whose body runs from
-//! the header: an edge back to it is `continue`, an edge to the loop's one
-//! exit block is `break`. What these statements cannot say is refused: a
-//! loop with several exit blocks, a jump out of more than one loop, a
-//! block reached twice. Phis are copies on the edges, written in two
+//! the header: an edge back to it is `continue`, an edge to an exit block
+//! is `break`. A loop with several exit blocks records which one a lane
+//! leaves for (`ex<n>`) before it breaks, and after the loop an `if` per
+//! exit runs that exit's code up to where the exits meet again (their
+//! nearest common post-dominator). What these statements cannot say is
+//! refused: a jump out of more than one loop, a block with wave-wide
+//! operations reached twice. Phis are copies on the edges, written in two
 //! steps where one could read another. The walk is an explicit task
-//! stack; every block is written at most once.
+//! stack; a block is written more than once only within a bound.
 
 use std::collections::HashMap;
 
 use super::emit::{Cx, emit_op};
 use super::{Refusal, bools};
 use crate::cfg::BlockId;
-use crate::ir::OpRef;
-use crate::structure::{Bool, BranchKind, LaneExit};
+use crate::ir::{OpClass, OpRef};
+use crate::structure::{Bool, BranchKind, LaneExit, LaneOpKind};
 
 /// Tasks per block the walk may take before it is called a bug.
 const TASKS_PER_BLOCK: usize = 16;
 /// Ops a program may have written twice to rebuild its joins.
 const DUPLICATE_OPS: usize = 4096;
+/// Exit blocks one loop may have.
+const MAX_LOOP_EXITS: usize = 64;
 
 /// A natural loop as the walk needs it.
 struct Loop {
     header: BlockId,
     /// Sorted.
     blocks: Vec<BlockId>,
-    exit: Option<BlockId>,
+    /// The blocks outside it that its edges lead to, in the order its
+    /// blocks reach them.
+    exits: Vec<BlockId>,
+    /// Where the exits meet again, when there are several.
+    join: Option<BlockId>,
 }
 
 impl Loop {
@@ -47,6 +56,10 @@ enum Task {
     Lines(Vec<String>),
     Close,
     Reopen,
+    /// `} else if (...) {`.
+    ReopenIf(String),
+    /// A line that opens a block.
+    Open(String),
     PopLoop,
 }
 
@@ -63,14 +76,15 @@ struct Walk {
 
 pub(super) fn emit_body(cx: &mut Cx<'_>) -> Result<(), Refusal> {
     let n = cx.p.cfg.blocks().len();
-    let loops = loops(cx)?;
+    let ipdom = post_dominators(cx);
+    let loops = loops(cx, &ipdom)?;
     let by_header = loops
         .iter()
         .enumerate()
         .map(|(i, l)| (l.header, i))
         .collect();
     let mut w = Walk {
-        ipdom: post_dominators(cx),
+        ipdom,
         loops,
         by_header,
         ctx: Vec::new(),
@@ -103,6 +117,8 @@ fn run(cx: &mut Cx<'_>, w: &mut Walk, task: Task) -> Result<(), Refusal> {
         }
         Task::Close => cx.out.close("}"),
         Task::Reopen => cx.out.reopen("} else {"),
+        Task::ReopenIf(cond) => cx.out.reopen(&format!("}} else if ({cond}) {{")),
+        Task::Open(line) => cx.out.open(&line),
         Task::PopLoop => {
             w.ctx.pop();
             Ok(())
@@ -111,7 +127,8 @@ fn run(cx: &mut Cx<'_>, w: &mut Walk, task: Task) -> Result<(), Refusal> {
 }
 
 /// Where a walk reaching `cur` stops: at the region's end, or at a jump
-/// back to the loop's header or out to its exit.
+/// back to the loop's header or out to an exit (which a loop with several
+/// records first).
 fn stops_at(
     cx: &mut Cx<'_>,
     w: &Walk,
@@ -130,7 +147,10 @@ fn stops_at(
         cx.out.line("continue;")?;
         return Ok(true);
     }
-    if Some(cur) == lp.exit {
+    if let Some(k) = lp.exits.iter().position(|&e| e == cur) {
+        if lp.exits.len() > 1 {
+            cx.out.line(&format!("ex{l} = {k}u;"))?;
+        }
         cx.out.line("break;")?;
         return Ok(true);
     }
@@ -198,10 +218,24 @@ fn seq(
 /// Allows writing block `b` again (a join that two arms reach without
 /// sharing a post-dominator, as in `if (a) { if (b) goto out; } x; out:`):
 /// each lane runs one copy, so a block with nothing wave-wide in it means
-/// the same written twice. Bounded by [`DUPLICATE_OPS`].
+/// the same written twice. Per-lane work that only looks like a lane op
+/// (LDS accesses, the lane index, a lane write, a discard) is the same in
+/// either copy; what reads other lanes, tests the wave, waits for the
+/// group or sends a message (the mesh output counts) is not. Bounded by
+/// [`DUPLICATE_OPS`].
 fn duplicate(cx: &Cx<'_>, w: &mut Walk, b: BlockId) -> Result<(), Refusal> {
-    let ops = cx.p.ir.block(b).map_or(0, |x| x.ops.len());
-    let wave_wide = cx.lane_ops.keys().any(|at| at.block == b)
+    let block = cx.p.ir.block(b);
+    let ops = block.map_or(0, |x| x.ops.len());
+    let per_lane = |k: &LaneOpKind| {
+        matches!(
+            k,
+            LaneOpKind::Lds | LaneOpKind::LaneIndex | LaneOpKind::WriteLane
+        )
+    };
+    let wave_wide = cx
+        .lane_ops
+        .iter()
+        .any(|(at, kinds)| at.block == b && !kinds.iter().all(per_lane))
         || matches!(
             cx.p.structured.blocks().get(b.index()).map(|l| l.exit),
             Some(LaneExit::Branch {
@@ -209,10 +243,17 @@ fn duplicate(cx: &Cx<'_>, w: &mut Walk, b: BlockId) -> Result<(), Refusal> {
                 ..
             })
         )
-        || cx.discards.keys().any(|at| at.block == b);
+        || block.is_some_and(|x| {
+            x.ops
+                .iter()
+                .any(|op| matches!(op.class, OpClass::Barrier | OpClass::Message))
+        });
     w.duplicated = w.duplicated.saturating_add(ops.max(1));
-    if wave_wide || w.duplicated > DUPLICATE_OPS {
-        return Err(Refusal::Flow("a block reached twice"));
+    if wave_wide {
+        return Err(Refusal::Flow("a block with wave-wide ops reached twice"));
+    }
+    if w.duplicated > DUPLICATE_OPS {
+        return Err(Refusal::Flow("more code reached twice than the bound"));
     }
     Ok(())
 }
@@ -225,12 +266,15 @@ fn open_loop(
 ) -> Result<(), Refusal> {
     let lp = &w.loops[l];
     let header = lp.header;
-    if let Some(exit) = lp.exit {
-        w.tasks.push(Task::Seq {
+    let several = lp.exits.len() > 1;
+    match lp.exits.as_slice() {
+        [] => {}
+        &[exit] => w.tasks.push(Task::Seq {
             at: exit,
             stop,
             fresh: false,
-        });
+        }),
+        _ => dispatch(w, l, stop),
     }
     let exits = loop_exit_values(cx, header, l)?;
     if !exits.is_empty() {
@@ -245,8 +289,46 @@ fn open_loop(
     });
     w.ctx.push(l);
     cx.out.line(&format!("uint it{l} = 0u;"))?;
+    if several {
+        cx.out.line(&format!("uint ex{l} = 0u;"))?;
+    }
     cx.out.open("[loop] for (;;) {")?;
     cx.out.line(&format!("it{l} += 1u;"))
+}
+
+/// The code after loop `l` of several exits: an `if` per exit, on the
+/// exit the lane recorded, each running its exit's code up to where the
+/// exits meet again; then the code from there. A meeting point outside
+/// the enclosing loop is never reached that way (each arm leaves that
+/// loop first), so the arms run to their own `break` or `continue`.
+fn dispatch(w: &mut Walk, l: usize, stop: Option<BlockId>) {
+    let lp = &w.loops[l];
+    let exits = lp.exits.clone();
+    let join = lp
+        .join
+        .filter(|j| w.ctx.last().is_none_or(|&p| w.loops[p].contains(*j)));
+    if let Some(j) = join {
+        w.tasks.push(Task::Seq {
+            at: j,
+            stop,
+            fresh: false,
+        });
+    }
+    w.tasks.push(Task::Close);
+    let arm_stop = join.or(stop);
+    for (k, &e) in exits.iter().enumerate().rev() {
+        w.tasks.push(Task::Seq {
+            at: e,
+            stop: arm_stop,
+            fresh: false,
+        });
+        if k + 1 == exits.len() {
+            w.tasks.push(Task::Reopen);
+        } else if k > 0 {
+            w.tasks.push(Task::ReopenIf(format!("ex{l} == {k}u")));
+        }
+    }
+    w.tasks.push(Task::Open(format!("if (ex{l} == 0u) {{")));
 }
 
 /// Scalars the loop at `header` leaves to code after it, where lanes left
@@ -286,7 +368,14 @@ fn branch(
     (when, kind, taken, not_taken): (Bool, BranchKind, BlockId, BlockId),
     stop: Option<BlockId>,
 ) -> Result<(), Refusal> {
-    let join = w.ipdom.get(cur.index()).copied().flatten();
+    // Arms that meet only outside the loop around them each leave it
+    // first, with their own `break` or `continue`.
+    let join = w
+        .ipdom
+        .get(cur.index())
+        .copied()
+        .flatten()
+        .filter(|j| w.ctx.last().is_none_or(|&l| w.loops[l].contains(*j)));
     let cond = bools::expr(cx, when)?;
     let attr = if kind == BranchKind::Uniform {
         "[branch] "
@@ -348,7 +437,8 @@ fn block(cx: &mut Cx<'_>, b: BlockId) -> Result<(), Refusal> {
         let atom = bools::wave_any_atom(cx, b)
             .ok_or(Refusal::Inconsistent("a wave test without an atom"))?;
         let m = bools::expr(cx, mask)?;
-        cx.out.line(&format!("a{atom} = WaveActiveAnyTrue({m});"))?;
+        let any = super::lanes::branch_any(cx, &m)?;
+        cx.out.line(&format!("a{atom} = {any};"))?;
     }
     Ok(())
 }
@@ -408,7 +498,7 @@ fn parallel(cx: &mut Cx<'_>, pairs: Vec<(String, String)>) -> Vec<String> {
     lines
 }
 
-fn loops(cx: &Cx<'_>) -> Result<Vec<Loop>, Refusal> {
+fn loops(cx: &Cx<'_>, ipdom: &[Option<BlockId>]) -> Result<Vec<Loop>, Refusal> {
     let cfg = cx.p.cfg;
     let mut out = Vec::new();
     for info in cx.p.structured.loops() {
@@ -421,16 +511,51 @@ fn loops(cx: &Cx<'_>) -> Result<Vec<Loop>, Refusal> {
                 }
             }
         }
-        if exits.len() > 1 {
-            return Err(Refusal::Flow("a loop with several exit blocks"));
+        if exits.len() > MAX_LOOP_EXITS {
+            return Err(Refusal::Flow("a loop with too many exit blocks"));
         }
+        let join = if exits.len() > 1 {
+            meeting_point(ipdom, &exits)
+        } else {
+            None
+        };
         out.push(Loop {
             header: info.header,
             blocks: info.blocks.clone(),
-            exit: exits.first().copied(),
+            exits,
+            join,
         });
     }
     Ok(out)
+}
+
+/// The nearest block that post-dominates every one of `blocks` (one of
+/// them, possibly), from the immediate post-dominators; `None` where only
+/// the virtual exit does.
+fn meeting_point(ipdom: &[Option<BlockId>], blocks: &[BlockId]) -> Option<BlockId> {
+    // A chain of post-dominators visits each block at most once.
+    let chain = |b: BlockId| -> Vec<BlockId> {
+        let mut out = vec![b];
+        let mut cur = b;
+        for _ in 0..ipdom.len() {
+            match ipdom.get(cur.index()).copied().flatten() {
+                Some(next) => {
+                    out.push(next);
+                    cur = next;
+                }
+                None => break,
+            }
+        }
+        out
+    };
+    let (&first, rest) = blocks.split_first()?;
+    let mut common = chain(first);
+    for &b in rest {
+        let mine = chain(b);
+        let at = common.iter().position(|c| mine.contains(c))?;
+        common.drain(..at);
+    }
+    common.first().copied()
 }
 
 /// Immediate post-dominators in the graph without back edges; `None`
