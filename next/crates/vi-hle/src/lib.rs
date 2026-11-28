@@ -22,6 +22,9 @@
 //! * [`net`]: Winsock and `WinHTTP`, offline.
 //! * [`storage`]: `DirectStorage` (`xcrdapi`).
 //! * [`xg`]: the texture layout library (`xg_xs`).
+//! * [`rpc`]: the RPC runtime's UUID calls (`rpcrt4`).
+//! * [`window`]: the title's window, shown through a stand-in that always
+//!   answers.
 //!
 //! Objects the title holds handles to live in a bounded, generation-checked
 //! table ([`handles`]) owned by the process's [`Runtime`], its only global.
@@ -43,12 +46,14 @@ pub mod net;
 pub mod objects;
 pub mod process;
 pub mod registry;
+pub mod rpc;
 pub mod runtime;
 pub mod storage;
 pub mod sync;
 mod table;
 pub mod threads;
 pub mod time;
+pub mod window;
 pub mod xg;
 
 pub use binding::HleResolver;
@@ -56,7 +61,7 @@ pub use error::HleError;
 pub use files::drives::{Access, DriveError, DriveMap};
 pub use handles::{HandleError, HandleTable, MAX_TITLE_HANDLES, TitleHandle};
 pub use host::HostPolicy;
-pub use process::{CommandLine, TitleImages, end_title};
+pub use process::{CommandLine, LateBinding, TitleImages, end_title};
 pub use registry::{
     Class, Export, Group, Resolution, Status, Symbol, TABLE, resolve, resolve_with,
 };

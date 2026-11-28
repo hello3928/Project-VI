@@ -9,6 +9,7 @@ use std::alloc::Layout;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
+use std::sync::atomic::{AtomicPtr, Ordering};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, RtlAddFunctionTable,
     RtlDeleteFunctionTable,
@@ -18,6 +19,9 @@ use windows_sys::Win32::System::Memory::{
     PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     VirtualProtect,
 };
+
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, TlsAlloc, TlsFree, TlsGetValue, TlsSetValue,
 };
@@ -311,6 +315,96 @@ impl TlsSlot {
         }
         Ok(())
     }
+
+    /// Sets the value of another running thread, `thread`: the slot's entry
+    /// in that thread's TEB is written, as the OS loader fills the slots of
+    /// the threads that already run when it loads a DLL. A slot past the
+    /// 64 inline ones needs the thread's expansion array, which exists only
+    /// once that thread has used one; without it this fails.
+    pub(crate) fn set_for(&self, thread: HANDLE, value: *const c_void) -> Result<(), ImageError> {
+        let teb = teb_of(thread)?;
+        let index = usize::try_from(self.index).map_err(|_| ImageError::last_os("TlsAlloc"))?;
+        let entry = if index < INLINE_SLOTS {
+            teb.wrapping_add(TEB_TLS_SLOTS / 8 + index)
+        } else {
+            let pointer = teb.wrapping_add(TEB_TLS_EXPANSION / 8);
+            // SAFETY: the TEB of a live thread of this process: its
+            // expansion pointer is a readable, aligned word.
+            let expansion = unsafe { AtomicPtr::from_ptr(pointer) }.load(Ordering::Acquire);
+            if expansion.is_null() {
+                return Err(ImageError::Os {
+                    call: "TlsExpansionSlots",
+                    code: 0,
+                });
+            }
+            expansion
+                .cast::<*mut c_void>()
+                .wrapping_add(index - INLINE_SLOTS)
+        };
+        // SAFETY: the slot's entry for that thread: an aligned word of its
+        // TEB (or expansion array), which only the slot's owner writes.
+        let entry = unsafe { AtomicPtr::from_ptr(entry) };
+        entry.store(value.cast_mut(), Ordering::Release);
+        Ok(())
+    }
+}
+
+/// TLS slots held inline in a TEB.
+const INLINE_SLOTS: usize = 64;
+/// `TEB.TlsSlots` on x64.
+const TEB_TLS_SLOTS: usize = 0x1480;
+/// `TEB.TlsExpansionSlots` on x64.
+const TEB_TLS_EXPANSION: usize = 0x1780;
+
+/// `THREAD_BASIC_INFORMATION`.
+#[repr(C)]
+struct ThreadBasicInformation {
+    exit_status: i32,
+    /// The TEB, as words.
+    teb: *mut *mut c_void,
+    client_id: [usize; 2],
+    affinity: usize,
+    priority: i32,
+    base_priority: i32,
+}
+
+/// The TEB of thread `thread` of this process, as words.
+fn teb_of(thread: HANDLE) -> Result<*mut *mut c_void, ImageError> {
+    type Query = unsafe extern "system" fn(HANDLE, i32, *mut c_void, u32, *mut u32) -> i32;
+    // SAFETY: ntdll is loaded in every process; a NUL-terminated name.
+    let ntdll = unsafe { GetModuleHandleA(c"ntdll.dll".as_ptr().cast()) };
+    // SAFETY: as above.
+    let query = unsafe { GetProcAddress(ntdll, c"NtQueryInformationThread".as_ptr().cast()) };
+    let query = query.ok_or(ImageError::last_os("GetProcAddress"))?;
+    // SAFETY: the export's documented signature.
+    let query =
+        unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, Query>(query) };
+    let mut info = ThreadBasicInformation {
+        exit_status: 0,
+        teb: std::ptr::null_mut(),
+        client_id: [0; 2],
+        affinity: 0,
+        priority: 0,
+        base_priority: 0,
+    };
+    let size = u32::try_from(size_of::<ThreadBasicInformation>()).unwrap_or(0);
+    // SAFETY: `ThreadBasicInformation` (class 0) into a local of its size.
+    let status = unsafe {
+        query(
+            thread,
+            0,
+            (&raw mut info).cast(),
+            size,
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 || info.teb.is_null() {
+        return Err(ImageError::Os {
+            call: "NtQueryInformationThread",
+            code: status.cast_unsigned(),
+        });
+    }
+    Ok(info.teb)
 }
 
 impl Drop for TlsSlot {

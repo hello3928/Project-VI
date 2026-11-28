@@ -99,7 +99,7 @@ fn run(
         println!("not executing  (pass --execute to run the title)");
         return Ok(None);
     }
-    execute::execute(bound, arguments).map(Some)
+    execute::execute(bound, arguments, unimplemented.handler()).map(Some)
 }
 
 /// Ends this process with the title's exit code, at once: after a clean

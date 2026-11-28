@@ -101,7 +101,33 @@ pub extern "system" fn DllMain(_: *mut c_void, reason: u32, _: *mut c_void) -> i
     if reason == DLL_PROCESS_DETACH {
         DETACHES.fetch_add(1, Ordering::Relaxed);
     }
+    if reason == DLL_PROCESS_ATTACH {
+        ATTACHES.fetch_add(1, Ordering::Relaxed);
+    }
     1
+}
+
+const DLL_PROCESS_ATTACH: u32 = 1;
+static ATTACHES: AtomicU32 = AtomicU32::new(0);
+
+/// `DLL_PROCESS_ATTACH` notices seen by `DllMain`.
+#[unsafe(no_mangle)]
+pub extern "system" fn probe_attaches() -> u32 {
+    ATTACHES.load(Ordering::Relaxed)
+}
+
+thread_local! {
+    static BUMPS: std::cell::Cell<u32> = const { std::cell::Cell::new(7) };
+}
+
+/// Adds one to this thread's counter in the DLL's static TLS (7 at first)
+/// and returns it.
+#[unsafe(no_mangle)]
+pub extern "system" fn probe_tls_bump() -> u32 {
+    BUMPS.with(|bumps| {
+        bumps.set(bumps.get() + 1);
+        bumps.get()
+    })
 }
 
 const DLL_PROCESS_DETACH: u32 = 0;

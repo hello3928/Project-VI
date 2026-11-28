@@ -41,12 +41,15 @@ fn build_probe() -> PathBuf {
     target.join("debug")
 }
 
-/// A title folder with the stand-in executable and the DLL it ships.
+/// A title folder with the stand-in executable, the DLL it ships and a
+/// copy of that DLL nothing imports, which it loads at run time.
 fn title_folder(build: &Path) -> tempfile::TempDir {
     let folder = tempfile::tempdir().unwrap();
     for file in ["hle-probe-title.exe", "hle_probe.dll"] {
         std::fs::copy(build.join(file), folder.path().join(file)).unwrap();
     }
+    let late = folder.path().join("hle_probe_late.dll");
+    std::fs::copy(build.join("hle_probe.dll"), late).unwrap();
     folder
 }
 
@@ -93,6 +96,7 @@ fn the_stand_in_title_runs_to_its_exit_code_and_everything_is_released() {
         "alloc hooks    hle-probe-title.exe+",
         "probe: arguments [\"alpha\", \"two words\"]",
         "probe: at exit",
+        "probe: late DLL attached 1, tls 8 here, 8 running, 8 after; freed true, gone true",
         "title ended    code 0x2a",
         "unresolved     hle_probe.dll: pvi-probe-missing.dll!PviProbeNotImplemented called 1 times",
         "unmapped       2 images",

@@ -18,6 +18,7 @@ use crate::audio::AudioHw;
 use crate::error::HleError;
 use crate::files::crt::Crt;
 use crate::files::drives::DriveMap;
+use crate::gdk::Gdk;
 use crate::handles::{HandleTable, MAX_TITLE_HANDLES, TitleHandle};
 use crate::input::InputHub;
 use crate::memory::TitleMemory;
@@ -72,6 +73,7 @@ pub struct Runtime {
     input: OnceLock<Arc<InputHub>>,
     net: OnceLock<Network>,
     storage: OnceLock<Arc<Storage>>,
+    gdk: OnceLock<Gdk>,
 }
 
 /// The process's runtime, made on first use with no drives mounted.
@@ -115,6 +117,7 @@ impl Runtime {
             input: OnceLock::new(),
             net: OnceLock::new(),
             storage: OnceLock::new(),
+            gdk: OnceLock::new(),
         }
     }
 
@@ -325,6 +328,11 @@ impl Runtime {
             let codecs = Arc::new(Codecs::new(TablesSource::UserFiles));
             Arc::new(Storage::with_seams(codecs, self.memory.page_writer()))
         })
+    }
+
+    /// The GDK runtime ([`crate::gdk`]), made on first use.
+    pub fn gdk(&self) -> &Gdk {
+        self.gdk.get_or_init(Gdk::default)
     }
 
     /// The handle table's counters.

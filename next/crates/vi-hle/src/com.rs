@@ -39,6 +39,12 @@ pub(crate) const E_PENDING: HRESULT = hresult(0x8000_000A);
 pub(crate) const E_OUTOFMEMORY: HRESULT = hresult(0x8007_000E);
 /// An argument is invalid.
 pub(crate) const E_INVALIDARG: HRESULT = hresult(0x8007_0057);
+/// The operation was aborted (canceled).
+pub(crate) const E_ABORT: HRESULT = hresult(0x8000_4004);
+/// A method was called at a time it may not be.
+pub(crate) const E_ILLEGAL_METHOD_CALL: HRESULT = hresult(0x8000_000E);
+/// The buffer is too small.
+pub(crate) const E_NOT_SUFFICIENT_BUFFER: HRESULT = hresult(0x8007_007A);
 
 /// `HRESULT_FROM_WIN32(code)`.
 pub(crate) const fn from_win32(code: u32) -> HRESULT {

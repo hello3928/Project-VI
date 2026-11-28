@@ -373,6 +373,38 @@ pub(crate) fn spawn_main(rt: &Runtime, stack_size: usize) -> Result<OwnedHandle,
     Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 
+/// Starts a thread of ours that runs title callbacks (the GDK runtime's
+/// thread pool, say) as a title thread: registered in `rt`'s live list and
+/// set up as every title thread is, so title code finds its TLS, running
+/// `routine(parameter)` with `stack_size` bytes of stack reserved. Returns
+/// a handle that waits for it.
+///
+/// # Errors
+///
+/// As [`Runtime::start_main_thread`].
+///
+/// # Safety
+///
+/// `routine` takes `parameter`, which it owns from the moment the thread
+/// starts; if this fails, `parameter` is still the caller's.
+pub(crate) unsafe fn spawn_worker(
+    rt: &Runtime,
+    routine: unsafe extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+    stack_size: usize,
+) -> Result<OwnedHandle, HleError> {
+    let creation = Creation {
+        attributes: std::ptr::null(),
+        stack_size,
+        flags: STACK_RESERVATION,
+    };
+    let body = Body::Title { routine, parameter };
+    // SAFETY: no title attributes; the routine takes its parameter.
+    let (raw, _) = unsafe { start_thread(rt, body, &creation) }?;
+    // SAFETY: a thread handle the host just made for us, owned by nobody else.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
 /// Makes a title thread running `body`, registered in `rt`'s live list
 /// before it runs; returns its host handle (the caller's) and its id. It
 /// stays suspended if `creation` asks for it.

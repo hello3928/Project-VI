@@ -57,7 +57,7 @@ impl Resolver for TitleDlls<'_> {
 }
 
 /// Our D3D12.X exports (`d3d12_xs.dll`), by name.
-fn gpu_export(dll: &str, symbol: &ImportSymbol) -> Resolution {
+pub(crate) fn gpu_export(dll: &str, symbol: &ImportSymbol) -> Resolution {
     let ImportSymbol::Name { name, .. } = symbol else {
         return Resolution::Unresolved;
     };
