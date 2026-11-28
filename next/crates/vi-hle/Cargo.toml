@@ -16,6 +16,7 @@ thiserror.workspace = true
 tracing.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Globalization",
+    "Win32_Graphics_Gdi",
     "Win32_Media",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
@@ -23,6 +24,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_IO",
     "Win32_System_Performance",
     "Win32_System_ProcessStatus",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]

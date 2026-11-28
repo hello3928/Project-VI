@@ -23,6 +23,8 @@
 //! * [`storage`]: `DirectStorage` (`xcrdapi`).
 //! * [`xg`]: the texture layout library (`xg_xs`).
 //! * [`rpc`]: the RPC runtime's UUID calls (`rpcrt4`).
+//! * [`window`]: the title's window, shown through a stand-in that always
+//!   answers.
 //!
 //! Objects the title holds handles to live in a bounded, generation-checked
 //! table ([`handles`]) owned by the process's [`Runtime`], its only global.
@@ -51,6 +53,7 @@ pub mod sync;
 mod table;
 pub mod threads;
 pub mod time;
+pub mod window;
 pub mod xg;
 
 pub use binding::HleResolver;
