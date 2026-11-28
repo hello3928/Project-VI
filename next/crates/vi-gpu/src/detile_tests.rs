@@ -6,8 +6,8 @@
 use std::time::{Duration, Instant};
 
 use vi_formats::{
-    Dimension, ElementBytes, ElementTexels, Layout, LinearPitch, Subresource, SurfaceDesc,
-    SwizzleMode,
+    AddrConfig, Dimension, ElementBytes, ElementTexels, Layout, LinearPitch, Subresource,
+    SurfaceDesc, SwizzleMode,
 };
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT,
@@ -247,6 +247,59 @@ fn the_gpu_pass_detiles_as_the_cpu_reference_does() {
     assert_eq!(host.removed_reason(), None);
 }
 
+/// The pipe and bank XOR modes, thin and thick, on both console
+/// configurations and with a surface's own pipe and bank XOR.
+#[test]
+fn the_gpu_pass_detiles_the_xor_modes_as_the_cpu_reference_does() {
+    let _serial = crate::xbox::testing::serial();
+    let Some((host, pool, detiler)) = setup() else {
+        return;
+    };
+    let array = |depth_or_array, desc| SurfaceDesc {
+        depth_or_array,
+        ..desc
+    };
+    let volume = |depth_or_array, desc| SurfaceDesc {
+        dimension: Dimension::D3,
+        depth_or_array,
+        ..desc
+    };
+    let d2 = SurfaceDesc::texture_2d;
+    let surfaces = [
+        array(2, d2(300, 200, 9, ElementBytes::B4, SwizzleMode::Sw64kbRX)),
+        d2(333, 77, 3, ElementBytes::B4, SwizzleMode::Sw64kbZX),
+        d2(129, 300, 4, ElementBytes::B1, SwizzleMode::Sw64kbDX),
+        SurfaceDesc {
+            texels: ElementTexels::Block4x4,
+            ..d2(1024, 512, 11, ElementBytes::B16, SwizzleMode::Sw4kbSX)
+        },
+        array(3, d2(200, 100, 5, ElementBytes::B2, SwizzleMode::Sw64kbST)),
+        d2(70, 50, 2, ElementBytes::B8, SwizzleMode::Sw4kbDX),
+        d2(90, 40, 3, ElementBytes::B8, SwizzleMode::Sw64kbDT),
+        d2(260, 33, 2, ElementBytes::B16, SwizzleMode::Sw64kbSX),
+        volume(19, d2(37, 29, 4, ElementBytes::B8, SwizzleMode::Sw64kbDX)),
+        volume(9, d2(33, 17, 2, ElementBytes::B2, SwizzleMode::Sw64kbZX)),
+        volume(19, d2(21, 13, 5, ElementBytes::B4, SwizzleMode::Sw4kbSX)),
+        volume(40, d2(40, 36, 2, ElementBytes::B1, SwizzleMode::Sw64kbST)),
+    ];
+    let configs = [
+        (AddrConfig::SERIES_X, 0),
+        (AddrConfig::SERIES_S, 0),
+        (AddrConfig::SERIES_X, 0x3c),
+    ];
+    for (config, xor) in configs {
+        for (seed, desc) in surfaces.iter().enumerate() {
+            let l = Layout::for_config(desc, config)
+                .unwrap()
+                .with_pipe_bank_xor(xor);
+            let tiled = noise(usize::try_from(l.size()).unwrap(), seed as u64 + 11);
+            let (rows, _) = detile_on_gpu(&host, &pool, &detiler, &l, &tiled);
+            check(&l, &tiled, &rows);
+        }
+    }
+    assert_eq!(host.removed_reason(), None);
+}
+
 /// The pass's cost against the CPU detiler's: medians of 5, on large
 /// textures. `cargo test -p vi-gpu --release detile -- --ignored
 /// --nocapture`.
@@ -274,32 +327,72 @@ fn the_gpu_pass_costs_less_than_the_cpu_detiler() {
             SurfaceDesc::texture_2d(2048, 2048, 12, ElementBytes::B1, SwizzleMode::Sw64kbD),
         ),
     ];
+    for (name, desc) in cases {
+        measure(&host, &pool, &detiler, name, &Layout::new(&desc).unwrap());
+    }
+}
+
+/// Prints the medians of 5 of `l`'s CPU detile and GPU submission.
+fn measure(host: &HostDevice, pool: &CommandPool, detiler: &Detiler, name: &str, l: &Layout) {
     let median = |mut v: Vec<Duration>| {
         v.sort();
         v[v.len() / 2]
     };
-    for (name, desc) in cases {
-        let l = Layout::new(&desc).unwrap();
-        let tiled = noise(usize::try_from(l.size()).unwrap(), 3);
-        let (subs, total) = plan(&l);
-        let mut linear = vec![0u8; usize::try_from(total).unwrap()];
-        let mut cpu = Vec::new();
-        let mut gpu = Vec::new();
-        for _ in 0..5 {
-            let started = Instant::now();
-            for (sub, at, pitch) in &subs {
-                let at = usize::try_from(*at).unwrap();
-                l.detile_subresource(&tiled, *sub, &mut linear[at..], *pitch)
-                    .unwrap();
-            }
-            cpu.push(started.elapsed());
-            gpu.push(detile_on_gpu(&host, &pool, &detiler, &l, &tiled).1);
+    let tiled = noise(usize::try_from(l.size()).unwrap(), 3);
+    let (subs, total) = plan(l);
+    let mut linear = vec![0u8; usize::try_from(total).unwrap()];
+    let mut cpu = Vec::new();
+    let mut gpu = Vec::new();
+    for _ in 0..5 {
+        let started = Instant::now();
+        for (sub, at, pitch) in &subs {
+            let at = usize::try_from(*at).unwrap();
+            l.detile_subresource(&tiled, *sub, &mut linear[at..], *pitch)
+                .unwrap();
         }
-        eprintln!(
-            "{name}: {} MiB, CPU detile {:?}, GPU submission (detile + copy out + wait) {:?}",
-            l.size() >> 20,
-            median(cpu),
-            median(gpu)
-        );
+        cpu.push(started.elapsed());
+        gpu.push(detile_on_gpu(host, pool, detiler, l, &tiled).1);
+    }
+    eprintln!(
+        "{name}: {} MiB, CPU detile {:?}, GPU submission (detile + copy out + wait) {:?}",
+        l.size() >> 20,
+        median(cpu),
+        median(gpu)
+    );
+}
+
+/// Every addressable mode's cost on a 4096x4096 RGBA8 texture of one
+/// mip, and the thick modes' on a 256x256x256 RGBA8 volume (64 MiB
+/// both): medians of 5. `cargo test -p vi-gpu --release
+/// detile::tests::every_mode -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn every_mode_detiles_a_4096_texture() {
+    let _serial = crate::xbox::testing::serial();
+    let Some((host, pool, detiler)) = setup() else {
+        return;
+    };
+    for mode in SwizzleMode::ALL {
+        let desc = SurfaceDesc::texture_2d(4096, 4096, 1, ElementBytes::B4, mode);
+        let l = Layout::new(&desc).unwrap();
+        if l.is_addressable() {
+            measure(
+                &host,
+                &pool,
+                &detiler,
+                &format!("4096^2 RGBA8 {mode:?}"),
+                &l,
+            );
+        }
+    }
+    for mode in SwizzleMode::ALL {
+        let desc = SurfaceDesc {
+            dimension: Dimension::D3,
+            depth_or_array: 256,
+            ..SurfaceDesc::texture_2d(256, 256, 1, ElementBytes::B4, mode)
+        };
+        if let Some(l) = Layout::new(&desc).ok().filter(Layout::is_thick) {
+            measure(&host, &pool, &detiler, &format!("256^3 RGBA8 {mode:?}"), &l);
+        }
     }
 }
