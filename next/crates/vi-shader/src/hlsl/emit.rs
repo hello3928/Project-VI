@@ -169,9 +169,14 @@ fn hw_stage(native: &NativeProgram) -> Result<Stage, Refusal> {
     }
 }
 
+/// How the console wave maps onto host waves. A mesh program cannot
+/// choose its wave size (shader model 6.6), so it is written for the
+/// narrowest host: a 64-lane wave of more than 32 threads as two halves
+/// on any host, which a 64-lane host runs as well.
 fn halves(parts: &Parts<'_>, stage: Stage) -> Halves {
     let wave64 = parts.native.wave == WaveSize::Wave64;
-    if !wave64 || parts.options.host_wave == HostWave::Lanes64 {
+    let host_known = stage != Stage::Mesh;
+    if !wave64 || (host_known && parts.options.host_wave == HostWave::Lanes64) {
         return Halves::Whole;
     }
     let threads: u32 = match &parts.native.io {

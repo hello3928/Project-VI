@@ -8,8 +8,8 @@ use super::{
 };
 use crate::asm::{self, Asm, EXEC, NULL, VCC, int, op, v};
 use crate::container::{
-    ComputeIo, HwStage, NativeProgram, PsInput, RootKind, RootParam, SignatureElement, StageIo,
-    Usage, VsOutput,
+    ComputeIo, HwStage, MeshIo, NativeProgram, PsInput, RootKind, RootParam, SignatureElement,
+    StageIo, Usage, VsOutput,
 };
 use crate::isa::WaveSize;
 
@@ -431,6 +431,85 @@ fn refusals_are_typed() {
     let _ = NULL;
 }
 
+/// `exp <target>` of the VGPRs from `first`, channels `en`.
+fn exp(target: u32, en: u32, first: u32) -> [u32; 2] {
+    [
+        0x3E << 26 | 1 << 12 | target << 4 | en,
+        first | (first + 1) << 8 | (first + 2) << 16 | (first + 3) << 24,
+    ]
+}
+
+/// A mesh program of 64 lanes that allocates 64 vertices and triangles,
+/// sets v1-v4 to 1, 2, 3, 4 and runs `body`.
+pub(super) fn mesh(body: &[u32], clip_cntl: u32) -> NativeProgram {
+    const S_SENDMSG: u32 = 0x10;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 124, asm::LITERAL))
+        .w(64 | 64 << 12)
+        .w(asm::sopp(S_SENDMSG, 9));
+    for k in 1..=4 {
+        a.w(asm::vop1(
+            op::V_MOV_B32,
+            k,
+            int(i32::try_from(k).unwrap_or(0)),
+        ));
+    }
+    a.i(body).end();
+    NativeProgram {
+        stage: HwStage::Ms,
+        wave: WaveSize::Wave64,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: Vec::new(),
+        resources: Vec::new(),
+        io: StageIo::Ms(MeshIo {
+            outputs: Vec::new(),
+            clip_cntl,
+            threads: 64,
+            max_vertices: 64,
+            max_primitives: 64,
+            topology: 2,
+        }),
+    }
+}
+
+#[test]
+fn mesh_clip_and_cull_distances_follow_the_clip_control_register() {
+    // Distances 0-2 clip, 3 culls: pos1 is the first distance vector.
+    let mut body = Vec::new();
+    body.extend(exp(12, 0xF, 1));
+    body.extend(exp(13, 0xF, 1));
+    body.extend(exp(20, 1, 1));
+    let p = mesh(&body, 0x0040_0807);
+    let t = ok(&p, Options::default());
+    assert!(
+        t.source.contains("float3 clip0 : SV_ClipDistance0;"),
+        "{}",
+        t.source
+    );
+    assert!(
+        t.source.contains("float4 cull0 : SV_CullDistance0;"),
+        "{}",
+        t.source
+    );
+    assert!(t.source.contains("vi_verts[vi_gi].cull0.x = 0.0f;"));
+    compile(&t);
+    // The misc vector (pos1 here) may carry only the point size.
+    let mut body = Vec::new();
+    body.extend(exp(12, 0xF, 1));
+    body.extend(exp(13, 0x4, 1));
+    let r = translate(
+        &mesh(&body, 1 << 21),
+        Signatures::default(),
+        &Options::default(),
+    );
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::Output("an edge flag, layer or viewport export"))
+    );
+}
 #[test]
 fn an_unset_vgpr_that_lanes_only_keep_reads_as_zero() {
     // v_cmpx_eq_u32 0, v2; v_mov_b32 v9, v2; v_mov_b32 v5, v9: the lanes

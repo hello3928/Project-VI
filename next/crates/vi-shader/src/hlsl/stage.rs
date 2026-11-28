@@ -67,6 +67,34 @@ pub(super) struct StageState {
     pub inputs: BTreeMap<u32, (String, u32, u32)>,
     pub lds_dwords: u32,
     pub code: bool,
+    /// Components of the mesh vertex's clip and cull distance vectors 0
+    /// and 1 (`SV_ClipDistance<d>`, `SV_CullDistance<d>`), as
+    /// `PA_CL_VS_OUT_CNTL` enables them; 0 where it enables none.
+    pub clip: [u8; 2],
+    pub cull: [u8; 2],
+}
+
+/// `PA_CL_VS_OUT_CNTL`: the misc vector (point size, edge flag, layer,
+/// viewport) and the two distance vectors are position exports 1-3, in
+/// that order, as these bits enable them.
+const VS_OUT_MISC_VEC_ENA: u32 = 1 << 21;
+const VS_OUT_CCDIST0_VEC_ENA: u32 = 1 << 22;
+const VS_OUT_CCDIST1_VEC_ENA: u32 = 1 << 23;
+/// Distances a vertex may carry, clip and cull together (D3D12).
+const MAX_DISTANCES: u32 = 8;
+
+/// The components each distance vector needs, from the enabled clip
+/// distances (bits 0-7) or cull distances (bits 8-15) of `cntl`.
+fn distance_sizes(cntl: u32, first_bit: u32) -> [u8; 2] {
+    [0, 1].map(|d| {
+        let vec_on = cntl & [VS_OUT_CCDIST0_VEC_ENA, VS_OUT_CCDIST1_VEC_ENA][d] != 0;
+        let bits = (cntl >> (first_bit + 4 * u32::try_from(d).unwrap_or(0))) & 0xF;
+        if vec_on {
+            u8::try_from(u32::BITS - bits.leading_zeros()).unwrap_or(0)
+        } else {
+            0
+        }
+    })
 }
 
 pub(super) fn prepare(cx: &mut Cx<'_>) -> Result<(), Refusal> {
@@ -89,10 +117,25 @@ pub(super) fn prepare(cx: &mut Cx<'_>) -> Result<(), Refusal> {
                     "a mesh topology other than lines or triangles",
                 ));
             }
+            cx.st.clip = distance_sizes(m.clip_cntl, 0);
+            cx.st.cull = distance_sizes(m.clip_cntl, 8);
+            let total: u32 = cx
+                .st
+                .clip
+                .iter()
+                .chain(&cx.st.cull)
+                .map(|&n| u32::from(n))
+                .sum();
+            if total > MAX_DISTANCES {
+                return Err(Refusal::Output("more clip and cull distances than eight"));
+            }
         }
         _ => {}
     }
-    if matches!(cx.stage, Stage::Compute | Stage::Mesh) {
+    // Shader model 6.6 lets only compute programs choose a wave size: a
+    // mesh program is written for whichever the host picks (see
+    // `emit::halves`).
+    if cx.stage == Stage::Compute {
         let lanes = if cx.halves == super::Halves::Whole {
             if cx.wave64 { 64 } else { 32 }
         } else {
@@ -559,6 +602,10 @@ pub(super) fn export(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<OpO
             }
         }
         (Stage::Vertex | Stage::Mesh, 13..=15) if e.en == 0 => {}
+        (Stage::Mesh, t @ 13..=15) => {
+            distance_export(cx, t - 12, &ch, e.en, &mut out)?;
+            wrap_vertex(cx, &mut out.effects);
+        }
         (Stage::Vertex | Stage::Mesh, 32..=63) => {
             param_export(cx, e.target - 32, &ch, e.en, &mut out)?;
         }
@@ -566,6 +613,68 @@ pub(super) fn export(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<OpO
         _ => return Err(Refusal::Output("an export target of this stage")),
     }
     Ok(out)
+}
+
+/// `exp pos<slot>` (1-3) of a mesh program: the misc vector or a
+/// distance vector, in the order `PA_CL_VS_OUT_CNTL` enables them. A
+/// distance the register enables as a clip (or cull) distance is that
+/// component of `SV_ClipDistance<d>` (`SV_CullDistance<d>`); the other
+/// components of the vector are 0, which neither clips nor culls. The
+/// misc vector's point size has no host counterpart and is dropped.
+fn distance_export(
+    cx: &mut Cx<'_>,
+    slot: u8,
+    ch: &[String; 4],
+    en: u8,
+    out: &mut OpOut,
+) -> Result<(), Refusal> {
+    let StageIo::Ms(m) = &cx.p.native.io else {
+        return Err(Refusal::Inconsistent("a mesh program without mesh data"));
+    };
+    let cntl = m.clip_cntl;
+    let vectors: Vec<Option<usize>> = [
+        (VS_OUT_MISC_VEC_ENA, None),
+        (VS_OUT_CCDIST0_VEC_ENA, Some(0)),
+        (VS_OUT_CCDIST1_VEC_ENA, Some(1)),
+    ]
+    .iter()
+    .filter(|(bit, _)| cntl & bit != 0)
+    .map(|&(_, v)| v)
+    .collect();
+    let which = vectors.get(usize::from(slot) - 1).ok_or(Refusal::Output(
+        "a position export the stage does not enable",
+    ))?;
+    let Some(d) = *which else {
+        if en & !1 != 0 {
+            return Err(Refusal::Output("an edge flag, layer or viewport export"));
+        }
+        return Ok(());
+    };
+    for (kind, sizes, first_bit) in [("clip", cx.st.clip, 0), ("cull", cx.st.cull, 8)] {
+        for (c, chan) in ch.iter().enumerate().take(usize::from(sizes[d])) {
+            let bit = first_bit + 4 * d + c;
+            let on = en >> c & 1 != 0 && cntl >> bit & 1 != 0;
+            let value = if on {
+                format!("asfloat({chan})")
+            } else {
+                "0.0f".to_owned()
+            };
+            out.effects.push(format!(
+                "vi_verts[vi_gi].{kind}{d}{} = {value};",
+                swizzle(sizes[d], c)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The component `c` of a vector of `n` floats (none for a scalar).
+fn swizzle(n: u8, c: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        [".x", ".y", ".z", ".w"][c & 3]
+    }
 }
 
 fn wrap_vertex(cx: &Cx<'_>, effects: &mut Vec<String>) {
@@ -719,6 +828,19 @@ fn mesh_open(
         .mesh
         .ok_or(Refusal::Inconsistent("a mesh program without limits"))?;
     let mut vert = vec!["float4 pos : SV_Position;".to_owned()];
+    for (kind, semantic, sizes) in [
+        ("clip", "SV_ClipDistance", cx.st.clip),
+        ("cull", "SV_CullDistance", cx.st.cull),
+    ] {
+        for (d, &n) in sizes.iter().enumerate().filter(|(_, n)| **n > 0) {
+            let ty = if n == 1 {
+                "float".to_owned()
+            } else {
+                format!("float{n}")
+            };
+            vert.push(format!("{ty} {kind}{d} : {semantic}{d};"));
+        }
+    }
     vert.extend(cx.st.attrs.iter().map(|r| format!("uint4 a{r} : ATTR{r};")));
     let mut prim = vec!["bool cull : SV_CullPrimitive;".to_owned()];
     prim.extend(

@@ -49,9 +49,11 @@ Every console parameter export (`exp param<n>`, the vertex or mesh program's out
 
 `SV_Position` is the console's `pos0` export; the pixel program reads `SV_Position` where it reads the position registers, and `SV_IsFrontFace` as 1 or 0.
 
+A mesh program's `exp pos1`-`pos3` are, in this order, the vectors `PA_CL_VS_OUT_CNTL` enables: the misc vector (bit 21), distances 0-3 (bit 22) and distances 4-7 (bit 23). Distance `4d + c` is component `c` of `SV_ClipDistance<d>` where the register enables it as a clip distance (bits 0-7), and of `SV_CullDistance<d>` where it enables it as a cull distance (bits 8-15); each vector is as long as its highest enabled distance, its other components 0 (which neither clips nor culls). Of the misc vector only the point size may be written, and it is dropped (hosts have none); an edge flag, layer or viewport export is refused, as are more than eight distances.
+
 ## Wave size
 
-`Interface::wave_size` is the wave size a compute or mesh program declares (`[WaveSize]`). A 32-lane program runs as it is. A 64-lane program runs whole on a 64-lane host, and on a 32-lane host as two 32-lane halves: console lane `n` is group thread `n mod 64`, in host wave `n / 32`. Operations within a quad, a row of 16 or a half (DPP, `v_permlane16`/`x16`, `ds_swizzle`, the lane index) are exact; ballots, lane reads, first-lane reads and loop-exit values that need the other half are refused, unless the translation is asked to approximate (`Options::approximate_halves`: each half acts as if the other were inactive). A group of at most 32 threads, and every vertex and pixel program, uses one half only, which the console itself can run.
+`Interface::wave_size` is the wave size a compute program declares (`[WaveSize]`). Shader model 6.6 lets no other stage choose one, so a mesh program has none and is written for any host: a 64-lane mesh program of more than 32 threads always runs as two halves, which a 64-lane host runs correctly too. A 32-lane program runs as it is. A 64-lane program runs whole on a 64-lane host, and on a 32-lane host as two 32-lane halves: console lane `n` is group thread `n mod 64`, in host wave `n / 32`. Operations within a quad, a row of 16 or a half (DPP, `v_permlane16`/`x16`, `ds_swizzle`, the lane index) are exact; ballots, lane reads, first-lane reads and loop-exit values that need the other half are refused, unless the translation is asked to approximate (`Options::approximate_halves`: each half acts as if the other were inactive). A group of at most 32 threads, and every vertex and pixel program, uses one half only, which the console itself can run.
 
 ## What a translation result declares
 
@@ -73,5 +75,5 @@ Every console parameter export (`exp param<n>`, the vertex or mesh program's out
 
 Decided by the first working draws, then written here:
 
-- clip and cull distances (`pos1`-`pos3`), and per-primitive inputs of pixel programs;
+- clip and cull distances of vertex programs (their stage data does not carry `PA_CL_VS_OUT_CNTL`), and per-primitive inputs of pixel programs;
 - the first instance: the console's instance id VGPR does not include it, so no program reads host constant 3 yet.
