@@ -157,7 +157,7 @@ fn list_heaps(draw: &DrawState) -> ListHeaps {
 }
 
 /// Sets the device's two host heaps on `list`.
-fn set_host_heaps(gpu: &Gpu, list: &ID3D12GraphicsCommandList) {
+pub(crate) fn set_host_heaps(gpu: &Gpu, list: &ID3D12GraphicsCommandList) {
     let heaps: [Option<ID3D12DescriptorHeap>; 2] = [
         Some(gpu.host_heap(CacheKind::Views).clone()),
         Some(gpu.host_heap(CacheKind::Samplers).clone()),

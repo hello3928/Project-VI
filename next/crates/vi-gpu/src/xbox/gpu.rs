@@ -574,6 +574,11 @@ impl Gpu {
         let Some(section) = self.sections.use_existing(at, bytes) else {
             return Ok(false);
         };
+        // The compute root signature restored after the pass indexes the
+        // host heaps directly, so they are set first (D3D12 asks for
+        // them before such a root signature); setting the same heaps
+        // again changes nothing a draw bound.
+        crate::xbox::bind::set_host_heaps(self, list);
         let restore = Some(self.roots.get(StageSet::Compute));
         let uploaded = texture.upload_on_gpu(&self.device, list, detiler, &section, restore);
         let placed = section.resource().clone();
