@@ -16,9 +16,13 @@ vi-hle.workspace = true
 vi-shader.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# DEFLATE for frame captures' PNG files (`xbox::capture_png`); already
+# in the lock file as vi-formats' zlib oracle.
+miniz_oxide = "0.9.1"
 # Presenting needs the title's window, or one of ours.
 windows-sys = { workspace = true, features = [
     "Win32_Graphics_Gdi",
+    "Win32_System_ProcessStatus",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows.workspace = true

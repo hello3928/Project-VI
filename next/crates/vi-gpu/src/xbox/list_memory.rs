@@ -117,7 +117,8 @@ fn write_on_gpu(this: This, address: u64, words: &[u32]) -> bool {
     let Some((key, offset)) = gpu.resources().at_address(address) else {
         return false;
     };
-    let Some(home) = gpu.buffer(key) else {
+    let lists = crate::xbox::list::recording_lists(this);
+    let Some(home) = gpu.use_buffer(key, lists) else {
         return false;
     };
     let end = offset.saturating_add(4 * words.len() as u64);

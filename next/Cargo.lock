@@ -618,6 +618,7 @@ dependencies = [
  "pvi-formats",
  "tempfile",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -632,6 +633,7 @@ dependencies = [
 name = "vi-gpu"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide",
  "tempfile",
  "thiserror",
  "tracing",

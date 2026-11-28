@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Direct3D12::{
 
 use crate::binding::{Interface, RootSignatures, StageSet, interface};
 use crate::breadcrumbs::ShaderHashes;
+use crate::device::TextureFormats;
 use crate::error::{GpuError, Result};
 use crate::shader::{Refusal, Stage, Translated};
 use crate::xbox::pipeline::Shader;
@@ -139,13 +140,17 @@ pub(crate) struct Builder {
 }
 
 impl Builder {
-    /// The builder for host device `device`, binding with `roots`, with
-    /// [`builder_threads`] threads.
+    /// The builder for host device `device`, whose textures can be
+    /// `textures`, binding with `roots`, with [`builder_threads`] threads.
     ///
     /// # Errors
     /// [`GpuError::Thread`] when a thread cannot start (those started are
     /// ended).
-    pub(crate) fn new(device: &ID3D12Device, roots: &Arc<RootSignatures>) -> Result<Self> {
+    pub(crate) fn new(
+        device: &ID3D12Device,
+        textures: TextureFormats,
+        roots: &Arc<RootSignatures>,
+    ) -> Result<Self> {
         let count = builder_threads();
         let mut builder = Self {
             jobs: Vec::with_capacity(count),
@@ -158,7 +163,7 @@ impl Builder {
             let roots = Arc::clone(roots);
             let thread = std::thread::Builder::new()
                 .name(format!("vi-gpu pipelines {at}"))
-                .spawn(move || build_loop(&device, &roots, &received))
+                .spawn(move || build_loop(&device, &textures, &roots, &received))
                 .map_err(|_| GpuError::Thread { what: "pipeline" })?;
             builder.jobs.push(jobs);
             builder.threads.push(thread);
@@ -194,9 +199,14 @@ impl Drop for Builder {
 
 /// The builder's thread: makes each queued pipeline until the queue
 /// closes.
-fn build_loop(device: &ID3D12Device, roots: &RootSignatures, jobs: &Receiver<Arc<Build>>) {
+fn build_loop(
+    device: &ID3D12Device,
+    textures: &TextureFormats,
+    roots: &RootSignatures,
+    jobs: &Receiver<Arc<Build>>,
+) {
     while let Ok(build) = jobs.recv() {
-        match make(device, roots, &build) {
+        match make(device, textures, roots, &build) {
             Ok(host) => {
                 let _ = build.host.set(host);
                 build.set_status(Status::Ready);
@@ -238,9 +248,11 @@ fn translate(build: &Build) -> core::result::Result<(), NotMade> {
     Ok(())
 }
 
-/// The host pipeline of `build`.
+/// The host pipeline of `build`, on a device whose textures can be
+/// `textures`.
 fn make(
     device: &ID3D12Device,
+    textures: &TextureFormats,
     roots: &RootSignatures,
     build: &Build,
 ) -> core::result::Result<ID3D12PipelineState, NotMade> {
@@ -264,7 +276,7 @@ fn make(
                 .graphics
                 .as_ref()
                 .ok_or(NotMade::Unbindable("graphics state not kept"))?;
-            pipeline_state::make(device, root, build.set, state, &program)
+            pipeline_state::make(device, textures, root, build.set, state, &program)
         }
     }
 }

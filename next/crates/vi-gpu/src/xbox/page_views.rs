@@ -4,10 +4,13 @@
 //! (`crate::binding::page_table`), for as long as it is open.
 //!
 //! When a mapping is forgotten its pages are unmapped at once and its
-//! slots are kept until the pool's retired epoch passes the epoch it was
-//! forgotten at: lists in flight may still name them. No D3D12 call is
-//! made with a lock held: slots are claimed under the cache's lock, the
-//! views written after.
+//! slots are kept for the lists in flight then, until each has passed the
+//! epoch it was forgotten at (`crate::submit::reclaim`): they may have
+//! read the page table before the unmap. No other list can name them: a
+//! recording reaches them only through the page table, which the GPU
+//! reads when it runs the list, and which no longer names them. No D3D12
+//! call is made with a lock held: slots are claimed under the cache's
+//! lock, the views written after.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -21,6 +24,7 @@ use crate::binding::page_table::{MAX_VIEWS_PER_MAPPING, PageTable, VIEW_WINDOW_B
 use crate::descriptor::{CacheKind, HostSlot};
 use crate::error::Result;
 use crate::section::{MAX_SECTION_HEAPS, SectionBuffer};
+use crate::submit::{CommandPool, Holders, Stamp};
 use crate::xbox::gpu::Gpu;
 
 /// One mapping's views.
@@ -35,8 +39,9 @@ struct Views {
 pub(crate) struct PageViews {
     table: PageTable,
     open: Mutex<Vec<Views>>,
-    /// Forgotten mappings' views, with the epoch they were forgotten at.
-    dying: Mutex<Vec<(u64, Views)>>,
+    /// Forgotten mappings' views, stamped with the epoch they were
+    /// forgotten at and the lists in flight then.
+    dying: Mutex<Vec<(Stamp, Views)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -95,10 +100,12 @@ impl PageViews {
         }
     }
 
-    /// Unmaps the forgotten `buffer`; its views go once the GPU passes
-    /// `epoch`.
-    pub(crate) fn forgotten(&self, buffer: &SectionBuffer, epoch: u64) {
+    /// Unmaps the forgotten `buffer`; its views go once the lists of
+    /// `pool` in flight now pass `epoch`.
+    pub(crate) fn forgotten(&self, buffer: &SectionBuffer, epoch: u64, pool: &CommandPool) {
         self.table.unmap(buffer.base(), buffer.bytes());
+        // Read after the unmap: a list submitted later reads the new table.
+        let stamp = Stamp::new(epoch, pool.in_flight());
         let views = {
             let mut open = lock(&self.open);
             let at = open.iter().position(|v| v.base == buffer.base());
@@ -107,20 +114,25 @@ impl PageViews {
         if let Some(views) = views {
             let mut dying = lock(&self.dying);
             if dying.len() < dying.capacity() {
-                dying.push((epoch, views));
+                dying.push((stamp, views));
             }
         }
     }
 
-    /// Frees the views of forgotten mappings the GPU is past `retired`.
-    pub(crate) fn retire(&self, gpu: &Gpu, retired: u64) {
+    /// Mappings viewed, and forgotten ones whose views are kept.
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (lock(&self.open).len(), lock(&self.dying).len())
+    }
+
+    /// Frees the views of forgotten mappings `holders` frees.
+    pub(crate) fn retire(&self, gpu: &Gpu, holders: &Holders) {
         let mut done = [None; 16];
         let mut n = 0;
         {
             let mut dying = lock(&self.dying);
             let mut at = 0;
             while at < dying.len() && n < done.len() {
-                if dying[at].0 <= retired {
+                if holders.frees(dying[at].0) {
                     done[n] = Some(dying.swap_remove(at).1);
                     n += 1;
                 } else {

@@ -29,15 +29,56 @@ struct Entry {
 pub(crate) struct Sections {
     entries: Vec<Entry>,
     bytes: u64,
+    views: Views,
+}
+
+/// The views of console memory, counted against their ceiling.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Views {
+    /// Views mapped now.
+    pub(crate) now: usize,
+    /// The most mapped at once.
+    pub(crate) peak: usize,
+    /// The most that may be.
+    pub(crate) ceiling: usize,
+    /// New views refused at the ceiling.
+    pub(crate) refused: u64,
 }
 
 impl Sections {
-    /// An empty table with room for [`MAX_SECTIONS`].
-    pub(crate) fn new() -> Self {
+    /// An empty table with room for [`MAX_SECTIONS`], whose sections may
+    /// be shown by at most `view_ceiling` views.
+    pub(crate) fn new(view_ceiling: usize) -> Self {
         Self {
             entries: Vec::with_capacity(MAX_SECTIONS),
             bytes: 0,
+            views: Views {
+                now: 0,
+                peak: 0,
+                ceiling: view_ceiling,
+                refused: 0,
+            },
         }
+    }
+
+    /// The views counted.
+    pub(crate) fn views(&self) -> Views {
+        self.views
+    }
+
+    /// Checks that `new` more views stay within the ceiling, counting a
+    /// refusal when they do not.
+    ///
+    /// # Errors
+    /// [`MemoryError::ViewsFull`] past the ceiling.
+    pub(crate) fn view_room(&mut self, new: usize) -> Result<()> {
+        if self.views.now.saturating_add(new) > self.views.ceiling {
+            self.views.refused += 1;
+            return Err(MemoryError::ViewsFull {
+                ceiling: self.views.ceiling,
+            });
+        }
+        Ok(())
     }
 
     /// How many sections it holds.
@@ -89,17 +130,26 @@ impl Sections {
         self.find(id).map(|i| &self.entries[i].section)
     }
 
-    /// Counts `len` bytes of `id` newly shown by a view.
+    /// Counts a new view showing `len` bytes of `id`.
     pub(crate) fn add_mapped(&mut self, id: SectionId, len: u64) {
         let found = self.find(id);
         debug_assert!(found.is_some(), "a view shows a section the table holds");
         if let Some(i) = found {
             self.entries[i].mapped_pages += len / PAGE_SIZE;
         }
+        self.views.now += 1;
+        self.views.peak = self.views.peak.max(self.views.now);
     }
 
-    /// Counts `len` bytes of `id` no longer shown by a view; drops the
-    /// section when nothing keeps it.
+    /// Counts a view unmapped, the moment it is.
+    pub(crate) fn view_unmapped(&mut self) {
+        debug_assert!(self.views.now > 0, "counted in");
+        self.views.now = self.views.now.saturating_sub(1);
+    }
+
+    /// Counts `len` bytes of `id` no longer shown by a view (unmapped and
+    /// counted with [`Sections::view_unmapped`]); drops the section when
+    /// nothing keeps it.
     pub(crate) fn remove_mapped(&mut self, id: SectionId, len: u64) {
         let found = self.find(id);
         debug_assert!(found.is_some(), "a view showed a section the table holds");

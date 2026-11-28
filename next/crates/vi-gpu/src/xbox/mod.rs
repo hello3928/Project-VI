@@ -24,8 +24,11 @@
 //!   a graphics pipeline's fixed-function state; `pipeline_build`: the
 //!   thread that makes host pipelines with the installed translator
 //!   ([`install_translator`]).
-//! - `gpu`: what the device's children share on the host;
+//! - `gpu`: what the device's children share on the host; `counters`:
+//!   the ten-second line of what its pools hold;
 //!   `fixed_samplers`: the samplers programs' code fixes.
+//! - [`capture`]: `PVI_CAPTURE`, the presented frame written as a PNG
+//!   now and then (`capture_png`), outside the repository.
 //! - `hle`: the console APIs of `vi-hle` the objects call.
 //! - [`exports`]: the export table the resolver chain consults.
 //!
@@ -38,6 +41,9 @@ use std::sync::{Mutex, OnceLock};
 use vi_core::RateLimited;
 
 pub(crate) mod bind;
+pub mod capture;
+pub(crate) mod capture_png;
+pub(crate) mod counters;
 pub(crate) mod descriptor_heap;
 pub(crate) mod device;
 pub(crate) mod dxgi;
@@ -153,6 +159,21 @@ pub fn title_written(address: usize, len: usize) {
     if let Some(device) = device::live_device() {
         device.gpu().note_title_write(address as u64, len as u64);
     }
+}
+
+/// Writes the last frame read back for [`capture`] (when it is on) as
+/// `exit.png`, waiting up to [`capture::EXIT_WAIT`]; whether it was
+/// written. A runner calls it when the title has ended.
+#[must_use]
+pub fn write_exit_capture() -> bool {
+    device::live_device()
+        .and_then(|device| {
+            device
+                .gpu()
+                .capture()
+                .map(|c| c.write_last(capture::EXIT_WAIT))
+        })
+        .unwrap_or(false)
 }
 
 /// How many D3D12.X objects the title holds now; zero once it has

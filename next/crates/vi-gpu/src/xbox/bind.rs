@@ -46,7 +46,7 @@ use crate::descriptor::{
     write_sampler,
 };
 use crate::error::{GpuError, Result};
-use crate::submit::Recording;
+use crate::submit::{Recording, Stamp};
 use crate::xbox::descriptor_heap::{self, TitleHeap};
 use crate::xbox::fixed_samplers::{fixed_sampler, fixed_table};
 use crate::xbox::gpu::Gpu;
@@ -126,14 +126,14 @@ pub(crate) fn bind(
         };
         let uses = Uses {
             list,
-            epoch: recording.epoch(),
+            stamp: recording.stamp(),
             textures: &mut draw.textures,
         };
         let data = program_data(gpu, uses, interface, args, &heaps)?;
         bind_user_data(gpu, recording, draw, set, interface, &data)?;
         bind_host_constants(gpu, list, set, interface, &heaps, values)?;
     }
-    bind_tables(gpu, list, set, build, &heaps)?;
+    bind_tables(gpu, recording, set, build, &heaps)?;
     bind_fixed_tables(gpu, list, set, build)?;
     Ok(())
 }
@@ -176,11 +176,11 @@ fn set_root_signature(gpu: &Gpu, list: &ID3D12GraphicsCommandList, set: StageSet
     }
 }
 
-/// Where a draw's views are used: its list, the list's epoch and the
-/// states it put textures in.
+/// Where a draw's views are used: its list, what the recording stamps
+/// what it uses with, and the states it put textures in.
 struct Uses<'a> {
     list: &'a ID3D12GraphicsCommandList,
-    epoch: u64,
+    stamp: Stamp,
     textures: &'a mut TextureStates,
 }
 
@@ -202,7 +202,7 @@ impl Uses<'_> {
         };
         let required = self
             .textures
-            .require(gpu, self.list, self.epoch, &texture, state);
+            .require(gpu, self.list, self.stamp, &texture, state);
         if let Err(error) = required {
             gpu.note_unmade(&error);
         }
@@ -232,7 +232,7 @@ fn program_data(
         };
         let index = base(view.table_dword).wrapping_add(at);
         let access = view_access(view.kind, view.writes);
-        match reference_view(gpu, heap, index, access, uses.epoch) {
+        match reference_view(gpu, heap, index, access, uses.stamp) {
             Ok(slot) => uses.texture(gpu, slot, access),
             Err(error) => gpu.note_unmade(&error),
         }
@@ -244,7 +244,7 @@ fn program_data(
             continue;
         };
         let index = base(sampler.table_dword).wrapping_add(at);
-        if let Err(error) = reference_sampler(gpu, heap, index, uses.epoch) {
+        if let Err(error) = reference_sampler(gpu, heap, index, uses.stamp) {
             gpu.note_unmade(&error);
         }
     }
@@ -267,20 +267,21 @@ fn view_access(kind: ViewKind, writes: bool) -> Access {
     }
 }
 
-/// The host slot of view `index` of title heap `heap`, made if need be.
-fn reference_view(
+/// The host slot of view `index` of title heap `heap`, made if need be,
+/// for the recording `stamp` names.
+pub(crate) fn reference_view(
     gpu: &Gpu,
     heap: &TitleHeap,
     index: u32,
     access: Access,
-    epoch: u64,
+    stamp: Stamp,
 ) -> Result<HostSlot> {
     let id = heap.cached;
     let words: ViewWords = heap.view_words(index)?;
     heap.note_stride(index, &words);
     let begun = gpu
         .cache(CacheKind::Views)
-        .begin_view(id, index, &words, access, epoch)?;
+        .begin_view(id, index, &words, access, stamp)?;
     let (claim, view, dest) = match begun {
         ViewRef::Hit(slot) => return Ok(slot),
         ViewRef::Make { claim, view, dest } => (claim, view, dest),
@@ -288,7 +289,7 @@ fn reference_view(
     let made = TitleViews::new(gpu, access).make_view(gpu.device(), &view, dest);
     let mut cache = gpu.cache(CacheKind::Views);
     match made {
-        Ok(resource) => cache.finish(&claim, resource, epoch),
+        Ok(resource) => cache.finish(&claim, resource, stamp),
         Err(error) => {
             cache.abandon(&claim);
             Err(error)
@@ -296,18 +297,19 @@ fn reference_view(
     }
 }
 
-/// The host slot of sampler `index` of title heap `heap`, made if need be.
-fn reference_sampler(gpu: &Gpu, heap: &TitleHeap, index: u32, epoch: u64) -> Result<HostSlot> {
+/// The host slot of sampler `index` of title heap `heap`, made if need
+/// be, for the recording `stamp` names.
+fn reference_sampler(gpu: &Gpu, heap: &TitleHeap, index: u32, stamp: Stamp) -> Result<HostSlot> {
     let id: TitleHeapId = heap.cached;
     let words = heap.sampler_words(index)?;
     let begun = gpu
         .cache(CacheKind::Samplers)
-        .begin_sampler(id, index, &words, epoch)?;
+        .begin_sampler(id, index, &words, stamp)?;
     match begun {
         SamplerRef::Hit(slot) => Ok(slot),
         SamplerRef::Make { claim, sampler, at } => {
             write_sampler(gpu.device(), &sampler, at);
-            gpu.cache(CacheKind::Samplers).finish(&claim, None, epoch)
+            gpu.cache(CacheKind::Samplers).finish(&claim, None, stamp)
         }
     }
 }
@@ -342,17 +344,20 @@ fn bind_user_data(
     Ok(())
 }
 
-/// Binds the slot tables, the page table and the view-stride table.
+/// Binds the slot tables, the page table and the view-stride table; the
+/// slot tables are kept for the recording's list once their heaps go.
 fn bind_tables(
     gpu: &Gpu,
-    list: &ID3D12GraphicsCommandList,
+    recording: &Recording,
     set: StageSet,
     build: &Build,
     heaps: &ListHeaps,
 ) -> core::result::Result<(), Unbound> {
+    let list = recording.list();
+    let lists = recording.stamp().lists;
     let page_table = gpu.page_table().gpu_address();
     let table = |heap: Option<&TitleHeap>, kind: CacheKind| {
-        heap.and_then(|h| gpu.cache(kind).table_address(h.cached))
+        heap.and_then(|h| gpu.cache(kind).bind_table(h.cached, lists))
     };
     let views = table(heaps.views.as_ref(), CacheKind::Views);
     let samplers = table(heaps.samplers.as_ref(), CacheKind::Samplers);
@@ -490,7 +495,7 @@ fn bind_host_constants(
 
 #[cfg(test)]
 #[path = "bind_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "bind_views_tests.rs"]

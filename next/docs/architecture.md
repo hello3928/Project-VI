@@ -48,7 +48,7 @@ On the console, CPU and GPU share one memory, and the title writes vertex data, 
 
 The cost is that the GPU reads this memory over PCIe (about 25 GB/s on PCIe 4.0 x16) instead of from video memory (360 GB/s on an RTX 3060). That is acceptable for what the CPU writes every frame (constants, dynamic vertices, descriptors), which PC games keep in upload memory anyway. It is not acceptable for what only the GPU touches: render targets, GPU-written buffers, static geometry and textures. Those get a **video-memory home**:
 
-- **Textures** are stored in the console's tiled layouts, which a PC GPU cannot sample, so they need a host texture anyway. A compute pass detiles them on the GPU from the section, not on the CPU. A texture is detiled again only when its memory is written: by the title through the APIs we implement (file reads, DirectStorage, copies), or, for direct CPU stores, by write tracking limited to texture memory.
+- **Textures** are stored in the console's tiled layouts, which a PC GPU cannot sample, so they need a host texture anyway. A compute pass detiles them on the GPU from the section, not on the CPU. A texture is detiled again only when its memory is written: by the title through the APIs we implement (file reads, DirectStorage, copies), or, for direct CPU stores, by write tracking limited to texture memory. Where this stands, and what is missing: [textures.md](textures.md).
 - **Render targets and GPU-only buffers** live in video memory, and the section holds their bytes only when the CPU or a different view needs them, found by the same rule.
 
 Which resources move to video memory is a policy measured in the world, not a guess. The mechanism is fixed by milestone M2.
@@ -61,6 +61,7 @@ Which resources move to video memory is a policy measured in the world, not a gu
 - Only fully committed sections can be heaps, and opening one makes it resident: title GPU memory is committed and resident when the title allocates it, never lazily.
 - A heap holds at most 4 GiB − 64 KiB, so a larger title allocation is several sections.
 - Tile mappings are refused on these heaps, so GPU-side contiguity exists only within one section. Shaders reach title memory through the page table (one descriptor per section, the offset looked up per access), which the design already uses.
+- A view cannot be cut in place, so memory the title remaps a page at a time is one view per 64 KiB page: physical pages. A view costs about 300 bytes of nonpaged pool and 3 to 4 us to map or unmap (`examples/view_cost.rs`; a million views at once still map), so console memory holds at most 2^18. Committed allocations, where every GPU buffer the title makes lies, stay one view each, so a buffer is one heap.
 
 ## Other decisions
 
@@ -73,6 +74,8 @@ The title writes descriptors as raw 32-byte words into heaps in its memory, and 
 ### Submission: the CPU never waits for the GPU
 
 Title command lists are translated into host command lists on the title's thread, as now, and submitted to a queue that **returns at once**. Title fences become host fences. The CPU waits only where the title itself waits (a fence or a query it reads). With no copy-back there is nothing to do after a submission completes.
+
+What a list may read (a descriptor slot, a released resource's host object, the page table's views, a staging buffer) is kept for it, and reclaimed with no wait: each item carries an epoch and the set of pool lists that may read it (the lists that used it, plus, for what the title released, those in flight then), and it is free once none of those lists holds a recording at or below its epoch, being recorded or not yet complete on the GPU (`crates/vi-gpu/src/submit/reclaim.rs`). A single epoch for the whole pool would be simpler, but the title keeps one recording open for the whole run, which would hold everything after it.
 
 ### Every GPU failure names its command
 
@@ -106,7 +109,7 @@ Skipped draws are counted per frame (rate-limited), so a miss shows up in the di
 
 ### Threads and locks
 
-Title threads are host threads, as now. Our own work runs on a fixed set of threads: one submission thread, a worker pool for shader compiles and texture detiling, and a file I/O pool for DirectStorage. Nothing of ours is called from a fault handler, and no lock is held across a system call. Data that many threads read and few write is copied on write, not locked.
+Title threads are host threads, as now. Our own work runs on a fixed set of threads: one submission thread, a worker pool for shader compiles and texture detiling, and a file I/O pool for DirectStorage. Nothing of ours is called from a fault handler, with one exception, for one path: Windows cannot cut a mapped view in place, so unmapping part of a view unmaps all of it and maps the parts that stay back, and a title thread touching those parts in between faults. Physical pages are mapped one view per page, so unmapping or replacing them never cuts a view. A committed allocation stays one view, and decommitting part of one, or mapping physical pages over part of one, still cuts it; for that path only, a vectored handler in `vi-memory` (`console::gaps`), registered by the first such cut, waits out a fault in the cut view and retries it. It takes no lock, allocates nothing, and passes on every other fault. The title made no such cut in 13 runs of its first two minutes, so no handler was registered. No lock is held across a system call. Data that many threads read and few write is copied on write, not locked.
 
 ### Errors, logs and limits
 

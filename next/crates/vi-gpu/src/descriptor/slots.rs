@@ -13,11 +13,14 @@
 //!   not finished may still read it; on the retire list until the fence
 //!   passes its last use.
 //!
-//! Every use is stamped with the fence value of the submission that uses
-//! it (`use_at`); [`SlotBook::set_completed`] says how far the GPU is. A
-//! live slot is evicted only when its last use has completed, and a
+//! Every use is stamped with the recording that uses it (`use_at`: its
+//! epoch and its list, `crate::submit::reclaim`), so a slot's stamp is
+//! the highest epoch that used it and every list that did.
+//! [`SlotBook::set_holders`] says which lists hold which recordings. A
+//! live slot is evicted only when the rule frees its stamp, and a
 //! retiring slot is freed only then, so a slot is never rewritten while a
-//! submission in flight reads it.
+//! recording that may still run, or a submission in flight, reads it. A
+//! recording kept open holds the slots it used, and no others.
 //!
 //! **Twins.** One title descriptor may be read through two host views:
 //! a program that samples a texture and one that writes it, a typed
@@ -43,6 +46,7 @@
 
 use crate::descriptor::decode::ViewWords;
 use crate::error::{GpuError, Result};
+use crate::submit::reclaim::{Holders, Lists, Stamp};
 
 /// The most title heaps one book serves.
 pub const MAX_TITLE_HEAPS: usize = 256;
@@ -56,6 +60,15 @@ pub const MAX_TRACKED_RESOURCES: u32 = 1 << 20;
 
 /// "No slot", "no list member", "no resource".
 const NONE: u32 = u32::MAX;
+
+/// The most live slots a claim looks at, from the least recently used,
+/// for one the rule frees.
+const MAX_EVICT_LOOKS: usize = 64;
+
+/// The most retiring slots [`SlotBook::set_holders`] looks at; those
+/// still read go to the back of the retire list, so the next call looks
+/// at others first.
+const MAX_RETIRE_LOOKS: usize = 4_096;
 
 /// The bits of a key's word 7 that say how the descriptor is used
 /// (`crate::descriptor::cache`'s access): keys that differ only there are
@@ -156,7 +169,8 @@ struct Slot {
     res_next: u32,
     prev: u32,
     next: u32,
-    last_use: u64,
+    /// The recordings that used it: the highest epoch, and their lists.
+    last_use: Stamp,
 }
 
 const EMPTY: Slot = Slot {
@@ -170,7 +184,7 @@ const EMPTY: Slot = Slot {
     res_next: NONE,
     prev: NONE,
     next: NONE,
-    last_use: 0,
+    last_use: Stamp::new(0, Lists::NONE),
 };
 
 /// A doubly linked list threaded through the slots' `prev` and `next`.
@@ -242,7 +256,8 @@ pub(crate) struct SlotBook {
     retiring: List,
     titles: Vec<Option<Box<dyn TableMemory>>>,
     resources: Vec<u32>,
-    completed: u64,
+    /// Which lists held which recordings when the book was last told.
+    holders: Holders,
     counts: SlotCounts,
 }
 
@@ -267,7 +282,7 @@ impl SlotBook {
             retiring: EMPTY_LIST,
             titles,
             resources: vec![NONE; to_usize(max_resources)],
-            completed: 0,
+            holders: Holders::through(0),
             counts: SlotCounts {
                 capacity,
                 free: capacity,
@@ -365,8 +380,9 @@ impl SlotBook {
         heap: TitleHeapId,
         index: u32,
         words: &ViewWords,
-        use_at: u64,
+        use_at: impl Into<Stamp>,
     ) -> Result<Lookup> {
+        let use_at = use_at.into();
         let mut slot = self.entry(heap, index)?;
         if slot == NONE {
             return Ok(Lookup::Miss);
@@ -391,7 +407,8 @@ impl SlotBook {
     }
 
     /// A slot to make a descriptor in: a free one, else the least
-    /// recently used live one whose last use the GPU has finished.
+    /// recently used live one, of the first [`MAX_EVICT_LOOKS`], that no
+    /// recording may still read.
     pub(crate) fn claim(&mut self) -> Result<HostSlot> {
         if self.free.is_empty() {
             self.collect_all();
@@ -400,19 +417,36 @@ impl SlotBook {
             self.counts.free -= 1;
             return Ok(HostSlot(slot));
         }
-        let oldest = self.live.head;
-        if oldest == NONE || self.slots[to_usize(oldest)].last_use > self.completed {
+        let Some(oldest) = self.evictable() else {
             self.counts.refused += 1;
             return Err(GpuError::Full {
                 what: "the host descriptor heap",
                 ceiling: u64::from(self.counts.capacity),
             });
-        }
+        };
         self.unlink_entry(oldest);
         self.counts.evictions += 1;
         self.counts.live -= 1;
         self.slots[to_usize(oldest)] = EMPTY;
         Ok(HostSlot(oldest))
+    }
+
+    /// The least recently used live slot the rule frees, of the first
+    /// [`MAX_EVICT_LOOKS`]: one that a recording kept open uses does not
+    /// stop the ones after it from being evicted.
+    fn evictable(&self) -> Option<u32> {
+        let mut slot = self.live.head;
+        for _ in 0..MAX_EVICT_LOOKS {
+            if slot == NONE {
+                return None;
+            }
+            let s = &self.slots[to_usize(slot)];
+            if self.holders.frees(s.last_use) {
+                return Some(slot);
+            }
+            slot = s.next;
+        }
+        None
     }
 
     /// Gives back a claimed slot whose descriptor could not be made.
@@ -423,7 +457,7 @@ impl SlotBook {
     }
 
     /// Records a claimed slot as holding `words` for entry `index` of
-    /// `heap`, viewing `resource`, used by the submission `use_at`.
+    /// `heap`, viewing `resource`, used by the recording `use_at`.
     pub(crate) fn commit(
         &mut self,
         slot: HostSlot,
@@ -431,8 +465,9 @@ impl SlotBook {
         index: u32,
         words: &ViewWords,
         resource: Option<ResourceId>,
-        use_at: u64,
+        use_at: impl Into<Stamp>,
     ) -> Result<()> {
+        let use_at = use_at.into();
         assert_eq!(
             self.slots[to_usize(slot.0)].state,
             State::Free,
@@ -518,51 +553,66 @@ impl SlotBook {
         }
     }
 
-    /// Retires every slot that views `resource`.
-    pub(crate) fn release_resource(&mut self, resource: ResourceId) {
+    /// Retires every slot that views `resource`; the lists that used
+    /// them, which the resource's host object waits for as well.
+    pub(crate) fn release_resource(&mut self, resource: ResourceId) -> Lists {
         let Some(&first) = self.resources.get(to_usize(resource.0)) else {
-            return;
+            return Lists::NONE;
         };
+        let mut users = Lists::NONE;
         let mut slot = first;
         let mut left = self.slots.len();
         while slot != NONE && left > 0 {
-            let next = self.slots[to_usize(slot)].res_next;
+            let s = &self.slots[to_usize(slot)];
+            let next = s.res_next;
+            users |= s.last_use.lists;
             self.retire(slot);
             self.counts.released += 1;
             slot = next;
             left -= 1;
         }
         debug_assert_eq!(self.resources[to_usize(resource.0)], NONE);
+        users
     }
 
-    /// The GPU has finished every submission up to fence value
-    /// `completed`: retiring slots whose last use it passed are freed.
+    /// Every recording up to epoch `completed` has completed, and nothing
+    /// later is known: [`SlotBook::set_holders`] with
+    /// [`Holders::through`].
     pub(crate) fn set_completed(&mut self, completed: u64) {
-        self.completed = self.completed.max(completed);
-        let mut left = self.slots.len();
-        while left > 0 {
+        self.set_holders(&Holders::through(completed));
+    }
+
+    /// Which lists hold which recordings now: the retiring slots the rule
+    /// frees are freed, of the first [`MAX_RETIRE_LOOKS`]; the others go
+    /// to the back of the retire list.
+    pub(crate) fn set_holders(&mut self, holders: &Holders) {
+        self.holders = *holders;
+        let looks = to_usize(self.counts.retiring).min(MAX_RETIRE_LOOKS);
+        for _ in 0..looks {
             let head = self.retiring.head;
-            if head == NONE || self.slots[to_usize(head)].last_use > self.completed {
+            if head == NONE {
                 break;
             }
             unlink(&mut self.slots, &mut self.retiring, head);
-            self.slots[to_usize(head)] = EMPTY;
-            self.free.push(head);
-            self.counts.retiring -= 1;
-            self.counts.free += 1;
-            left -= 1;
+            if self.holders.frees(self.slots[to_usize(head)].last_use) {
+                self.slots[to_usize(head)] = EMPTY;
+                self.free.push(head);
+                self.counts.retiring -= 1;
+                self.counts.free += 1;
+            } else {
+                push_back(&mut self.slots, &mut self.retiring, head);
+            }
         }
     }
 
-    /// Frees every retiring slot the GPU is past, not only those at the
-    /// front of the retire list (a slot retired late may have been used
-    /// earlier than one retired before it).
+    /// Frees every retiring slot the rule frees, the whole retire list,
+    /// for when no slot is free.
     fn collect_all(&mut self) {
         let mut slot = self.retiring.head;
         let mut left = self.slots.len();
         while slot != NONE && left > 0 {
             let next = self.slots[to_usize(slot)].next;
-            if self.slots[to_usize(slot)].last_use <= self.completed {
+            if self.holders.frees(self.slots[to_usize(slot)].last_use) {
                 unlink(&mut self.slots, &mut self.retiring, slot);
                 self.slots[to_usize(slot)] = EMPTY;
                 self.free.push(slot);
@@ -576,9 +626,9 @@ impl SlotBook {
 
     /// Marks `slot` used by `use_at` and moves it to the back of the use
     /// list.
-    fn touch(&mut self, slot: u32, use_at: u64) {
+    fn touch(&mut self, slot: u32, use_at: Stamp) {
         let s = &mut self.slots[to_usize(slot)];
-        s.last_use = s.last_use.max(use_at);
+        s.last_use = s.last_use.merge(use_at);
         unlink(&mut self.slots, &mut self.live, slot);
         push_back(&mut self.slots, &mut self.live, slot);
     }
@@ -608,7 +658,7 @@ impl SlotBook {
         let s = &mut self.slots[to_usize(slot)];
         s.title_heap = NONE;
         s.title_index = NONE;
-        if s.last_use <= self.completed {
+        if self.holders.frees(s.last_use) {
             *s = EMPTY;
             self.free.push(slot);
             self.counts.free += 1;

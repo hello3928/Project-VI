@@ -50,6 +50,7 @@ use crate::descriptor::{
     ViewWords, table_memory,
 };
 use crate::error::GpuError;
+use crate::submit::Stamp;
 use crate::xbox::device::{DeviceRef, answer_device};
 use crate::xbox::hle::{Allocator, TitleAllocation};
 use crate::xbox::layout::{KIB_64, ResourceDesc};
@@ -150,11 +151,15 @@ impl DescriptorHeapBody {
 impl Drop for DescriptorHeapBody {
     fn drop(&mut self) {
         let gpu = self.device.gpu();
-        let epoch = gpu.pool().epoch();
+        // The lists that bound its slot table are added by the cache.
+        let released = Stamp::new(gpu.pool().epoch(), gpu.pool().in_flight());
         if let Some((kind, heap)) = self.cached.take()
-            && let Err(error) = gpu.cache(kind).remove_title_heap(heap, epoch)
+            && let Err(error) = gpu.cache(kind).remove_title_heap(heap, released)
         {
             tracing::warn!(%error, "a descriptor heap was not in the cache");
+        }
+        if let Some(memory) = self.memory.take() {
+            gpu.free_title_memory(memory);
         }
     }
 }

@@ -17,8 +17,11 @@
 //! builder thread reads nothing of the title's. A subobject left out keeps
 //! D3D12's default. The host pipeline takes the state as it is, except:
 //! rectangles and quads are drawn as triangles; the console's depth
-//! formats become the 32-bit float depth formats with stencil; blending
-//! is turned off on integer render targets, which D3D12 refuses to blend;
+//! formats become the 32-bit float depth formats with stencil; render
+//! targets of formats the host holds wider are named in the wider format
+//! (`crate::xbox::formats::target_format`), as their textures are made;
+//! blending is turned off on integer render targets, which D3D12 refuses
+//! to blend;
 //! and the input layout keeps only the elements the vertex program
 //! declares it reads (`Interface::vertex_inputs`), since a translated
 //! program may fetch its vertices itself.
@@ -40,6 +43,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::PCSTR;
 
 use crate::binding::StageSet;
+use crate::device::TextureFormats;
 use crate::error::GpuError;
 use crate::shader::{Stage, Translated};
 use crate::xbox::formats;
@@ -357,9 +361,10 @@ fn bytecode(program: Option<&Translated>) -> D3D12_SHADER_BYTECODE {
 }
 
 /// The host pipeline of `state` and the programs `program` finds by
-/// stage, bound with `root`.
+/// stage, bound with `root`, on a device whose textures can be `textures`.
 pub(crate) fn make<'a>(
     device: &ID3D12Device,
+    textures: &TextureFormats,
     root: &ID3D12RootSignature,
     set: StageSet,
     state: &GraphicsState,
@@ -372,7 +377,7 @@ pub(crate) fn make<'a>(
     let (inputs, input_count) = host_inputs(state, Some(vertex));
     let mut targets = [DXGI_FORMAT(0); 8];
     for (to, &from) in targets.iter_mut().zip(&state.targets) {
-        *to = DXGI_FORMAT(formats::host_format(from).cast_signed());
+        *to = DXGI_FORMAT(formats::target_format(from, textures).cast_signed());
     }
     let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         pRootSignature: core::mem::ManuallyDrop::new(Some(root.clone())),

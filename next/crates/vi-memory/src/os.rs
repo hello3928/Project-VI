@@ -11,16 +11,26 @@
 //! is split by freeing part of it with `MEM_PRESERVE_PLACEHOLDER` and
 //! joined with neighbours by freeing their union with
 //! `MEM_COALESCE_PLACEHOLDERS`.
+//!
+//! The fault handler of [`crate::console::gaps`] is registered here too,
+//! and unpacks the exception record; deciding is the module's.
 
 use core::ffi::c_void;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, EXCEPTION_ACCESS_VIOLATION, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    AddVectoredExceptionHandler, EXCEPTION_POINTERS, RemoveVectoredExceptionHandler,
+};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+    MemExtendedParameterAddressRequirements, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    PAGE_WRITECOPY, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2,
+    VirtualFree, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForSingleObject};
 
@@ -296,6 +306,76 @@ pub(crate) fn create_event() -> Result<HANDLE> {
         return Err(MemoryError::last_os("CreateEventW"));
     }
     Ok(handle)
+}
+
+/// `EXCEPTION_CONTINUE_SEARCH`.
+const CONTINUE_SEARCH: i32 = 0;
+/// `EXCEPTION_CONTINUE_EXECUTION`.
+const CONTINUE_EXECUTION: i32 = -1;
+
+/// Registers [`on_fault`] as the first vectored exception handler and
+/// returns its registration, for [`remove_fault_handler`].
+pub(crate) fn add_fault_handler() -> Result<usize> {
+    // SAFETY: registers a handler that reads only the record it is given
+    // and the gap table (atomics), and asks the system about one address.
+    let handle = unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) };
+    if handle.is_null() {
+        return Err(MemoryError::last_os("AddVectoredExceptionHandler"));
+    }
+    Ok(handle as usize)
+}
+
+/// Removes the handler [`add_fault_handler`] registered.
+pub(crate) fn remove_fault_handler(handle: usize) {
+    // SAFETY: `handle` is a registration `add_fault_handler` made, removed
+    // once.
+    let removed = unsafe { RemoveVectoredExceptionHandler(handle as *mut c_void) };
+    if removed == 0 {
+        tracing::warn!("removing the console memory fault handler failed");
+    }
+}
+
+/// The vectored handler: an access violation reading or writing an
+/// address goes to [`crate::console::gaps::should_retry`], which says
+/// whether the instruction runs again; everything else goes on.
+unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: the system passes valid exception pointers to the handler.
+    let pointers = unsafe { &*info };
+    // SAFETY: as above; the record lives while the handler runs.
+    let record = unsafe { &*pointers.ExceptionRecord };
+    if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 {
+        return CONTINUE_SEARCH;
+    }
+    let write = match record.ExceptionInformation[0] {
+        0 => false,
+        1 => true,
+        // An execute fault: console memory is never executable.
+        _ => return CONTINUE_SEARCH,
+    };
+    let address = record.ExceptionInformation[1] as u64;
+    if crate::console::gaps::should_retry(address, write) {
+        CONTINUE_EXECUTION
+    } else {
+        CONTINUE_SEARCH
+    }
+}
+
+/// Whether the page holding `at` is committed now and allows the access
+/// (a write when `write`).
+pub(crate) fn accessible(at: usize, write: bool) -> bool {
+    // SAFETY: all zeroes is a valid MEMORY_BASIC_INFORMATION.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+    let size = core::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+    // SAFETY: queries one address of this process into a local buffer of
+    // the size passed.
+    let got = unsafe { VirtualQuery(at as *const c_void, &raw mut info, size) };
+    if got == 0 || info.State != MEM_COMMIT || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+        return false;
+    }
+    let writable =
+        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    let readable = writable | PAGE_READONLY | PAGE_EXECUTE_READ;
+    info.Protect & if write { writable } else { readable } != 0
 }
 
 /// Waits up to `ms` for `event`: true when signalled, false on timeout.

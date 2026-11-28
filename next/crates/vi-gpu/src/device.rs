@@ -15,8 +15,9 @@
 //! discovers: the wave lane counts (32 on NVIDIA, 32 or 64 on AMD), whether
 //! the CPU can write video memory directly (`ReBAR`, as D3D12's GPU upload
 //! heaps), how many view descriptors one shader-visible heap may hold
-//! (1,000,000 on NVIDIA, the floor every binding tier guarantees), and
-//! which formats a typed buffer view can have, read or written.
+//! (1,000,000 on NVIDIA, the floor every binding tier guarantees),
+//! which formats a typed buffer view can have, read or written, and what
+//! a texture of each DXGI format can be ([`TextureFormats`]).
 //!
 //! Everything here owns its COM objects; dropping the device releases
 //! them. What this module does not do: make queues, lists or heaps
@@ -31,7 +32,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_DATA_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS3,
     D3D12_FEATURE_DATA_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS19,
     D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FORMAT_SUPPORT1_BUFFER,
-    D3D12_FORMAT_SUPPORT1_SHADER_LOAD, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+    D3D12_FORMAT_SUPPORT1_RENDER_TARGET, D3D12_FORMAT_SUPPORT1_SHADER_LOAD,
+    D3D12_FORMAT_SUPPORT1_TEXTURE2D, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
     D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD, D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE, D3D12CreateDevice,
     D3D12GetDebugInterface, ID3D12Device, ID3D12DeviceRemovedExtendedDataSettings,
 };
@@ -93,6 +95,102 @@ pub struct Caps {
     /// (beyond the three 32-bit formats every device loads, only with
     /// `TypedUAVLoadAdditionalFormats`).
     pub typed_uav_formats: u128,
+    /// What a texture of each DXGI format can be.
+    pub textures: TextureFormats,
+}
+
+/// DXGI format numbers asked about for textures: every one below this.
+pub const DXGI_FORMATS: u32 = 192;
+
+/// What a texture of each DXGI format (below [`DXGI_FORMATS`]) can be on
+/// the host: made at all, a render target, written through a typed
+/// unordered access view. Bit `n % 64` of word `n / 64` stands for format
+/// `n`; a format the device does not report can be none of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextureFormats {
+    made: [u64; 3],
+    rendered: [u64; 3],
+    written: [u64; 3],
+}
+
+impl TextureFormats {
+    /// Every format every way: what tests assume of an ideal host.
+    pub const ALL: Self = Self {
+        made: [u64::MAX; 3],
+        rendered: [u64::MAX; 3],
+        written: [u64::MAX; 3],
+    };
+
+    /// Where format `format`'s bit is: its word and the bit; `None` past
+    /// the table.
+    fn bit(format: u32) -> Option<(usize, u64)> {
+        let word = usize::try_from(format / 64).ok().filter(|&w| w < 3)?;
+        Some((word, 1 << (format % 64)))
+    }
+
+    /// Whether `format` is in `set`.
+    fn has(set: &[u64; 3], format: u32) -> bool {
+        Self::bit(format).is_some_and(|(word, bit)| set[word] & bit != 0)
+    }
+
+    /// Whether a 2D texture of `format` can be made.
+    #[must_use]
+    pub fn made(&self, format: u32) -> bool {
+        Self::has(&self.made, format)
+    }
+
+    /// Whether a texture of `format` can be a render target.
+    #[must_use]
+    pub fn rendered(&self, format: u32) -> bool {
+        Self::has(&self.rendered, format)
+    }
+
+    /// Whether a texture of `format` can be written through a typed
+    /// unordered access view of its own format.
+    #[must_use]
+    pub fn written(&self, format: u32) -> bool {
+        Self::has(&self.written, format)
+    }
+
+    /// These formats, but `format` not made, rendered to or written where
+    /// `made`, `rendered` or `written` says so: a host that lacks those
+    /// uses, for tests.
+    #[must_use]
+    pub fn without(mut self, format: u32, made: bool, rendered: bool, written: bool) -> Self {
+        if let Some((word, bit)) = Self::bit(format) {
+            for (set, lacks) in [
+                (&mut self.made, made),
+                (&mut self.rendered, rendered),
+                (&mut self.written, written),
+            ] {
+                if lacks {
+                    set[word] &= !bit;
+                }
+            }
+        }
+        self
+    }
+
+    /// Records `format`'s support as the device reports it.
+    fn note(&mut self, format: u32, support1: i32, support2: i32) {
+        let Some((word, bit)) = Self::bit(format) else {
+            return;
+        };
+        let all = |support: i32, wanted: i32| support & wanted == wanted;
+        if all(support1, D3D12_FORMAT_SUPPORT1_TEXTURE2D.0) {
+            self.made[word] |= bit;
+        }
+        if all(support1, D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0) {
+            self.rendered[word] |= bit;
+        }
+        if all(
+            support1,
+            D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0,
+        ) && all(support2, D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0)
+        {
+            self.written[word] |= bit;
+        }
+    }
 }
 
 /// The host D3D12 device and what is known about it.
@@ -335,6 +433,7 @@ fn query_caps(device: &ID3D12Device) -> Caps {
             & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT.0
             != 0,
         uma: architecture.UMA.as_bool(),
+        textures: texture_formats(device),
         typed_srv_formats: typed_formats(device, |_, s1, _| s1 & BUFFER_LOAD == BUFFER_LOAD),
         typed_uav_formats: typed_formats(device, |format, s1, s2| {
             let loads = options.TypedUAVLoadAdditionalFormats.as_bool()
@@ -383,6 +482,26 @@ fn typed_formats(device: &ID3D12Device, usable: impl Fn(DXGI_FORMAT, i32, i32) -
     out
 }
 
+/// What a texture of each DXGI format can be on `device`.
+fn texture_formats(device: &ID3D12Device) -> TextureFormats {
+    let mut out = TextureFormats::default();
+    for number in 1..DXGI_FORMATS {
+        let mut data = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: DXGI_FORMAT(number.cast_signed()),
+            ..Default::default()
+        };
+        let size = u32::try_from(size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>()).unwrap_or(0);
+        // SAFETY: fills `data`, of the size given, on a live device.
+        let asked = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut data).cast(), size)
+        };
+        if asked.is_ok() {
+            out.note(number, data.Support1.0, data.Support2.0);
+        }
+    }
+    out
+}
+
 /// The view-heap cap from what options 19 reported (0: nothing): a
 /// report below the portable floor is not believed.
 fn view_descriptor_cap(reported: u32) -> u32 {
@@ -392,6 +511,33 @@ fn view_descriptor_cap(reported: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_formats_keep_each_use_apart_and_nothing_past_the_table() {
+        let mut formats = TextureFormats::default();
+        let rendered = D3D12_FORMAT_SUPPORT1_TEXTURE2D.0 | D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0;
+        formats.note(86, rendered, 0);
+        formats.note(130, D3D12_FORMAT_SUPPORT1_TEXTURE2D.0, 0);
+        formats.note(DXGI_FORMATS + 5, rendered, 0);
+        assert!(formats.made(86) && formats.rendered(86) && !formats.written(86));
+        assert!(formats.made(130) && !formats.rendered(130));
+        assert!(!formats.made(85) && !formats.made(DXGI_FORMATS + 5));
+        assert!(TextureFormats::ALL.written(191) && !TextureFormats::ALL.made(DXGI_FORMATS));
+    }
+
+    #[test]
+    fn the_device_reports_the_formats_every_host_renders_to() {
+        let Ok(host) = HostDevice::new(AdapterChoice::Hardware) else {
+            return;
+        };
+        let textures = host.caps().textures;
+        // R8G8B8A8_UNORM and R16G16B16A16_FLOAT: required of every
+        // feature level 12_0 device, every way.
+        for format in [28, 10] {
+            assert!(textures.made(format) && textures.rendered(format));
+            assert!(textures.written(format), "format {format}");
+        }
+    }
 
     #[test]
     fn the_view_cap_never_drops_below_the_portable_floor() {

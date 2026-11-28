@@ -5,12 +5,15 @@
 //!   breadcrumb words and marker log.
 //! - [`queue`]: the queue, its fence, and the completion thread that
 //!   follows the fence and reports a device removal.
+//! - [`reclaim`]: when what lists may read is free to use again.
 
 pub mod pool;
 pub mod queue;
+pub mod reclaim;
 
 pub use pool::{CommandPool, MAX_COMMAND_LISTS, PoolCounts, Recording};
 pub use queue::{
     COMPLETION_POLL_MS, DeviceLostReport, HANG_WARN_MS, MAX_IN_FLIGHT, MAX_LISTS_PER_SUBMIT, Queue,
     Ticket,
 };
+pub use reclaim::{Holders, Lists, Stamp};

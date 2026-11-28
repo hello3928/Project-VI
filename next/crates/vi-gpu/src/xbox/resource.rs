@@ -100,8 +100,31 @@ const _: () = assert!(size_of::<HeapDesc>() == 48);
 #[repr(C)]
 pub(crate) struct HeapBody {
     desc: HeapDesc,
-    memory: TitleAllocation,
+    /// Its memory: taken out only to be freed with the heap.
+    memory: Option<TitleAllocation>,
     device: DeviceRef,
+}
+
+impl HeapBody {
+    /// Its memory's first byte's address.
+    fn memory_address(&self) -> u64 {
+        self.memory.as_ref().map_or(0, TitleAllocation::address)
+    }
+
+    /// Its memory's bytes.
+    fn memory_bytes(&self) -> u64 {
+        self.memory.as_ref().map_or(0, TitleAllocation::bytes)
+    }
+}
+
+impl Drop for HeapBody {
+    fn drop(&mut self) {
+        // Buffers placed in it may have left a host heap open on its
+        // memory for the GPU: the free waits for that heap.
+        if let Some(memory) = self.memory.take() {
+            self.device.gpu().free_title_memory(memory);
+        }
+    }
 }
 
 /// What a resource's memory lives in, held for its release.
@@ -158,6 +181,12 @@ impl Drop for ResourceBody {
         let gpu = self.device.gpu();
         let epoch = gpu.pool().epoch();
         gpu.forget_resource(self.key, epoch);
+        // Its home, now kept for the GPU, may hold a host heap open on its
+        // memory: the free waits for that heap.
+        if let Backing::Committed(memory) = core::mem::replace(&mut self.backing, Backing::Address)
+        {
+            gpu.free_title_memory(memory);
+        }
     }
 }
 
@@ -200,7 +229,7 @@ pub(crate) extern "system" fn create_heap(
         tracing::debug!(size = desc.size, flags = desc.flags, "heap");
         let body = HeapBody {
             desc,
-            memory,
+            memory: Some(memory),
             device: DeviceRef::new(device),
         };
         // SAFETY: checked non-null; the title passes room for a pointer.
@@ -347,7 +376,7 @@ pub(crate) extern "system" fn create_placed(
             offset.is_multiple_of(f.alignment)
                 && offset
                     .checked_add(f.size)
-                    .is_some_and(|end| end <= h.memory.bytes())
+                    .is_some_and(|end| end <= h.memory_bytes())
         };
         let Some(footprint) = layout::footprint(&desc).filter(fits) else {
             tracing::warn!(
@@ -362,7 +391,7 @@ pub(crate) extern "system" fn create_placed(
             desc,
             heap: h.desc.properties,
             heap_flags: h.desc.flags,
-            address: h.memory.address() + offset,
+            address: h.memory_address() + offset,
             footprint,
             backing: Backing::Placed(Held::new(heap)),
         };

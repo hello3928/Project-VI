@@ -2,8 +2,11 @@
 //! (`docs/architecture.md`, "The central decision"). The title's texture
 //! lives in its own memory in the console's tiled layout, which a PC GPU
 //! cannot sample, so it gets a host texture of the same shape, and its
-//! bytes are detiled into it on the CPU with `vi-formats` (a GPU compute
-//! detile replaces this later).
+//! bytes are detiled into it: by the GPU pass (`crate::detile`, in
+//! `on_gpu`) when its memory lies in a section a title buffer has opened
+//! as a heap, else on the CPU with `vi-formats` through a staging buffer.
+//! A host texture in a wider format than the title's is detiled on the
+//! CPU, each detiled row widened in place ([`crate::widen`]).
 //!
 //! **When it is detiled.** A texture is uploaded before a command uses it
 //! when its title memory may have changed since the last upload: it is
@@ -21,6 +24,7 @@
 //! holds zeros until the GPU writes it, logged once per texture. GPU
 //! writes are not copied back to title memory.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use vi_formats::{Layout, LinearPitch, Subresource, SurfaceDesc};
@@ -36,6 +40,13 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DE
 
 use crate::error::{GpuError, Result};
 use crate::shader::shader_hash;
+use crate::submit::reclaim::Lists;
+use crate::widen::Widening;
+
+mod on_gpu;
+pub mod twin;
+
+pub use twin::DepthTwin;
 
 /// The most subresources an upload covers.
 pub const MAX_SUBRESOURCES: usize = 256;
@@ -51,6 +62,8 @@ pub struct HostTexture {
     title: u64,
     bytes: u64,
     layout: Option<Layout>,
+    /// How its texels widen from the title's, when its format is wider.
+    widening: Option<Widening>,
     /// The title's memory may differ from the host texture.
     changed: AtomicBool,
     /// The GPU wrote the host texture: it is the newer copy.
@@ -61,6 +74,13 @@ pub struct HostTexture {
     checked: AtomicU64,
     /// An upload was refused for its layout, logged.
     refused: AtomicBool,
+    /// The pool lists whose recordings used it, as bits
+    /// (`crate::submit::Lists`): a released texture waits for them.
+    users: AtomicU64,
+    /// Its unordered access views write a twin ([`HostTexture::with_twin`]).
+    wants_twin: bool,
+    /// The twin, once the first such view is made.
+    twin: OnceLock<Option<DepthTwin>>,
 }
 
 // SAFETY: a free-threaded COM object, plain data and atomics.
@@ -70,7 +90,8 @@ unsafe impl Sync for HostTexture {}
 
 impl HostTexture {
     /// A host texture described by `desc` (formats already the host's) for
-    /// the title texture of `bytes` at `title`, laid out as `surface` there.
+    /// the title texture of `bytes` at `title`, laid out as `surface` there;
+    /// its texels `widening` from the title's when its format is wider.
     ///
     /// # Errors
     /// [`GpuError::Call`] when D3D12 refuses the texture.
@@ -80,6 +101,7 @@ impl HostTexture {
         title: u64,
         bytes: u64,
         surface: Option<SurfaceDesc>,
+        widening: Option<Widening>,
     ) -> Result<Self> {
         let props = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -110,12 +132,66 @@ impl HostTexture {
             title,
             bytes,
             layout,
+            widening,
             changed: AtomicBool::new(true),
             gpu_written: AtomicBool::new(false),
             hash: AtomicU64::new(0),
             checked: AtomicU64::new(0),
             refused: AtomicBool::new(false),
+            users: AtomicU64::new(0),
+            wants_twin: false,
+            twin: OnceLock::new(),
         })
+    }
+
+    /// It, as a depth texture the title also writes through unordered
+    /// access views: they write its twin ([`DepthTwin`]), made at the
+    /// first. A format with no twin is left as it is.
+    #[must_use]
+    pub fn with_twin(mut self) -> Self {
+        let format = u32::try_from(self.desc.Format.0).unwrap_or(0);
+        self.wants_twin = twin::twin_format(format).is_some();
+        self
+    }
+
+    /// Whether unordered access views of it write a twin.
+    #[must_use]
+    pub fn wants_twin(&self) -> bool {
+        self.wants_twin
+    }
+
+    /// Its twin, made now if it is not yet; `None` when it takes none or
+    /// D3D12 refused it (logged once). The flag says whether it was made
+    /// by this call.
+    pub fn twin(&self, device: &ID3D12Device) -> (Option<&DepthTwin>, bool) {
+        if !self.wants_twin {
+            return (None, false);
+        }
+        let mut made = false;
+        let twin = self.twin.get_or_init(|| {
+            made = true;
+            DepthTwin::new(device, &self.desc)
+                .inspect_err(|error| tracing::warn!(%error, "a depth texture got no writable twin"))
+                .ok()
+        });
+        (twin.as_ref(), made && twin.is_some())
+    }
+
+    /// Its twin, if one was made.
+    #[must_use]
+    pub fn made_twin(&self) -> Option<&DepthTwin> {
+        self.twin.get().and_then(Option::as_ref)
+    }
+
+    /// A recording on one of `lists` uses it (`crate::submit::reclaim`).
+    pub fn note_use(&self, lists: Lists) {
+        self.users.fetch_or(lists.bits(), Ordering::AcqRel);
+    }
+
+    /// The lists whose recordings have used it.
+    #[must_use]
+    pub fn users(&self) -> Lists {
+        Lists::from_bits(self.users.load(Ordering::Acquire))
     }
 
     /// The host texture.
@@ -216,7 +292,13 @@ impl HostTexture {
         let (count, total) = self.footprints(device, layout, &mut footprints)?;
         let staging = staging_buffer(device, total)?;
         let hash = self.title_hash();
-        fill(&staging, layout, self.title_bytes(), &footprints[..count])?;
+        fill(
+            &staging,
+            layout,
+            self.title_bytes(),
+            &footprints[..count],
+            self.widening,
+        )?;
         for (index, footprint) in footprints[..count].iter().enumerate() {
             copy(list, &self.resource, &staging, index, footprint);
         }
@@ -307,13 +389,39 @@ fn staging_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource> {
     })
 }
 
+/// Widens, in place, every row of the subresource at `footprint` of
+/// `linear`, detiled there at the title's texel size.
+fn widen_rows(
+    linear: &mut [u8],
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    widening: Widening,
+) {
+    let f = &footprint.Footprint;
+    let row = usize::try_from(f.RowPitch).unwrap_or(0);
+    let texels = usize::try_from(f.Width).unwrap_or(0);
+    let start = usize::try_from(footprint.Offset).unwrap_or(usize::MAX);
+    let rows = u64::from(f.Height) * u64::from(f.Depth);
+    for at in 0..usize::try_from(rows).unwrap_or(0) {
+        let Some(from) = at.checked_mul(row).and_then(|o| o.checked_add(start)) else {
+            return;
+        };
+        let end = from.saturating_add(row).min(linear.len());
+        let Some(bytes) = linear.get_mut(from..end) else {
+            return;
+        };
+        widening.widen_row(bytes, texels);
+    }
+}
+
 /// Detiles `tiled` into `staging`, subresource by subresource at
-/// `footprints` (D3D12 numbers them mip by mip within each slice).
+/// `footprints` (D3D12 numbers them mip by mip within each slice),
+/// widening the texels as `widening` says when the host's are wider.
 fn fill(
     staging: &ID3D12Resource,
     layout: &Layout,
     tiled: &[u8],
     footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+    widening: Option<Widening>,
 ) -> Result<()> {
     let total = footprints.last().map_or(0, |f| {
         f.Offset
@@ -352,6 +460,9 @@ fn fill(
                 bound: footprints.len() as u64,
             });
             break;
+        }
+        if let Some(widening) = widening {
+            widen_rows(linear, f, widening);
         }
     }
     // SAFETY: unmaps the mapping made above; `linear` is not used after.

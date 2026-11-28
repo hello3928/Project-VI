@@ -13,8 +13,10 @@
 //! - [`section`]: title memory opened as heaps, where title buffers live
 //!   with no copy; [`buffer`]: the seam that names a buffer's home, and
 //!   the copied home where a section cannot be opened.
-//! - [`texture`]: host textures, detiled from title memory on the CPU and
-//!   again when it changes.
+//! - [`texture`]: host textures, detiled from title memory and again when
+//!   it changes: by [`detile`], the GPU pass, where the memory is a
+//!   section open for a title buffer, else on the CPU; [`widen`] the
+//!   texels of the ones the host holds in a wider format.
 //! - [`shader`]: the translator seam pipelines are built through, and
 //!   [`hlsl_translator`] the translator runners install (`vi_shader` and
 //!   DXC); and
@@ -30,14 +32,16 @@
 //!
 //! What this crate does not do yet: page mapping batches, mesh pipelines,
 //! overlay planes, queries, wait-on-memory and bottom-of-pipe writes,
-//! copies between textures, GPU detiling, and copying GPU writes of
-//! textures back to title memory.
+//! copies between textures, GPU detiling of textures in memory no title
+//! buffer has opened, and copying GPU writes of textures back to title
+//! memory (`docs/textures.md`).
 
 pub mod binding;
 pub mod breadcrumbs;
 pub mod buffer;
 pub mod debug_layer;
 pub mod descriptor;
+pub mod detile;
 pub mod device;
 pub mod dred;
 mod error;
@@ -47,12 +51,15 @@ pub mod section;
 pub mod shader;
 pub mod submit;
 pub mod texture;
+pub mod widen;
 mod window;
 pub mod xbox;
 
 pub use breadcrumbs::{CommandKind, ListProgress, Marker, ShaderHashes};
 pub use debug_layer::{DebugCounts, DebugOptions};
-pub use device::{AdapterChoice, Caps, HostDevice, PORTABLE_VIEW_DESCRIPTORS};
+pub use device::{
+    AdapterChoice, Caps, DXGI_FORMATS, HostDevice, PORTABLE_VIEW_DESCRIPTORS, TextureFormats,
+};
 pub use error::{GpuError, Result};
 pub use hlsl_translator::HlslTranslator;
 pub use submit::{CommandPool, DeviceLostReport, Queue, Recording, Ticket};

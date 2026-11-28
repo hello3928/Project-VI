@@ -258,28 +258,28 @@ pub fn buffer_srv_desc(view: &BufferView) -> Option<D3D12_SHADER_RESOURCE_VIEW_D
     })
 }
 
-/// An unordered access view of `view` on a host buffer that holds the
-/// view's bytes from offset 0, as [`buffer_srv_desc`] for reads.
+/// A raw unordered access view of `view`'s bytes (as [`buffer_bytes`]
+/// counts them) on a host buffer that holds them from offset 0: 32-bit
+/// words, whatever the view's stride, since programs read every raw
+/// buffer view as an `RWByteAddressBuffer` (`next/docs/shader-abi.md`),
+/// which only a raw view (`R32_TYPELESS`, `D3D12_BUFFER_UAV_FLAG_RAW`)
+/// can back.
 #[must_use]
 pub fn buffer_uav_desc(view: &BufferView) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
-    let srv = buffer_srv_desc(view)?;
-    // SAFETY: `buffer_srv_desc` fills the buffer member of the union.
-    let buffer = unsafe { srv.Anonymous.Buffer };
-    let raw = buffer.Flags == D3D12_BUFFER_SRV_FLAG_RAW;
+    if view.records == 0 {
+        return None;
+    }
+    let words = u32::try_from(buffer_bytes(view).div_ceil(4)).ok()?;
     Some(D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: srv.Format,
+        Format: DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
             Buffer: D3D12_BUFFER_UAV {
                 FirstElement: 0,
-                NumElements: buffer.NumElements,
-                StructureByteStride: buffer.StructureByteStride,
+                NumElements: words,
+                StructureByteStride: 0,
                 CounterOffsetInBytes: 0,
-                Flags: if raw {
-                    D3D12_BUFFER_UAV_FLAG_RAW
-                } else {
-                    D3D12_BUFFER_UAV_FLAG_NONE
-                },
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
             },
         },
     })
@@ -496,5 +496,32 @@ mod tests {
         assert_eq!(buffer_bytes(&view), 160);
         view.records = 0;
         assert!(buffer_srv_desc(&view).is_none());
+    }
+
+    #[test]
+    fn a_written_buffer_view_is_raw_whatever_its_stride() {
+        let mut view = BufferView {
+            base: 0x1000,
+            stride: 16,
+            records: 5,
+            format: Format(0),
+            swizzle: Swizzle::IDENTITY,
+            swizzle_bits: 0,
+            index_stride: 0,
+            add_tid: false,
+            oob_select: 0,
+        };
+        for (stride, records, words) in [(16, 5, 20), (12, 3, 9), (0, 10, 3)] {
+            (view.stride, view.records) = (stride, records);
+            let uav = buffer_uav_desc(&view).unwrap();
+            // SAFETY: a buffer view's union member.
+            let buffer = unsafe { uav.Anonymous.Buffer };
+            assert_eq!(uav.Format, DXGI_FORMAT_R32_TYPELESS, "stride {stride}");
+            assert_eq!(buffer.Flags, D3D12_BUFFER_UAV_FLAG_RAW);
+            assert_eq!(buffer.StructureByteStride, 0);
+            assert_eq!(buffer.NumElements, words, "32-bit words of the view");
+        }
+        view.records = 0;
+        assert!(buffer_uav_desc(&view).is_none());
     }
 }

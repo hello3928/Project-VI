@@ -17,6 +17,10 @@
 //! resizes the buffers after the queue is idle (bounded). A frame in a
 //! format a swap chain cannot take is not shown, logged once a second.
 //!
+//! With `PVI_CAPTURE` set, the frame is also copied into a readback
+//! buffer on the same list, and written as a PNG now and then
+//! (`crate::xbox::capture`).
+//!
 //! **Not done yet.** Overlay planes (the UI plane over a scene plane) are
 //! not composited: the first plane alone is shown.
 
@@ -310,16 +314,28 @@ fn copy_and_present(
     presenter.states.require(
         gpu,
         &list,
-        recording.epoch(),
+        recording.stamp(),
         texture,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
     )?;
+    let capture = gpu.capture();
     recording.command(CommandKind::Copy, ShaderHashes::default(), |l| {
         copy_frame(l, &back, texture.resource());
+        if let Some(capture) = capture {
+            capture.record(gpu.device(), l, texture.resource(), texture.desc());
+        }
     });
     presenter.states.restore(&list);
     drop(back);
-    queue.host().submit([recording])?;
+    let (ticket, completed) = {
+        let mut host = queue.host();
+        let ticket = host.submit([recording])?;
+        (ticket, host.completed())
+    };
+    if let Some(capture) = capture {
+        let id = core::ptr::from_ref(queue).addr() as u64;
+        capture.submitted(id, ticket.value(), completed);
+    }
     // With vsync unless frames are uncapped (`frame::pacing`); a flip-model
     // swap chain shows at most one frame per vertical blank either way.
     let sync = u32::from(crate::xbox::frame::pacing().vsync());
@@ -360,4 +376,4 @@ fn copy_frame(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, frame: &I
 
 #[cfg(test)]
 #[path = "present_tests.rs"]
-mod tests;
+pub(crate) mod tests;

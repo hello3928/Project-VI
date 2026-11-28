@@ -32,6 +32,7 @@ fn memory() -> TitleMemory {
         high_bytes: 256 << 20,
         low_bytes: 64 << 20,
         physical_pages: 16,
+        views: 64,
     })
 }
 
@@ -269,7 +270,7 @@ fn scattered_mappings_group_consecutive_addresses_and_unmap_on_page_0() {
     let addresses = [at, at + PAGE, at + 4 * PAGE, at + 5 * PAGE];
     // SAFETY: our own arrays of four.
     unsafe { map_scatter(&memory, addresses.as_ptr(), 4, pages.as_ptr()) }.unwrap();
-    assert_eq!(memory.stats().console.views, 2, "two runs");
+    assert_eq!(memory.stats().console.views, 4, "one view per page");
     poke(at + 5 * PAGE, 9);
     let clear = [0, pages[1], 0, 0];
     // SAFETY: as above.
@@ -361,6 +362,29 @@ fn virtual_free_releases_decommits_and_lets_placeholders_split() {
         free_in(&memory, at, 0, MEM_RELEASE),
         Err(ERROR_INVALID_ADDRESS)
     );
+    assert_empty(&memory);
+}
+
+#[test]
+fn virtual_free_decommits_whole_pages_and_keeps_partial_ones() {
+    let memory = memory();
+    let at = virtual_alloc_in(&memory, 0, 3 * PAGE, MEM_RESERVE | MEM_COMMIT, 0).unwrap();
+    poke(at, 1);
+    poke(at + 2 * PAGE, 3);
+    // 4 KiB into page 0 to 4 KiB into page 2: only page 1 is whole.
+    assert_eq!(
+        free_in(&memory, at + 0x1000, 2 * PAGE, MEM_DECOMMIT),
+        Ok(())
+    );
+    assert_eq!((peek(at), peek(at + 2 * PAGE)), (1, 3));
+    assert_eq!(memory.stats().console.views, 2);
+    assert_eq!(free_in(&memory, at + 0x1000, 0x1000, MEM_DECOMMIT), Ok(()));
+    assert_eq!(
+        memory.stats().console.views,
+        2,
+        "part of a page decommits nothing"
+    );
+    release(&memory, at);
     assert_empty(&memory);
 }
 

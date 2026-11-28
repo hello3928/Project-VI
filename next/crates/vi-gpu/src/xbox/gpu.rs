@@ -8,27 +8,41 @@
 //!
 //! Locks are taken one at a time, never nested, and never held across a
 //! D3D12 call; the pool takes none.
+//!
+//! **Reclamation.** What lists read and the device keeps for the GPU
+//! (descriptor slots, released resources' host objects, the page table's
+//! views, removed slot tables, staging buffers) is stamped with an epoch
+//! and the lists that may read it, and let go of with each submission
+//! ([`Gpu::retire`]) once the pool's holders free the stamp
+//! (`crate::submit::reclaim`): a recording the title keeps open holds
+//! back only what it references. The user-data ring follows the same
+//! rule by the epochs the pool holds (`crate::binding::ring`).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use vi_core::RateLimited;
-use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12Device, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12DescriptorHeap, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
+};
 
-use crate::binding::RootSignatures;
 use crate::binding::page_table::PageTable;
 use crate::binding::ring::UserDataRing;
+use crate::binding::{RootSignatures, StageSet};
 use crate::breadcrumbs::ShaderHashes;
 use crate::buffer::{BufferHome, HostBuffer};
 use crate::descriptor::{
     CacheKind, DescriptorCache, MAX_HOST_SAMPLER_SLOTS, SlotCounts, TableMemory,
 };
+use crate::detile::Detiler;
 use crate::device::{Caps, HostDevice};
 use crate::error::Result;
 use crate::section::{SectionBuffer, SectionCounts, SectionHeaps};
-use crate::submit::{CommandPool, MAX_COMMAND_LISTS, PoolCounts, Recording};
+use crate::submit::{CommandPool, Holders, Lists, MAX_COMMAND_LISTS, PoolCounts, Recording, Stamp};
 use crate::texture::HostTexture;
+use crate::xbox::capture;
+use crate::xbox::counters::CounterLine;
 use crate::xbox::fence_watch::FenceWatch;
 use crate::xbox::fixed_samplers::{FixedSamplers, MAX_DISTINCT_FIXED_SAMPLERS};
 use crate::xbox::frame::FrameClock;
@@ -38,6 +52,7 @@ use crate::xbox::pipeline::Shaders;
 use crate::xbox::pipeline_build::Builder;
 use crate::xbox::resources::{Home, MAX_RESOURCES, ResourceKey, Resources};
 use crate::xbox::targets::TargetHeaps;
+use crate::xbox::textures::{TextureCounts, TextureTally};
 
 /// Host view slots: well above what a frame references, and a sixteenth
 /// of NVIDIA's cap.
@@ -77,6 +92,19 @@ pub struct GpuDiagnostics {
     pub views: SlotCounts,
     /// The sampler descriptor cache.
     pub samplers: SlotCounts,
+    /// The view cache's fixed slots handed out (the page table's views).
+    pub fixed_views: u32,
+    /// Removed title heaps' slot tables kept for the GPU.
+    pub dying_tables: usize,
+    /// Mappings of title memory viewed by the page table, and forgotten
+    /// ones whose views are kept for the GPU.
+    pub page_views: (usize, usize),
+    /// Staging buffers kept for the GPU.
+    pub staging: usize,
+    /// What became of title textures' host textures so far.
+    pub textures: TextureTally,
+    /// User-data ring blocks held by recordings, and the ring's blocks.
+    pub ring_blocks: (usize, usize),
 }
 
 /// Draws and dispatches recorded since the last frame line, and the line.
@@ -143,10 +171,12 @@ pub(crate) struct Gpu {
     presents: AtomicU64,
     /// Draws and dispatches recorded, for the frame line.
     recorded: Recorded,
+    /// What the pools hold, every ten seconds.
+    counters: CounterLine,
     /// Title texture bytes still to hash this frame.
     hash_budget: AtomicU64,
-    /// Host objects lists in flight use, with the epoch of the last.
-    kept: Mutex<VecDeque<(u64, ID3D12Resource)>>,
+    /// Staging buffers recordings use, with their stamps.
+    kept: Mutex<VecDeque<(Stamp, ID3D12Resource)>>,
     shaders: Mutex<Shaders>,
     builder: Builder,
     /// A list's commands were dropped: the pool was full.
@@ -158,6 +188,15 @@ pub(crate) struct Gpu {
     no_buffer: RateLimited,
     /// A title buffer got a copied home.
     copied: RateLimited,
+    /// What became of title textures' host textures.
+    texture_counts: TextureCounts,
+    /// `PVI_CAPTURE`'s worker (`crate::xbox::capture`).
+    capture: Option<capture::Worker>,
+    /// The GPU detiling pass, compiled at its first use (`None`: it
+    /// could not be, and textures are detiled on the CPU).
+    detiler: OnceLock<Option<Detiler>>,
+    /// Textures uploaded by it so far.
+    detiles: AtomicU64,
 }
 
 /// What the binding of draws counts, each logged at most once a second.
@@ -223,7 +262,7 @@ impl Gpu {
             views: Mutex::new(views),
             samplers: Mutex::new(samplers),
             host_heaps,
-            builder: Builder::new(host.device(), &roots)?,
+            builder: Builder::new(host.device(), host.caps().textures, &roots)?,
             roots,
             ring: UserDataRing::new(host.device())?,
             pages: PageViews::new(host.device())?,
@@ -234,6 +273,7 @@ impl Gpu {
             notes: BindNotes::default(),
             presents: AtomicU64::new(0),
             recorded: Recorded::default(),
+            counters: CounterLine::new(host.device()),
             hash_budget: AtomicU64::new(HASH_BUDGET),
             kept: Mutex::new(VecDeque::with_capacity(MAX_KEPT)),
             shaders: Mutex::new(Shaders::default()),
@@ -250,12 +290,26 @@ impl Gpu {
             copied: RateLimited::new(
                 "a title buffer is not in memory that opens as a heap; it is copied in",
             ),
+            texture_counts: TextureCounts::default(),
+            capture: capture::Worker::from_env(),
+            detiler: OnceLock::new(),
+            detiles: AtomicU64::new(0),
         })
+    }
+
+    /// The frame capture worker, when `PVI_CAPTURE` turns it on.
+    pub(crate) fn capture(&self) -> Option<&capture::Worker> {
+        self.capture.as_ref()
     }
 
     /// The host device.
     pub(crate) fn device(&self) -> &ID3D12Device {
         &self.device
+    }
+
+    /// What became of title textures' host textures.
+    pub(crate) fn texture_counts(&self) -> &TextureCounts {
+        &self.texture_counts
     }
 
     /// What the host device can do.
@@ -341,14 +395,14 @@ impl Gpu {
         self.recorded.counts[usize::from(compute)].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Keeps `object` until the pool's retired epoch reaches `epoch`: a
-    /// list of that epoch reads it. Past [`MAX_KEPT`] the oldest is let go
+    /// Keeps `object` for the recording of `stamp`, which reads it, until
+    /// the rule frees the stamp. Past [`MAX_KEPT`] the oldest is let go
     /// early (logged).
-    pub(crate) fn keep(&self, epoch: u64, object: ID3D12Resource) {
+    pub(crate) fn keep(&self, stamp: Stamp, object: ID3D12Resource) {
         let early = {
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
             let early = (kept.len() >= MAX_KEPT).then(|| kept.pop_front()).flatten();
-            kept.push_back((epoch, object));
+            kept.push_back((stamp, object));
             early
         };
         if early.is_some() {
@@ -357,19 +411,39 @@ impl Gpu {
         drop(early);
     }
 
-    /// Lets go of what lists up to `retired` used, after the lock.
-    fn release_kept(&self, retired: u64) {
+    /// Lets go of the staging buffers `holders` frees, after the lock:
+    /// [`BURY_BATCH`] at most, of as many looked at; those still read go
+    /// to the back.
+    fn release_kept(&self, holders: &Holders) {
         let mut done: [Option<ID3D12Resource>; BURY_BATCH] = [const { None }; BURY_BATCH];
         {
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-            for slot in &mut done {
-                if kept.front().is_none_or(|(e, _)| *e > retired) {
+            let mut n = 0;
+            let looks = kept.len().min(MAX_KEPT);
+            for _ in 0..looks {
+                if n == done.len() {
                     break;
                 }
-                *slot = kept.pop_front().map(|(_, object)| object);
+                let Some((stamp, object)) = kept.pop_front() else {
+                    break;
+                };
+                if holders.frees(stamp) {
+                    done[n] = Some(object);
+                    n += 1;
+                } else {
+                    kept.push_back((stamp, object));
+                }
             }
         }
         drop(done);
+    }
+
+    /// Staging buffers kept for the GPU.
+    fn kept_count(&self) -> usize {
+        self.kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// The host write of `len` bytes at title address `at` (a file read)
@@ -447,33 +521,115 @@ impl Gpu {
         cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The title released the resource `key` while lists up to `epoch`
-    /// may read it: its host home is kept for them, and the host views of
-    /// it are named by nothing from now on.
+    /// The title released the resource `key` when the pool's epoch was
+    /// `epoch`: the host views of it are named by nothing from now on,
+    /// and its host home is kept for the lists that may read it (those
+    /// that used it, directly or through its views, and those in flight).
     pub(crate) fn forget_resource(&self, key: ResourceKey, epoch: u64) {
-        let home = self.resources().remove(key, epoch);
-        self.cache(CacheKind::Views).release_resource(key.id);
-        if let Some(Home::Buffer(BufferHome::Section { buffer, .. })) = &home {
+        let removed = self.resources().remove(key);
+        let viewers = self.cache(CacheKind::Views).release_resource(key.id);
+        let Some((home, users)) = removed else {
+            return;
+        };
+        if let Home::Buffer(BufferHome::Section { buffer, .. }) = &home {
             self.release_section(buffer, epoch);
         }
-        // The graveyard holds its own reference; this one goes unlocked.
-        drop(home);
+        let lists = users | viewers | self.pool().in_flight();
+        self.resources().entomb(Stamp::new(epoch, lists), home);
+    }
+
+    /// Records the upload of `texture` into `list`, the list of the
+    /// recording `stamp` names, by the GPU detiling pass (`crate::detile`)
+    /// from the section its title memory lies in; whether it did (if not,
+    /// the texture is uploaded on the CPU).
+    ///
+    /// Only a section a title buffer has opened already is used, counted
+    /// once more for the upload and released at once after; its placed
+    /// buffer, which keeps the heap and the memory, and the buffer of rows
+    /// are kept until the list has run. A section is not opened for a
+    /// texture alone yet (`docs/textures.md`); title memory freed under an
+    /// open heap waits for it ([`Gpu::free_title_memory`]), so one could
+    /// be.
+    ///
+    /// # Errors
+    /// What the pass's upload fails with.
+    pub(crate) fn upload_on_gpu(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        stamp: Stamp,
+        texture: &HostTexture,
+    ) -> Result<bool> {
+        if !texture.detiles_on_gpu() {
+            return Ok(false);
+        }
+        let detiler = self.detiler.get_or_init(|| {
+            Detiler::new(&self.device)
+                .inspect_err(|error| tracing::warn!(%error, "textures are detiled on the CPU"))
+                .ok()
+        });
+        let Some(detiler) = detiler.as_ref() else {
+            return Ok(false);
+        };
+        let (at, bytes) = texture.title();
+        let Some(section) = self.sections.use_existing(at, bytes) else {
+            return Ok(false);
+        };
+        let restore = Some(self.roots.get(StageSet::Compute));
+        let uploaded = texture.upload_on_gpu(&self.device, list, detiler, &section, restore);
+        let placed = section.resource().clone();
+        self.release_section(&section, stamp.epoch);
+        drop(section);
+        let rows = uploaded?;
+        let done = rows.is_some();
+        if let Some(rows) = rows {
+            self.keep(stamp, rows);
+            self.keep(stamp, placed);
+            if self.detiles.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::info!("a title texture was detiled on the GPU");
+            }
+        }
+        Ok(done)
+    }
+
+    /// Textures uploaded by the GPU detiling pass so far.
+    #[cfg(test)]
+    pub(crate) fn detiled_on_gpu(&self) -> u64 {
+        self.detiles.load(Ordering::Relaxed)
+    }
+
+    /// Frees title memory `memory` of a released resource or heap once no
+    /// heap is open on it (`SectionHeaps::free_when_closed`): a released
+    /// buffer's home keeps its mapping's heap open for the GPU after the
+    /// title lets go of it.
+    pub(crate) fn free_title_memory(&self, memory: crate::xbox::hle::TitleAllocation) {
+        let (at, bytes) = (memory.address(), memory.bytes());
+        self.sections.free_when_closed(at, bytes, Box::new(memory));
     }
 
     /// One title buffer less uses `buffer`'s mapping; the last one unmaps
-    /// its pages (its views kept until the GPU passes `epoch`).
+    /// its pages (its views kept for the lists in flight then, until they
+    /// pass `epoch`).
     pub(crate) fn release_section(&self, buffer: &Arc<SectionBuffer>, epoch: u64) {
         if let Some(forgotten) = self.sections.release(buffer) {
-            self.pages.forgotten(&forgotten, epoch);
+            self.pages.forgotten(&forgotten, epoch, self.pool());
         }
     }
 
+    /// The host home of live buffer `key` for the recording of `lists` to
+    /// use directly (a copy, a vertex buffer, a write): once the buffer is
+    /// released, the home is kept for them.
+    pub(crate) fn use_buffer(&self, key: ResourceKey, lists: Lists) -> Option<BufferHome> {
+        self.resources().use_buffer(key, lists)
+    }
+
     /// Lets go of host objects and descriptor slots no list reads any
-    /// more; called with each submission.
+    /// more, as the pool's holders say now; called with each submission.
+    /// Every ten seconds, logs what the pools hold, with the process's
+    /// commit and the adapter's memory (`crate::xbox::counters`).
     pub(crate) fn retire(&self) {
-        let retired = self.pool().retired_epoch();
+        let holders = self.pool().holders();
         let mut buried: [Option<Home>; BURY_BATCH] = [const { None }; BURY_BATCH];
-        let count = self.resources().bury(retired, &mut buried);
+        let count = self.resources().bury(&holders, &mut buried);
         // Released after the table's lock: the last reference releases
         // D3D12 objects.
         drop(buried);
@@ -484,13 +640,18 @@ impl Gpu {
             let mut tables: [Option<Box<dyn TableMemory>>; 8] = Default::default();
             {
                 let mut cache = self.cache(kind);
-                cache.set_completed(retired);
-                cache.collect_tables(retired, &mut tables);
+                cache.set_holders(&holders);
+                cache.collect_tables(&holders, &mut tables);
             }
             drop(tables);
         }
-        self.pages.retire(self, retired);
-        self.release_kept(retired);
+        self.pages.retire(self, &holders);
+        self.release_kept(&holders);
+        // Here rather than at a present: a title that submits without
+        // presenting (a loading screen that hangs) still gets the line.
+        if self.counters.due() {
+            self.counters.log(&self.diagnostics());
+        }
     }
 
     /// Counts a skipped draw or dispatch whose pipeline has `shaders`;
@@ -574,7 +735,18 @@ impl Gpu {
     /// What it holds now, for the diagnostics line.
     pub(crate) fn diagnostics(&self) -> GpuDiagnostics {
         let (resources, kept) = self.resources().counts();
+        let (fixed_views, dying_tables) = {
+            let views = self.cache(CacheKind::Views);
+            (views.fixed_counts().0, views.dying_tables())
+        };
+        let dying_tables = dying_tables + self.cache(CacheKind::Samplers).dying_tables();
         GpuDiagnostics {
+            fixed_views,
+            dying_tables,
+            page_views: self.pages.counts(),
+            staging: self.kept_count(),
+            textures: self.texture_counts.tally(),
+            ring_blocks: self.ring.counts(self.pool()),
             lists: self.pool().counts(),
             resources,
             kept_for_gpu: kept,
@@ -602,3 +774,7 @@ impl Gpu {
         &self.fences
     }
 }
+
+#[cfg(test)]
+#[path = "reclaim_tests.rs"]
+mod reclaim_tests;
