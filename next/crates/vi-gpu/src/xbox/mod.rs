@@ -8,7 +8,8 @@
 //!   for them.
 //! - `query`: query heaps.
 //! - `queue`: command queues and submission; `list`: command allocators
-//!   and lists; `list_commands`: what lists record;
+//!   and lists; `list_commands`: what lists record; `topology`: the
+//!   console's primitive topologies as the host numbers them;
 //!   `list_memory`: memory writes, waits and barrier groups; `bind`: what a draw
 //!   binds for its programs (`crate::binding`).
 //! - `descriptor_heap`: descriptor heaps in title memory and the device
@@ -74,6 +75,7 @@ pub(crate) mod test_programs;
 #[cfg(test)]
 pub(crate) mod testing;
 pub(crate) mod textures;
+pub(crate) mod topology;
 pub(crate) mod view_maker;
 pub(crate) mod views;
 

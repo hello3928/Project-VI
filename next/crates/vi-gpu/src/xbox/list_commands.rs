@@ -7,9 +7,9 @@
 //! before `ExecuteIndirect`, so everything from 0x1d8 on is two slots
 //! later (as the old runtime found it, `crates/pvi-gpu/src/list.rs`).
 //!
-//! **What we do.** State the host takes as it is (topology, viewports,
-//! scissors, blend factor, stencil reference) goes straight to the host
-//! list. Root arguments are kept per bind point
+//! **What we do.** State the host takes as it is (viewports, scissors,
+//! blend factor, stencil reference) goes straight to the host list; the
+//! topology goes as the host numbers it ([`crate::xbox::topology`]). Root arguments are kept per bind point
 //! ([`crate::xbox::list_root`]); inputs, targets and clears are
 //! [`crate::xbox::list_output`], indirect execution
 //! [`crate::xbox::indirect`]. A draw or dispatch runs only when its
@@ -27,7 +27,6 @@
 use std::sync::Arc;
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_TYPE,
     D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -183,13 +182,12 @@ fn state(this: This, record: impl FnOnce(&Recording)) {
     });
 }
 
-/// `IASetPrimitiveTopology(topology)`.
+/// `IASetPrimitiveTopology(topology)`: never a number the host does not
+/// define, which stops the GPU ([`crate::xbox::topology`]).
 extern "system" fn topology(this: This, topology: u32) {
-    // SAFETY: sets state on an open host list.
-    state(this, |r| unsafe {
-        r.list()
-            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(topology.cast_signed()));
-    });
+    let host = crate::xbox::topology::host_topology(topology);
+    // SAFETY: sets a topology the host defines on an open host list.
+    state(this, |r| unsafe { r.list().IASetPrimitiveTopology(host) });
 }
 
 /// `RSSetViewports(count, viewports)`.
