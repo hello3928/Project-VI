@@ -86,9 +86,9 @@ Project VI is being rewritten from scratch in [`next/`](next/), designed around 
 | M0 | Workspace, architecture, coding standard | ✅ | CI builds, lints and tests `next/` on its own |
 | M1 | Load: map the title, bind every import | 🟡 | 922 of 924 imports bind; the last 2 are D3D12.X functions being written |
 | M2 | Memory: one copy shared by CPU and GPU | ✅ | Works at full PCIe speed (25.9 GB/s in, 23.7 GB/s out), no leak across process exit |
-| M3 | Boot: the title runs to its first window | 🟡 | The title's code runs: GDK runtime, both D3D12 devices, its window and frame clock; it stops while creating pipelines |
+| M3 | Boot: the title runs to its first window | ✅ | The title runs its frame loop and presents steadily at about 29 fps (3,298 frames over 113 s, no device removal); the screen stays black until its pipelines translate (M4) |
 | M4 | Shaders: translate the title's programs | 🟡 | Decode 100 %, structuring 96.5 %, HLSL and DXC 20 % (below) |
-| M5 | First frames: menus at 30 fps | ❌ | Pipelines, textures, render targets and present are in; waits on M3 and M4 |
+| M5 | First frames: menus at 30 fps | ❌ | Pipelines, textures, render targets and present are in; waits on M4 (the first three graphics pipelines fail on a vertex-to-pixel parameter mismatch) |
 | M6 | The world, measured against the current runtime | ❌ | |
 | M7 | Replace the current runtime | ❌ | |
 
