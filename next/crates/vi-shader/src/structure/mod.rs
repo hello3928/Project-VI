@@ -1,0 +1,306 @@
+//! Control-flow structuring: the program as one lane runs it, with EXEC
+//! made explicit.
+//!
+//! Lane masks (EXEC, compare and carry results, the SGPRs they are saved
+//! in) become per-lane booleans ([`Bool`], over [`Atom`]s): each mask
+//! operation is bitwise, so every lane computes its own bit. A branch on a
+//! wave-wide test of a mask (`s_cbranch_execz`, `vccz`, SCC of a mask
+//! operation) becomes a branch on the lane's own bit where that is exact:
+//! for EXEC tests, and where every active lane would decide alike. Where
+//! it is not, the branch stays wave-wide ([`BranchKind::WaveAny`]), which
+//! depends on the wave's lanes. A vector op keeps a guard (its EXEC) only
+//! where a lane can reach it with its EXEC bit clear ([`LaneBlock::guards`]).
+//!
+//! Masks merged at a loop header are taken to be what enters the loop,
+//! and checked on every back edge; one that changes becomes an atom of its
+//! own ([`Atom::LoopPhi`]), and the analysis runs again. Waterfall loops
+//! (`v_readfirstlane_b32` and a compare with each lane's own value) are
+//! recognised ([`Waterfall`]). Operations whose result depends on how lanes
+//! are laid out in a wave (ballots, lane reads, DPP and permutes, LDS) are
+//! listed ([`LaneOp`]) so the HLSL stage can pick a lowering for 32-lane
+//! hosts.
+//!
+//! What it refuses ([`StructureError`]): irreducible control flow; a
+//! scalar value (not a mask) merged where lanes that took different paths
+//! meet, or used after a loop that lanes leave at different iterations,
+//! since a lane alone cannot know what the wave computed; masks merged at
+//! such a join that a lane would see differently from the wave.
+//!
+//! A pixel's discard (the live mask narrowed, then an exit when no lane is
+//! left) keeps its lanes running, to be discarded by the host at that
+//! point ([`Discard`]), since on the console they stay in the wave as
+//! helpers.
+//!
+//! The analysis assumes what compiled code does: a region skipped when no
+//! lane is active does not turn on lanes that were off when it was
+//! entered.
+
+mod analysis;
+mod bools;
+mod compare;
+mod discard;
+mod lanes;
+mod loops;
+mod masks;
+
+#[cfg(test)]
+mod tests;
+
+pub use bools::{Atom, Bool, Bools, MAX_NODES, Node, TooComplex};
+
+use crate::cfg::{BlockId, Cfg};
+use crate::ir::{Ir, OpRef, Reg, ValueId};
+use crate::isa::Program;
+
+/// Rounds of the analysis before loop masks must have settled.
+pub const MAX_ROUNDS: usize = 64;
+
+/// How a lane decides a branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchKind {
+    /// On a value that is the same in every lane.
+    Uniform,
+    /// On the lane's own bit: lanes may go different ways.
+    Lane,
+    /// On whether some lane of the wave has its bit set in `mask`: the
+    /// condition (an [`Atom::WaveAny`]) is the same in every lane but needs
+    /// the wave's other lanes, so it depends on the host's wave size.
+    WaveAny {
+        /// The mask tested.
+        mask: Bool,
+    },
+}
+
+/// How a lane leaves a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneExit {
+    /// To one block.
+    Goto(BlockId),
+    /// To `taken` where `when` holds, else to `not_taken`.
+    Branch {
+        /// The lane's condition.
+        when: Bool,
+        /// How it is decided.
+        kind: BranchKind,
+        /// The target.
+        taken: BlockId,
+        /// The fall-through.
+        not_taken: BlockId,
+    },
+    /// The program ends.
+    Stop,
+}
+
+/// A block as one lane runs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneBlock {
+    /// What holds in every lane that enters the block (over forward edges:
+    /// a loop header's is what holds when lanes enter the loop). The
+    /// entry's is what every lane knows: a value equals at most one of the
+    /// constants it is compared with.
+    pub reach: Bool,
+    /// How a lane leaves it.
+    pub exit: LaneExit,
+    /// Per op: the condition, beyond reaching the block, under which a
+    /// lane runs a vector op (its EXEC); `None` when reaching it is enough.
+    /// Always `None` for scalar ops.
+    pub guards: Vec<Option<Bool>>,
+}
+
+/// What makes an op depend on how lanes are laid out in a wave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum LaneOpKind {
+    /// Reads a lane mask as data (`v_mov_b32 v0, s0` of a mask,
+    /// `s_bcnt1_i32_b64`...): every lane's bit at its position.
+    Ballot,
+    /// Reads whether a mask is zero as data (SCC of a mask operation, a
+    /// compare of a mask with 0).
+    WaveTest,
+    /// `v_readfirstlane_b32`: the first active lane's value.
+    ReadFirstLane,
+    /// `v_readlane_b32`: a given lane's value.
+    ReadLane,
+    /// `v_writelane_b32`: writes one lane.
+    WriteLane,
+    /// DPP: reads other lanes of a row or group.
+    Dpp,
+    /// `v_permlane16`, `ds_swizzle`, `ds_(b)permute`: lanes exchange values.
+    Permute,
+    /// `v_mbcnt`: the lane's index, or bits below it.
+    LaneIndex,
+    /// `s_wqm`, `s_quadmask`: lanes grouped by quads.
+    Quad,
+    /// LDS: memory shared by the wave (or the workgroup).
+    Lds,
+}
+
+/// An op whose result depends on the lane layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneOp {
+    /// The op.
+    pub at: OpRef,
+    /// Why.
+    pub kind: LaneOpKind,
+}
+
+/// A natural loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopInfo {
+    /// Its header.
+    pub header: BlockId,
+    /// Its blocks, sorted, the header included.
+    pub blocks: Vec<BlockId>,
+    /// Lanes may leave it at different iterations.
+    pub divergent_exit: bool,
+}
+
+/// A waterfall loop: each pass reads the first active lane's value with
+/// `v_readfirstlane_b32`, compares it with every lane's own (`v_cmp_eq`)
+/// and runs the body for the lanes that match. The compares hold in every
+/// lane that reads its own value, so the HLSL stage can run one pass with
+/// a per-lane (non-uniform) value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waterfall {
+    /// The loop's header.
+    pub header: BlockId,
+    /// The `v_readfirstlane_b32` ops.
+    pub reads: Vec<OpRef>,
+    /// The compares of their results with the values they read.
+    pub compares: Vec<OpRef>,
+}
+
+/// A pixel's discard: the lanes the op takes out of the live mask, which
+/// here run on (as helpers of their quad, on the host) and are discarded
+/// at this op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Discard {
+    /// The `s_andn2` that updates the live mask.
+    pub at: OpRef,
+    /// The lanes discarded there.
+    pub lanes: Bool,
+}
+
+/// Why a program cannot be structured.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StructureError {
+    /// A loop has more than one entry.
+    #[error("irreducible control flow into block {0:?}")]
+    Irreducible(BlockId),
+    /// The per-lane booleans grew past their limits.
+    #[error("lane masks too complex")]
+    TooComplex,
+    /// Loop masks did not settle within [`MAX_ROUNDS`] rounds.
+    #[error("loop masks did not settle")]
+    NoConvergence,
+    /// A mask merged where lanes that took different paths meet would be
+    /// seen differently by a lane than by its wave.
+    #[error("a mask joined at block {0:?} differs between the paths lanes take")]
+    DivergentMaskJoin(BlockId),
+    /// A scalar value merged where lanes that took different paths meet.
+    #[error("scalar {reg} joined at block {block:?} differs between the paths lanes take")]
+    DivergentScalarJoin {
+        /// The join.
+        block: BlockId,
+        /// The register.
+        reg: Reg,
+    },
+    /// A scalar value a loop changes, used after lanes leave the loop at
+    /// different iterations.
+    #[error("scalar {reg} from the loop at {header:?} is used after lanes leave it")]
+    TemporalDivergence {
+        /// The loop's header.
+        header: BlockId,
+        /// The register.
+        reg: Reg,
+    },
+    /// The IR and its graph disagree; a bug.
+    #[error("the IR does not match its graph")]
+    Inconsistent,
+}
+
+impl From<TooComplex> for StructureError {
+    fn from(_: TooComplex) -> Self {
+        StructureError::TooComplex
+    }
+}
+
+/// A program as one lane runs it.
+#[derive(Debug, Clone)]
+pub struct Structured {
+    bools: Bools,
+    blocks: Vec<LaneBlock>,
+    /// Lane masks by their low dword: (low, high, bits), sorted.
+    masks: Vec<(ValueId, ValueId, Bool)>,
+    lane_ops: Vec<LaneOp>,
+    loops: Vec<LoopInfo>,
+    waterfalls: Vec<Waterfall>,
+    discards: Vec<Discard>,
+    rounds: usize,
+}
+
+impl Structured {
+    /// Structures `ir`, the SSA form of `program` over `cfg`.
+    ///
+    /// # Errors
+    ///
+    /// [`StructureError`] for what cannot be structured.
+    pub fn build(program: &Program, cfg: &Cfg, ir: &Ir) -> Result<Structured, StructureError> {
+        analysis::run(program, cfg, ir)
+    }
+
+    /// The per-lane booleans every [`Bool`] here is a node of.
+    #[must_use]
+    pub fn bools(&self) -> &Bools {
+        &self.bools
+    }
+
+    /// The blocks, indexed like the IR's; unreachable blocks are `Stop`.
+    #[must_use]
+    pub fn blocks(&self) -> &[LaneBlock] {
+        &self.blocks
+    }
+
+    /// The lane's bit of the mask whose low dword is `lo`, if the program
+    /// uses that value as a mask derived from EXEC or a compare.
+    #[must_use]
+    pub fn mask(&self, lo: ValueId) -> Option<Bool> {
+        let i = self.masks.partition_point(|m| m.0 < lo);
+        self.masks.get(i).filter(|m| m.0 == lo).map(|m| m.2)
+    }
+
+    /// Every lane mask: low dword, high dword, the lane's bit.
+    #[must_use]
+    pub fn masks(&self) -> &[(ValueId, ValueId, Bool)] {
+        &self.masks
+    }
+
+    /// Ops that depend on the lane layout, in block and op order.
+    #[must_use]
+    pub fn lane_ops(&self) -> &[LaneOp] {
+        &self.lane_ops
+    }
+
+    /// The natural loops, by header.
+    #[must_use]
+    pub fn loops(&self) -> &[LoopInfo] {
+        &self.loops
+    }
+
+    /// The waterfall loops.
+    #[must_use]
+    pub fn waterfalls(&self) -> &[Waterfall] {
+        &self.waterfalls
+    }
+
+    /// The discards, in op order.
+    #[must_use]
+    pub fn discards(&self) -> &[Discard] {
+        &self.discards
+    }
+
+    /// Rounds the analysis took (one more for each loop mask that changes).
+    #[must_use]
+    pub fn rounds(&self) -> usize {
+        self.rounds
+    }
+}

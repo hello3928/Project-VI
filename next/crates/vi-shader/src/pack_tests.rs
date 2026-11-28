@@ -19,7 +19,7 @@ use crate::container::{ShaderContainer, inflate_raw};
 use crate::isa::{DecodeError, Program};
 use crate::oracle_tests::{Verdict, judge};
 
-const MARKER: [u8; 4] = 0x000D_DCE7_u32.to_le_bytes();
+pub(crate) const MARKER: [u8; 4] = 0x000D_DCE7_u32.to_le_bytes();
 /// The largest container a record may unpack to.
 const MAX_UNPACKED: usize = 64 << 20;
 
@@ -29,7 +29,7 @@ fn u32_at(data: &[u8], at: usize) -> Option<usize> {
 }
 
 /// Every offset of `needle` in `data`.
-fn find_all(data: &[u8], needle: [u8; 4]) -> Vec<usize> {
+pub(crate) fn find_all(data: &[u8], needle: [u8; 4]) -> Vec<usize> {
     data.windows(4)
         .enumerate()
         .filter_map(|(i, w)| (w == needle).then_some(i))
@@ -37,7 +37,7 @@ fn find_all(data: &[u8], needle: [u8; 4]) -> Vec<usize> {
 }
 
 /// The container a database record at the marker `at` unpacks to.
-fn record(data: &[u8], at: usize) -> Option<Vec<u8>> {
+pub(crate) fn record(data: &[u8], at: usize) -> Option<Vec<u8>> {
     let n = u32_at(data, at.checked_sub(4)?)?;
     let unpacked = u32_at(data, at + 8)?;
     if u32_at(data, at + 4)? != n || n < 12 || unpacked > MAX_UNPACKED {
