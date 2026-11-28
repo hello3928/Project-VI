@@ -1,0 +1,21 @@
+[package]
+name = "vi-memory"
+description = "Title memory shared by CPU and GPU: sections, views at title addresses, aliasing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vi-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+windows-sys.workspace = true
+windows.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

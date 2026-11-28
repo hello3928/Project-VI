@@ -1,0 +1,82 @@
+# Project VI `next`: the runtime written from scratch (docs/architecture.md).
+# Its own workspace: the code in ../crates is the reference it is measured
+# against, and builds apart from it.
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+vi-core = { path = "crates/vi-core" }
+vi-image = { path = "crates/vi-image" }
+vi-memory = { path = "crates/vi-memory" }
+vi-hle = { path = "crates/vi-hle" }
+vi-gpu = { path = "crates/vi-gpu" }
+vi-shader = { path = "crates/vi-shader" }
+vi-formats = { path = "crates/vi-formats" }
+vi-game = { path = "crates/vi-game" }
+
+anyhow = "1.0.104"
+thiserror = "2.0.21"
+clap = { version = "4.6.9", features = ["derive"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.2"
+tempfile = "3"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+# The coding standard (docs/coding-standard.md), as far as the compiler and
+# clippy can check it. CI runs clippy with -D warnings.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Rule 7: every result is checked; no panics outside tests.
+unwrap_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+# Rule 9: bounded, documented unsafe.
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+# Nothing leaks.
+mem_forget = "warn"
+# Rule 10: an allowed lint says why.
+allow_attributes_without_reason = "warn"
+
+[profile.release]
+debug = "line-tables-only"
+lto = "fat"
+codegen-units = 1

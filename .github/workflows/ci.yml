@@ -33,3 +33,19 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
+
+  next:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: next
+      - name: Format
+        run: cargo fmt --all --manifest-path next/Cargo.toml -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked --manifest-path next/Cargo.toml -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked --manifest-path next/Cargo.toml

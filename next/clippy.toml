@@ -1,0 +1,5 @@
+# Rule 4: functions of at most 60 lines.
+too-many-lines-threshold = 60
+allow-unwrap-in-tests = true
+allow-panic-in-tests = true
+allow-expect-in-tests = true
