@@ -122,6 +122,12 @@ fn unmapping_the_middle_of_a_view_keeps_its_ends() {
     let (last, offset) = memory.lookup(page(at, 3)).unwrap();
     assert_eq!((first, offset.get()), (last, 3 * PAGE_SIZE));
     assert_eq!((memory.stats().views, memory.stats().sections), (2, 1));
+    let made = ViewsMade {
+        committed: 1,
+        cut: 2,
+        ..ViewsMade::default()
+    };
+    assert_eq!(memory.stats().views_made, made, "both ends mapped again");
     memory.release(at).unwrap();
     assert_empty(&memory);
 }
@@ -140,6 +146,12 @@ fn physical_pages_are_one_view_each_and_change_alone() {
     memory.map_pages(page(at, 1), &numbers[3..]).unwrap();
     let stats = memory.stats();
     assert_eq!((stats.views, stats.peak_views), (3, 3), "no view cut");
+    let made = ViewsMade {
+        pages: 4,
+        pages_kept: 3,
+        ..ViewsMade::default()
+    };
+    assert_eq!(stats.views_made, made);
     write_physical(&resolve(&memory, &numbers[3..]), 0, &[9]).unwrap();
     assert_eq!(byte_at(&memory, page(at, 1)), 9, "the new page shows");
     memory.unmap(page(at, 1), PAGE_SIZE).unwrap();
@@ -271,6 +283,33 @@ fn mapping_pages_replaces_what_the_range_showed() {
     assert_eq!(byte_at(&memory, at), 0, "a fresh page");
     let stats = memory.stats();
     assert_eq!((stats.sections, stats.views), (2, 2));
+    memory.release(at).unwrap();
+    memory.free_pages(&numbers).unwrap();
+    assert_empty(&memory);
+}
+
+#[test]
+fn unmapped_pages_leave_one_placeholder_per_run_and_a_replaced_page_its_own() {
+    let (mut memory, _arenas) = memory();
+    let regions = |memory: &ConsoleMemory| memory.high.space().region_count();
+    let empty = regions(&memory);
+    let numbers = pages(&mut memory, 7);
+    let at = reserve(&mut memory, 6);
+    assert_eq!(at, memory.high.space().base(), "the arena's first range");
+    memory.map_pages(at, &numbers[..6]).unwrap();
+    // Six page views and the rest of the arena.
+    assert_eq!(regions(&memory), 7);
+    memory.map_pages(page(at, 2), &numbers[6..]).unwrap();
+    assert_eq!(regions(&memory), 7, "the new page took the old one's place");
+    memory.unmap(page(at, 1), 4 * PAGE_SIZE).unwrap();
+    assert_eq!(
+        regions(&memory),
+        4,
+        "a view, one placeholder, a view, the rest"
+    );
+    assert_eq!((byte_at(&memory, at), memory.stats().views), (0, 2));
+    memory.unmap(at, 6 * PAGE_SIZE).unwrap();
+    assert_eq!(regions(&memory), empty);
     memory.release(at).unwrap();
     memory.free_pages(&numbers).unwrap();
     assert_empty(&memory);
