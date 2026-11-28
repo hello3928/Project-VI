@@ -77,7 +77,7 @@ The title's own x86-64 code runs unchanged inside our process. Project VI suppli
 
 Project VI is being rewritten from scratch in [`next/`](next/), designed around what the current runtime taught us. The central change: the CPU and the GPU share **one copy** of the game's memory, so the shadow copies, change tracking and copy-back that cost the current runtime most of its frame time and gigabytes of memory are gone. Every line follows a strict [coding standard](next/docs/coding-standard.md) in the spirit of NASA/JPL's *Power of Ten*: no recursion, bounded loops, no allocation on hot paths, no leaks. See [next/docs/architecture.md](next/docs/architecture.md).
 
-*As of 2026-11-28, on an RTX 3060 (driver 616.92) and title 1.0.2.1. About 101,000 lines of Rust and 681 tests, all passing under `clippy -D warnings` with pedantic lints.*
+*As of 2026-11-28, on an RTX 3060 (driver 616.92) and title 1.0.2.1. About 101,000 lines of Rust and 722 tests, all passing under `clippy -D warnings` with pedantic lints.*
 
 ### Milestones
 
@@ -87,8 +87,8 @@ Project VI is being rewritten from scratch in [`next/`](next/), designed around 
 | M1 | Load: map the title, bind every import | 🟡 | 922 of 924 imports bind; the last 2 are D3D12.X functions being written |
 | M2 | Memory: one copy shared by CPU and GPU | ✅ | Works at full PCIe speed (25.9 GB/s in, 23.7 GB/s out), no leak across process exit |
 | M3 | Boot: the title runs to its first window | ✅ | The title runs its frame loop and presents steadily at about 29 fps (3,298 frames over 113 s, no device removal); the screen stays black until its pipelines translate (M4) |
-| M4 | Shaders: translate the title's programs | 🟡 | Decode 100 %, structuring 96.5 %, HLSL and DXC 20 % (below) |
-| M5 | First frames: menus at 30 fps | ❌ | Pipelines, textures, render targets and present are in; waits on M4 (the first three graphics pipelines fail on a vertex-to-pixel parameter mismatch) |
+| M4 | Shaders: translate the title's programs | 🟡 | Decode 100 %, structuring 96.5 %, HLSL 70.5 % (below) |
+| M5 | First frames: menus at 30 fps | 🟡 | The title's first graphics pipelines build and draw (about 3 draws a frame); the next compute program waits on M4 |
 | M6 | The world, measured against the current runtime | ❌ | |
 | M7 | Replace the current runtime | ❌ | |
 
@@ -99,9 +99,9 @@ Project VI is being rewritten from scratch in [`next/`](next/), designed around 
 | Imports bound (`pvi-next run`) | 922 / 924 | `████████████████████` 99.8 % |
 | Shader programs decoded | 26,698 / 26,698 | `████████████████████` 100 % |
 | Shader programs structured | 25,762 / 26,698 | `███████████████████░` 96.5 % |
-| Shader programs translated to HLSL, compiled and validated | 5,119 / 25,516 | `████░░░░░░░░░░░░░░░░` 20.1 % |
+| Shader programs translated to HLSL | 17,983 / 25,516 | `██████████████░░░░░░` 70.5 % |
 
-The shader counts come from the user's own shader pack, over every program in it. Mesh programs (8,291) are not translated to HLSL yet; they are the largest part of the remaining 80 %.
+The shader counts come from the user's own shader pack, over every program in it. DXC compiles and validates 2,162 of a sample of 2,164 translated programs (600 per stage); a full DXC pass takes over 2 hours and is still to run. Mesh programs went from 0 to 7,246 of 8,291. The largest refusals left are divergent scalar joins (661), wave-wide tests across the two halves of a 64-lane wave (619) and `s_wqm_b64` (416).
 
 ### Crates
 
@@ -186,7 +186,7 @@ The title caps itself at **30 fps**, so the target is **33.3 ms a frame**. Measu
 - [x] **PGO trained on game runs:** the profile is written before the title's process ends
 - [x] **Rewrite from scratch** in [`next/`](next/): architecture, coding standard, the workspace (M0); one memory shared by CPU and GPU, proven on the RTX 3060 (M2)
 - [ ] **Rewrite: load and boot** (M1, M3): 922 of 924 imports bind; the title's code runs to pipeline creation
-- [ ] **Rewrite: shaders** (M4): structuring at 96.5 %, HLSL and DXC at 20 %, mesh programs next
+- [ ] **Rewrite: shaders** (M4): structuring at 96.5 %, HLSL at 70.5 %, the full DXC pass and the remaining refusals next
 
 ### Project VI: next
 
