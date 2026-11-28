@@ -24,6 +24,8 @@
 //! homes; a buffer with a copied home is copied in from title memory when
 //! the list is submitted ([`DrawState::touch`]).
 
+use std::sync::Arc;
+
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::{
@@ -39,6 +41,7 @@ use crate::breadcrumbs::{CommandKind, ShaderHashes};
 use crate::buffer::BufferHome;
 use crate::submit::Recording;
 use crate::xbox::bind::{self, DrawValues};
+use crate::xbox::fence_watch::Mirror;
 use crate::xbox::list::with_recording;
 use crate::xbox::object::{Held, This, guard};
 use crate::xbox::pipeline;
@@ -49,6 +52,12 @@ use crate::xbox::textures::TextureStates;
 /// The most distinct resources one list uses before more are not copied
 /// in (logged).
 pub(crate) const MAX_TOUCHED: usize = 4_096;
+
+/// The most fence signals one list's bottom-of-pipe writes ask for.
+pub(crate) const MAX_LIST_SIGNALS: usize = 8;
+
+/// The fence signals a list asks for, made by its queue after it.
+pub(crate) type Signals = [Option<(Arc<Mirror>, u64)>; MAX_LIST_SIGNALS];
 
 /// What a list has set that later commands use.
 #[derive(Debug, Default)]
@@ -73,6 +82,8 @@ pub(crate) struct DrawState {
     touched: Vec<ResourceKey>,
     /// Resources not recorded: `touched` was full.
     untouched: u32,
+    /// Fence values the list's bottom-of-pipe writes set.
+    signals: Signals,
 }
 
 impl DrawState {
@@ -97,6 +108,22 @@ impl DrawState {
         self.touched.clear();
         self.textures.clear();
         self.untouched = 0;
+        self.signals = Signals::default();
+    }
+
+    /// Asks for `mirror`'s fence to reach `value` after the list; false
+    /// when [`MAX_LIST_SIGNALS`] are asked for already.
+    pub(crate) fn signal_after(&mut self, mirror: Arc<Mirror>, value: u64) -> bool {
+        let Some(free) = self.signals.iter_mut().find(|s| s.is_none()) else {
+            return false;
+        };
+        *free = Some((mirror, value));
+        true
+    }
+
+    /// The fence signals asked for, taken for the list's submission.
+    pub(crate) fn take_signals(&mut self) -> Signals {
+        core::mem::take(&mut self.signals)
     }
 
     /// The host list has new state its next draw must set again: a new
@@ -290,8 +317,10 @@ extern "system" fn draw(
     first: u32,
     first_instance: u32,
 ) {
+    // The host's vertex id of a non-indexed draw already counts from the
+    // first vertex, as the console's does: nothing to add.
     let values = DrawValues {
-        vertex_base: first,
+        vertex_base: 0,
         instance_base: first_instance,
     };
     run(this, CommandKind::Draw, values, |list| {
@@ -344,7 +373,7 @@ pub(crate) struct Barrier {
 }
 
 /// A host barrier of `kind` on every resource.
-fn every_resource(kind: D3D12_RESOURCE_BARRIER_TYPE) -> D3D12_RESOURCE_BARRIER {
+pub(crate) fn every_resource(kind: D3D12_RESOURCE_BARRIER_TYPE) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: kind,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {

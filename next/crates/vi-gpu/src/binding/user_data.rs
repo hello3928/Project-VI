@@ -221,11 +221,10 @@ fn resolve(source: UserSource, args: &RootArgs, heaps: Heaps) -> Result<u32, Mis
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binding::interface::UserData;
-    use crate::shader::Stage;
+    use crate::binding::interface::{ProgramStage, UserData, empty};
 
     fn reading(sources: &[(u8, UserSource)]) -> Interface {
-        let mut interface = Interface::new(Stage::Compute, 0);
+        let mut interface = empty(ProgramStage::Compute, 0);
         interface.user_data = sources
             .iter()
             .map(|&(dword, source)| UserData { dword, source })

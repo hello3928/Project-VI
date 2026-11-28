@@ -424,13 +424,21 @@ impl Recording {
             .count()
     }
 
+    /// Writes `value` at host GPU address `address` once the commands
+    /// before it have finished (bottom of the pipe). The address is in a
+    /// buffer that is in the common or copy-destination state.
+    pub fn write_when_done(&self, address: u64, value: u32) {
+        self.write_marker(address, value, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
+    }
+
     fn write_marker(&self, address: u64, value: u32, mode: D3D12_WRITEBUFFERIMMEDIATE_MODE) {
         let parameter = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: address,
             Value: value,
         };
-        // SAFETY: writes one word of our live breadcrumb buffer, which
-        // stays in the copy-destination state it was made in.
+        // SAFETY: writes one word of a live buffer the caller names (our
+        // breadcrumb buffer, or a title buffer's home), in a state that
+        // takes a copy.
         unsafe {
             self.list
                 .WriteBufferImmediate(1, &raw const parameter, Some(&raw const mode));

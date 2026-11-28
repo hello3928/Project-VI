@@ -14,6 +14,8 @@
 //! - [`texture`]: host textures, detiled from title memory on the CPU and
 //!   again when it changes.
 //! - [`shader`]: the translator seam pipelines are built through, and
+//!   [`hlsl_translator`] the translator runners install (`vi_shader` and
+//!   DXC); and
 //!   [`binding`]: the binding contract's GPU side (the interface a
 //!   translation declares, the fixed root signatures, user data, slot and
 //!   page tables).
@@ -36,6 +38,7 @@ pub mod descriptor;
 pub mod device;
 pub mod dred;
 mod error;
+pub mod hlsl_translator;
 mod os;
 pub mod section;
 pub mod shader;
@@ -47,4 +50,5 @@ pub mod xbox;
 pub use breadcrumbs::{CommandKind, ListProgress, Marker, ShaderHashes};
 pub use device::{AdapterChoice, Caps, HostDevice, PORTABLE_VIEW_DESCRIPTORS};
 pub use error::{GpuError, Result};
+pub use hlsl_translator::HlslTranslator;
 pub use submit::{CommandPool, DeviceLostReport, Queue, Recording, Ticket};

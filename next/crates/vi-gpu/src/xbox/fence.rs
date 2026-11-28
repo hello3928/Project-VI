@@ -19,6 +19,7 @@
 //! fence gets there, at most [`BLOCK_LIMIT_MS`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FENCE_FLAGS, ID3D12DeviceChild, ID3D12Fence, ID3D12Fence1, ID3D12Object, ID3D12Pageable,
@@ -27,6 +28,7 @@ use windows::core::{GUID, Interface};
 
 use crate::os::Event;
 use crate::xbox::device::{DeviceRef, answer_device};
+use crate::xbox::fence_watch::Mirror;
 use crate::xbox::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table,
     This, guard,
@@ -55,7 +57,17 @@ pub(crate) struct FenceBody {
     value: AtomicU64,
     flags: u32,
     host: ID3D12Fence,
+    /// What keeps `value` up to date, once the fence is boxed.
+    mirror: OnceLock<Arc<Mirror>>,
     device: DeviceRef,
+}
+
+impl Drop for FenceBody {
+    fn drop(&mut self) {
+        if let Some(mirror) = self.mirror.get() {
+            self.device.gpu().fences().unmirror(mirror);
+        }
+    }
 }
 
 const _: () = assert!(core::mem::offset_of!(Object<FenceBody>, body) == 0x10);
@@ -99,12 +111,28 @@ pub(crate) extern "system" fn create(
             value: AtomicU64::new(initial),
             flags,
             host,
+            mirror: OnceLock::new(),
             device,
         };
+        let made = Object::hand_out(&FUNCTIONS, body);
+        start_mirror(fence(made));
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(Object::hand_out(&FUNCTIONS, body)) };
+        unsafe { out.write(made) };
         S_OK
     })
+}
+
+/// Starts keeping `fence`'s value at 0x10 up to date, which the title
+/// reads itself.
+fn start_mirror(fence: &FenceBody) {
+    // SAFETY: the value is in the boxed object, which stays where it is
+    // until the body's drop ends the mirror.
+    let mirror = Arc::new(unsafe { Mirror::new(fence.host.clone(), &fence.value) });
+    if fence.device.gpu().fences().mirror(&mirror) {
+        let _ = fence.mirror.set(mirror);
+    } else {
+        tracing::warn!("too many fences to mirror; this one moves when its methods are called");
+    }
 }
 
 /// The host fence of the title fence at `this`, for queues.
@@ -201,8 +229,17 @@ extern "system" fn creation_flags(this: This) -> u32 {
     guard(0, || fence(this).flags)
 }
 
+/// The console's `GetGpuAddress()` (0x60): where the value lives (GPU
+/// addresses are CPU addresses), the mirror at 0x10.
+extern "system" fn gpu_address(this: This) -> u64 {
+    guard(0, || {
+        (&raw const fence(this).value).expose_provenance() as u64
+    })
+}
+
 /// The fence's table: `IUnknown` 0-2, `ID3D12Object` 3-6,
-/// `ID3D12DeviceChild` 7, then `ID3D12Fence` 8-10 and `ID3D12Fence1` 11.
+/// `ID3D12DeviceChild` 7, then `ID3D12Fence` 8-10, `ID3D12Fence1` 11 and
+/// the console's 12.
 static FUNCTIONS: Table = {
     let mut f = object::missing_table::<{ Kind::Fence as usize }>();
     f[0] = query_interface as *const ();
@@ -212,5 +249,6 @@ static FUNCTIONS: Table = {
     f[9] = set_event_on_completion as *const (); // 0x48
     f[10] = signal as *const (); // 0x50
     f[11] = creation_flags as *const (); // 0x58
+    f[12] = gpu_address as *const (); // 0x60
     Table(f)
 };

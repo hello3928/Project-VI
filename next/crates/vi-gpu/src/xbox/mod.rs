@@ -6,21 +6,25 @@
 //!   and the device object, which owns the host device.
 //! - `fence`: fences; `fence_watch`: the thread that sets title events
 //!   for them.
+//! - `query`: query heaps.
 //! - `queue`: command queues and submission; `list`: command allocators
-//!   and lists; `list_commands`: what lists record; `bind`: what a draw
+//!   and lists; `list_commands`: what lists record;
+//!   `list_memory`: memory writes, waits and barrier groups; `bind`: what a draw
 //!   binds for its programs (`crate::binding`).
 //! - `descriptor_heap`: descriptor heaps in title memory and the device
 //!   methods that write descriptors; `views`: view descriptions as GFX10
 //!   words; `view_maker`: host views of them.
 //! - `resource`: heaps and resources over title memory; `layout`: what a
 //!   resource takes; `resources`: the device's table of them;
-//!   `page_views`: the page table's views of title memory; `formats`: the
+//!   `page_pool`: the pages tiled resources map onto; `page_views`: the page table's views of title memory; `formats`: the
 //!   console's format numbers on the host.
+//! - `root_serialize`: `D3D12SerializeVersionedRootSignature`.
 //! - `pipeline`: root signatures and pipeline states; `pipeline_state`:
 //!   a graphics pipeline's fixed-function state; `pipeline_build`: the
 //!   thread that makes host pipelines with the installed translator
 //!   ([`install_translator`]).
-//! - `gpu`: what the device's children share on the host.
+//! - `gpu`: what the device's children share on the host;
+//!   `fixed_samplers`: the samplers programs' code fixes.
 //! - `hle`: the console APIs of `vi-hle` the objects call.
 //! - [`exports`]: the export table the resolver chain consults.
 //!
@@ -39,6 +43,7 @@ pub(crate) mod dxgi;
 pub mod exports;
 pub(crate) mod fence;
 pub(crate) mod fence_watch;
+pub(crate) mod fixed_samplers;
 pub(crate) mod formats;
 pub(crate) mod frame;
 pub(crate) mod gpu;
@@ -48,17 +53,21 @@ pub(crate) mod indirect;
 pub(crate) mod layout;
 pub(crate) mod list;
 pub(crate) mod list_commands;
+pub(crate) mod list_memory;
 pub(crate) mod list_output;
 pub(crate) mod list_root;
 pub(crate) mod object;
+pub(crate) mod page_pool;
 pub(crate) mod page_views;
 pub(crate) mod pipeline;
 pub(crate) mod pipeline_build;
 pub(crate) mod pipeline_state;
 pub(crate) mod present;
+pub(crate) mod query;
 pub(crate) mod queue;
 pub(crate) mod resource;
 pub(crate) mod resources;
+pub(crate) mod root_serialize;
 pub(crate) mod targets;
 #[cfg(test)]
 pub(crate) mod test_programs;

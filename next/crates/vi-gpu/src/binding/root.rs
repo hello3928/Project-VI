@@ -5,9 +5,14 @@
 //!
 //! | Stage set | Parameters, in order |
 //! |---|---|
-//! | Compute | `b0` 32 root constants; `t0`, `t1`, `t2` `space1` root SRVs; `b1 space1` 8 root constants |
-//! | Graphics | `b0` root CBV for each of vertex, pixel, geometry, hull, domain; the three root SRVs; `b1 space1` |
-//! | Mesh | `b0` root CBV for each of amplification, mesh, pixel; the three root SRVs; `b1 space1` |
+//! | Compute | `b0` 32 root constants; `t0` to `t3` `space1` root SRVs; `b1 space1` 8 root constants |
+//! | Graphics | `b0` root CBV for each of vertex, pixel, geometry, hull, domain; the four root SRVs; `b1 space1` for vertex, then for pixel |
+//! | Mesh | `b0` root CBV for each of amplification, mesh, pixel; the four root SRVs; `b1 space1` for mesh, then for pixel |
+//!
+//! Host constants 4-7 are each program's own (fixed samplers, heap
+//! addresses), so `b1` is a parameter per translated stage, seen by that
+//! stage only. Geometry, hull, domain and amplification programs are not
+//! translated, so they have none.
 //!
 //! User data is `b0` in every set. Compute takes it as root constants, as
 //! the contract says. A graphics set has a `b0` per stage, and five sets
@@ -59,8 +64,8 @@ pub struct Layout {
     pub sampler_slots: u32,
     /// The page table (`t2, space1`).
     pub page_table: u32,
-    /// The host constants (`b1, space1`).
-    pub host_constants: u32,
+    /// The view-stride table (`t3, space1`).
+    pub view_strides: u32,
 }
 
 /// The stages whose user data a graphics set takes, in parameter order.
@@ -74,6 +79,17 @@ const GRAPHICS_STAGES: [Stage; 5] = [
 
 /// The stages whose user data a mesh set takes, in parameter order.
 const MESH_STAGES: [Stage; 3] = [Stage::Amplification, Stage::Mesh, Stage::Pixel];
+
+/// The stages with host constants of their own in a graphics set, in
+/// parameter order: those programs are translated for.
+const GRAPHICS_CONSTANTS: [Stage; 2] = [Stage::Vertex, Stage::Pixel];
+
+/// The same for a mesh set.
+const MESH_CONSTANTS: [Stage; 2] = [Stage::Mesh, Stage::Pixel];
+
+/// The root SRVs every set has after its user data: view slots, sampler
+/// slots, page table, view strides.
+const TABLES: u32 = 4;
 
 impl StageSet {
     /// The stages with a user-data parameter of their own, in order (one,
@@ -94,7 +110,7 @@ impl StageSet {
         u32::try_from(at).ok()
     }
 
-    /// The root parameters of the other bindings.
+    /// The root parameters of the tables.
     #[must_use]
     pub fn layout(self) -> Layout {
         let first = u32::try_from(self.stages().len()).unwrap_or(0);
@@ -102,8 +118,27 @@ impl StageSet {
             view_slots: first,
             sampler_slots: first + 1,
             page_table: first + 2,
-            host_constants: first + 3,
+            view_strides: first + 3,
         }
+    }
+
+    /// The stages with host constants of their own, in parameter order.
+    #[must_use]
+    pub fn constant_stages(self) -> &'static [Stage] {
+        match self {
+            Self::Compute => &[Stage::Compute],
+            Self::Graphics => &GRAPHICS_CONSTANTS,
+            Self::Mesh => &MESH_CONSTANTS,
+        }
+    }
+
+    /// The root parameter of `stage`'s host constants (`b1, space1`), if
+    /// the set gives it some.
+    #[must_use]
+    pub fn host_constants(self, stage: Stage) -> Option<u32> {
+        let at = self.constant_stages().iter().position(|&s| s == stage)?;
+        let first = u32::try_from(self.stages().len()).ok()? + TABLES;
+        Some(first + u32::try_from(at).ok()?)
     }
 
     /// The stage set of a pipeline with `stages`.
@@ -202,9 +237,9 @@ fn constants(register: u32, space: u32, count: usize) -> D3D12_ROOT_PARAMETER1 {
     }
 }
 
-/// The parameters of `set`, at most nine, and how many.
-fn parameters(set: StageSet) -> ([D3D12_ROOT_PARAMETER1; 9], usize) {
-    let mut out = [constants(0, 0, 0); 9];
+/// The parameters of `set`, at most eleven, and how many.
+fn parameters(set: StageSet) -> ([D3D12_ROOT_PARAMETER1; 11], usize) {
+    let mut out = [constants(0, 0, 0); 11];
     let mut n = 0;
     if set == StageSet::Compute {
         out[0] = constants(0, 0, MAX_USER_DATA);
@@ -221,7 +256,7 @@ fn parameters(set: StageSet) -> ([D3D12_ROOT_PARAMETER1; 9], usize) {
             n += 1;
         }
     }
-    for register in 0..3 {
+    for register in 0..TABLES {
         // The tables change between draws while lists run: volatile.
         out[n] = descriptor(
             D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -232,8 +267,12 @@ fn parameters(set: StageSet) -> ([D3D12_ROOT_PARAMETER1; 9], usize) {
         );
         n += 1;
     }
-    out[n] = constants(1, 1, HOST_CONSTANT_DWORDS);
-    (out, n + 1)
+    for &stage in set.constant_stages() {
+        out[n] = constants(1, 1, HOST_CONSTANT_DWORDS);
+        out[n].ShaderVisibility = visibility(stage);
+        n += 1;
+    }
+    (out, n)
 }
 
 /// The root signature of `set` on `device`.
@@ -296,12 +335,19 @@ mod tests {
                 })
                 .sum();
             assert!(dwords <= 64, "{set:?}: {dwords} dwords");
-            let layout = set.layout();
-            assert_eq!(layout.host_constants as usize, n - 1);
+            let last = set.constant_stages().last().copied().unwrap();
+            assert_eq!(set.host_constants(last).unwrap() as usize, n - 1);
+            assert_eq!(
+                set.layout().view_strides + 1,
+                set.host_constants(set.constant_stages()[0]).unwrap()
+            );
             assert_eq!(set.user_data(set.stages()[0]), Some(0));
         }
         assert_eq!(StageSet::Graphics.user_data(Stage::Pixel), Some(1));
         assert_eq!(StageSet::Graphics.user_data(Stage::Compute), None);
+        assert_eq!(StageSet::Graphics.host_constants(Stage::Pixel), Some(10));
+        assert_eq!(StageSet::Graphics.host_constants(Stage::Geometry), None);
+        assert_eq!(StageSet::Compute.host_constants(Stage::Compute), Some(5));
         assert_eq!(StageSet::of(&[Stage::Mesh, Stage::Pixel]), StageSet::Mesh);
     }
 }
