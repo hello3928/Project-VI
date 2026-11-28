@@ -88,7 +88,7 @@ Project VI is being rewritten from scratch in [`next/`](next/), designed around 
 | M2 | Memory: one copy shared by CPU and GPU | ✅ | Works at full PCIe speed (25.9 GB/s in, 23.7 GB/s out), no leak across process exit; remaps never leave a gap another thread can fault in |
 | M3 | Boot: the title runs to its first window | ✅ | The title runs its frame loop and presents steadily at about 29 fps (3,298 frames over 113 s, no device removal), crash-free over 12 runs in a row |
 | M4 | Shaders: translate the title's programs | 🟡 | Decode 100 %, structuring 96.5 %, HLSL that DXC validates 70.0 % (below) |
-| M5 | First frames: menus at 30 fps | 🟡 | After the first scene load (2 to 3.5 minutes in) the title's first menu screen shows, at 28 to 30 fps, 21 draws and a compute dispatch a frame; before it the frame is black, as the title draws it there. What it took is in `next/docs/textures.md` ("Why the presented frame was black"). Textures streamed into the tiled heap (page mappings) are not written yet |
+| M5 | First frames: menus at 30 fps | 🟡 | After the first scene load (2 to 3.5 minutes in) the title's first menu screen shows, at 28 to 30 fps, 21 draws and a compute dispatch a frame, and 6-minute runs end with no crash or exception; before it the frame is black, as the title draws it there. What it took is in `next/docs/textures.md` ("Why the presented frame was black"). Textures streamed into the tiled heap (page mappings) are not written yet |
 | M6 | The world, measured against the current runtime | ❌ | |
 | M7 | Replace the current runtime | ❌ | |
 
