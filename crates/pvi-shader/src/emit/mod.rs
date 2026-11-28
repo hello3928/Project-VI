@@ -511,7 +511,13 @@ pub fn emit_with(
         prims: prims.clone(),
         mesh_stride,
         view_marks: options.view_marks,
-        host_wave32: options.host_wave32,
+        // Compute only. A compute program sets its wave size (`WaveSize`),
+        // so a 32-lane host is a choice between halves and a pipeline the
+        // driver refuses. Vertex, pixel and mesh waves are the driver's to
+        // size; their translation is the one they had before halves existed
+        // (a 64-bit mask read as data keeps its high dword 0 there), and
+        // halves would refuse hundreds of them.
+        host_wave32: options.host_wave32 && native.stage == crate::native::HwStage::Cs,
         wave32_approx: options.wave32_approx,
     };
     let l = match lower::lower(&parts(st, res)) {
