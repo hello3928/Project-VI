@@ -3,10 +3,21 @@
 //!
 //! A list is handed out as a [`Recording`] when its last submission has
 //! completed (its allocator's memory is then free to reuse), made new
-//! while the pool is below its ceiling, and refused above it. Submitting
-//! a recording stamps the list with its submission's fence value; dropping
-//! one unsubmitted discards what it recorded. Nothing is allocated after
-//! a list is made: its marker log and breadcrumb words are its own.
+//! while the pool is below its ceiling, and refused above it. Lists of one
+//! pool may run on several queues: the queue a list was submitted to says
+//! when it has completed (`crate::submit::Queue`'s completion thread), so
+//! the pool needs no fence of its own. Dropping a recording unsubmitted
+//! discards what it recorded. Nothing is allocated after a list is made:
+//! its marker log and breadcrumb words are its own.
+//!
+//! **Epochs.** Every recording gets the next number of the pool's epoch
+//! count when it is handed out ([`Recording::epoch`]). Whatever a
+//! recording references (a descriptor slot, a host resource) is stamped
+//! with an epoch no lower than its own; [`CommandPool::retired_epoch`] is
+//! the highest epoch whose every recording has completed on the GPU or
+//! been discarded, so a stamp at or below it is no longer read by any
+//! list, on any queue. This is what lets descriptor slots and released
+//! resources be reused without knowing which queue will run a list.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,8 +42,13 @@ pub const MAX_COMMAND_LISTS: u32 = 64;
 pub(crate) struct ListShared {
     /// Its slot in the pool and in the breadcrumb buffer.
     pub(crate) slot: u32,
-    /// The fence value after which its allocator is free.
+    /// The ticket of its last submission, for reports; `u64::MAX` when a
+    /// submission could not be tracked (the list is never reused).
     pub(crate) retire_at: AtomicU64,
+    /// Submitted, and its queue has not yet seen it complete.
+    pub(crate) pending: AtomicBool,
+    /// The epoch of its last recording.
+    epoch: AtomicU64,
     /// Whether a recording holds it.
     busy: AtomicBool,
     /// What it recorded, for the device-lost report.
@@ -54,8 +70,7 @@ pub struct PoolCounts {
     pub lists: u32,
     /// Lists a recording holds.
     pub recording: u32,
-    /// Lists whose last submission has not completed (as of the fence
-    /// value given).
+    /// Lists whose last submission has not completed.
     pub in_flight: u32,
     /// The ceiling.
     pub ceiling: u32,
@@ -69,6 +84,8 @@ pub struct CommandPool {
     ceiling: u32,
     breadcrumbs: Arc<BreadcrumbBuffer>,
     markers: bool,
+    /// The epoch of the last recording handed out (0: none yet).
+    epoch: u64,
 }
 
 impl CommandPool {
@@ -94,6 +111,7 @@ impl CommandPool {
             ceiling,
             breadcrumbs,
             markers: device.caps().write_buffer_immediate,
+            epoch: 0,
         })
     }
 
@@ -110,32 +128,54 @@ impl CommandPool {
         self.markers
     }
 
-    /// Its counts, with lists in flight judged against fence value
-    /// `completed`.
+    /// Its counts.
     #[must_use]
-    pub fn counts(&self, completed: u64) -> PoolCounts {
+    pub fn counts(&self) -> PoolCounts {
         let count = |f: &dyn Fn(&ListShared) -> bool| {
             u32::try_from(self.entries.iter().filter(|e| f(&e.shared)).count()).unwrap_or(0)
         };
         PoolCounts {
             lists: u32::try_from(self.entries.len()).unwrap_or(0),
             recording: count(&|s| s.busy.load(Ordering::Acquire)),
-            in_flight: count(&|s| s.retire_at.load(Ordering::Acquire) > completed),
+            in_flight: count(&|s| s.pending.load(Ordering::Acquire)),
             ceiling: self.ceiling,
         }
     }
 
-    /// A list to record into, reset, whose last submission is at or below
-    /// fence value `completed`.
+    /// The epoch of the last recording handed out.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The highest epoch whose every recording has completed on the GPU or
+    /// been discarded: a stamp at or below it is read by no list. A list
+    /// whose submission could not be tracked is not waited for (its device
+    /// is lost).
+    #[must_use]
+    pub fn retired_epoch(&self) -> u64 {
+        let oldest = self
+            .entries
+            .iter()
+            .map(|e| &e.shared)
+            .filter(|s| {
+                let held = s.busy.load(Ordering::Acquire) || s.pending.load(Ordering::Acquire);
+                held && s.retire_at.load(Ordering::Acquire) != u64::MAX
+            })
+            .map(|s| s.epoch.load(Ordering::Acquire))
+            .min();
+        oldest.map_or(self.epoch, |e| e.saturating_sub(1))
+    }
+
+    /// A list to record into, reset, whose last submission has completed.
     ///
     /// # Errors
     /// [`GpuError::Full`] when every list is recording or in flight and
     /// the pool is at its ceiling; [`GpuError::Call`] when D3D12 cannot
     /// make or reset one.
-    pub fn acquire(&mut self, completed: u64) -> Result<Recording> {
+    pub fn acquire(&mut self) -> Result<Recording> {
         let free = self.entries.iter().position(|e| {
-            !e.shared.busy.load(Ordering::Acquire)
-                && e.shared.retire_at.load(Ordering::Acquire) <= completed
+            !e.shared.busy.load(Ordering::Acquire) && !e.shared.pending.load(Ordering::Acquire)
         });
         let at = match free {
             Some(at) => at,
@@ -160,6 +200,8 @@ impl CommandPool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.epoch += 1;
+        entry.shared.epoch.store(self.epoch, Ordering::Release);
         entry.shared.busy.store(true, Ordering::Release);
         Ok(Recording {
             list: entry.list.clone(),
@@ -167,6 +209,7 @@ impl CommandPool {
             addresses: self.breadcrumbs.gpu_addresses(entry.shared.slot),
             markers: self.markers,
             open: true,
+            epoch: self.epoch,
         })
     }
 
@@ -186,6 +229,8 @@ impl CommandPool {
             shared: Arc::new(ListShared {
                 slot,
                 retire_at: AtomicU64::new(0),
+                pending: AtomicBool::new(false),
+                epoch: AtomicU64::new(0),
                 busy: AtomicBool::new(false),
                 log: Mutex::new(MarkerLog::new()),
             }),
@@ -233,9 +278,17 @@ pub struct Recording {
     addresses: (u64, u64),
     markers: bool,
     open: bool,
+    epoch: u64,
 }
 
 impl Recording {
+    /// The epoch it was handed out at: what it references is stamped with
+    /// this (see the module's "Epochs").
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// The list, for commands that need no marker (state, barriers).
     #[must_use]
     pub fn list(&self) -> &ID3D12GraphicsCommandList {
@@ -324,8 +377,14 @@ impl Recording {
         &self.shared
     }
 
-    /// Hands the list back to its pool, in flight until fence value
-    /// `ticket`.
+    /// Marks the list in flight, before it is executed: its queue clears
+    /// the mark when the list completes.
+    pub(crate) fn mark_pending(&self) {
+        self.shared.pending.store(true, Ordering::Release);
+    }
+
+    /// Hands the list back to its pool, in flight until its queue's fence
+    /// reaches `ticket` (`u64::MAX`: never tracked, never reused).
     pub(crate) fn finish(self, ticket: u64) {
         self.shared.retire_at.store(ticket, Ordering::Release);
         // Drop releases `busy`.

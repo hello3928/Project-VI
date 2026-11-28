@@ -15,7 +15,10 @@
 //! system call.
 //!
 //! What is in flight is a fixed ring of [`MAX_IN_FLIGHT`] lists; a submit
-//! past it is refused, never queued without bound.
+//! past it is refused, never queued without bound. When the fence passes
+//! a list, the completion thread clears the list's in-flight mark, which
+//! is what lets its pool hand it out again: lists of one pool may run on
+//! several queues.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -221,44 +224,83 @@ impl Queue {
     /// fence reaches when they have run.
     ///
     /// # Errors
-    /// [`GpuError::DeviceRemoved`] after a removal; [`GpuError::Full`]
-    /// when the lists would not fit the in-flight ring;
-    /// [`GpuError::Call`] when a list fails to close (it recorded
-    /// something invalid) or the signal fails. On an error nothing is
-    /// submitted and the lists go back to their pool.
-    pub fn submit<const N: usize>(&mut self, mut lists: [Recording; N]) -> Result<Ticket> {
+    /// As [`Queue::submit_all`].
+    pub fn submit<const N: usize>(&mut self, lists: [Recording; N]) -> Result<Ticket> {
         const {
             assert!(
                 N > 0 && N <= MAX_LISTS_PER_SUBMIT,
                 "1 to MAX_LISTS_PER_SUBMIT lists"
             );
         }
-        self.check_room(N)?;
-        for list in &mut lists {
+        self.submit_all(lists.into_iter())
+    }
+
+    /// Submits the lists `lists` yields (1 to [`MAX_LISTS_PER_SUBMIT`]), in
+    /// order, and returns at once with the ticket the fence reaches when
+    /// they have run. Nothing is allocated: the lists are gathered on the
+    /// stack.
+    ///
+    /// # Errors
+    /// [`GpuError::OutOfRange`] for no lists or more than
+    /// [`MAX_LISTS_PER_SUBMIT`]; [`GpuError::DeviceRemoved`] after a
+    /// removal; [`GpuError::Full`] when the lists would not fit the
+    /// in-flight ring; [`GpuError::Call`] when a list fails to close (it
+    /// recorded something invalid) or the signal fails. On an error before
+    /// execution nothing is submitted and the lists go back to their pool.
+    pub fn submit_all(&mut self, lists: impl Iterator<Item = Recording>) -> Result<Ticket> {
+        let mut held: [Option<Recording>; MAX_LISTS_PER_SUBMIT] =
+            [const { None }; MAX_LISTS_PER_SUBMIT];
+        let mut n = 0;
+        for list in lists {
+            let Some(at) = held.get_mut(n) else {
+                return Err(too_many(n + 1));
+            };
+            *at = Some(list);
+            n += 1;
+        }
+        if n == 0 {
+            return Err(too_many(0));
+        }
+        self.check_room(n)?;
+        for list in held.iter_mut().flatten() {
             list.close()?;
         }
-        let submitted: [Option<ID3D12CommandList>; N] =
-            core::array::from_fn(|i| Some(lists[i].submittable()));
+        let submitted: [Option<ID3D12CommandList>; MAX_LISTS_PER_SUBMIT] =
+            core::array::from_fn(|i| held[i].as_ref().map(Recording::submittable));
+        for list in held.iter().flatten() {
+            list.mark_pending();
+        }
         // SAFETY: runs closed lists on a live queue; the lists and what
         // they reference outlive their execution (the pool keeps them until
-        // the fence passes the ticket).
-        unsafe { self.host.ExecuteCommandLists(&submitted) };
+        // the queue sees them complete).
+        unsafe { self.host.ExecuteCommandLists(&submitted[..n]) };
         let ticket = self.next + 1;
         // SAFETY: signals our live fence from our live queue.
         if let Err(e) = unsafe { self.host.Signal(&self.shared.fence, ticket) } {
             // The lists were executed but no fence value will say when
             // they finish: they are never reused.
-            for list in lists {
+            for list in held.into_iter().flatten() {
                 list.finish(u64::MAX);
             }
             return Err(GpuError::call("Queue::Signal", &e));
         }
         self.next = ticket;
-        self.track(ticket, &lists);
-        for list in lists {
+        self.track(ticket, &held[..n]);
+        for list in held.into_iter().flatten() {
             list.finish(ticket);
         }
         Ok(Ticket(ticket))
+    }
+
+    /// Makes the GPU set `fence` to `value` once everything submitted so
+    /// far has run (a title queue's signal of a title fence). The CPU does
+    /// not wait.
+    ///
+    /// # Errors
+    /// [`GpuError::Call`] when D3D12 refuses.
+    pub fn gpu_signal(&mut self, fence: &ID3D12Fence, value: u64) -> Result<()> {
+        // SAFETY: queues a signal of a live fence on our live queue.
+        unsafe { self.host.Signal(fence, value) }.map_err(|e| GpuError::call("Queue::Signal", &e))
     }
 
     /// Makes the GPU wait, before anything submitted later, until `fence`
@@ -346,11 +388,11 @@ impl Queue {
 
     /// Records `lists` as in flight until `ticket`, and wakes the
     /// completion thread.
-    fn track(&self, ticket: u64, lists: &[Recording]) {
+    fn track(&self, ticket: u64, lists: &[Option<Recording>]) {
         let now = Instant::now();
         {
             let mut state = lock(&self.shared.state);
-            for list in lists {
+            for list in lists.iter().flatten() {
                 let at = (state.head + state.len) % MAX_IN_FLIGHT;
                 debug_assert!(state.ring[at].is_none(), "room was checked");
                 state.ring[at] = Some(InFlight {
@@ -378,6 +420,16 @@ impl Drop for Queue {
         {
             tracing::error!("the GPU completion thread panicked");
         }
+    }
+}
+
+/// The error for a submission of `n` lists, outside 1 to
+/// [`MAX_LISTS_PER_SUBMIT`].
+fn too_many(n: usize) -> GpuError {
+    GpuError::OutOfRange {
+        what: "lists in one submission",
+        value: n as u64,
+        bound: MAX_LISTS_PER_SUBMIT as u64 + 1,
     }
 }
 
@@ -422,7 +474,9 @@ fn publish(shared: &Shared, completed: u64) {
             {
                 break;
             }
-            state.ring[head] = None;
+            if let Some(done) = state.ring[head].take() {
+                done.list.pending.store(false, Ordering::Release);
+            }
             state.head = (head + 1) % MAX_IN_FLIGHT;
             state.len -= 1;
             left -= 1;
