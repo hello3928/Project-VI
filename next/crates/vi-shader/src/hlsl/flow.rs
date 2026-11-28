@@ -120,6 +120,16 @@ pub(super) fn emit_body(cx: &mut Cx<'_>) -> Result<(), Refusal> {
         hoists,
         pending: Vec::new(),
     };
+    let mut joins: Vec<BlockId> =
+        cx.p.structured
+            .join_copies()
+            .iter()
+            .map(|c| c.block)
+            .collect();
+    joins.dedup();
+    for b in joins {
+        cx.out.line(&format!("uint o{} = 0u;", b.0))?;
+    }
     let bound = n.saturating_mul(TASKS_PER_BLOCK).saturating_add(16);
     for _ in 0..bound {
         let Some(task) = w.tasks.pop() else {
@@ -288,6 +298,45 @@ fn wave_wide(cx: &Cx<'_>, b: BlockId) -> bool {
                 .iter()
                 .any(|op| matches!(op.class, OpClass::Barrier | OpClass::Message))
         })
+        || has_join_copies(cx, b)
+}
+
+/// Whether lanes that meet at `b` take scalars from the wave there.
+fn has_join_copies(cx: &Cx<'_>, b: BlockId) -> bool {
+    cx.p.structured.join_copies().iter().any(|c| c.block == b)
+}
+
+/// The scalars the lanes meeting at `b` take from the wave ([`JoinCopy`]):
+/// the copy of a lane that came by the latest edge, in reverse
+/// post-order, that a lane took (each lane records its edge's position in
+/// `o<b>`, [`copies`]).
+///
+/// [`JoinCopy`]: crate::structure::JoinCopy
+fn join_copies(cx: &mut Cx<'_>, b: BlockId) -> Result<(), Refusal> {
+    if !has_join_copies(cx, b) {
+        return Ok(());
+    }
+    super::lanes::cross(cx, LaneOpKind::ReadLane)?;
+    let values: Vec<_> =
+        cx.p.structured
+            .join_copies()
+            .iter()
+            .filter(|c| c.block == b && cx.is_read(c.value))
+            .map(|c| c.value)
+            .collect();
+    let (m, l) = (cx.out.temp(), cx.out.temp());
+    cx.out
+        .line(&format!("uint {m} = WaveActiveMax(o{});", b.0))?;
+    cx.out.line(&format!(
+        "uint {l} = vi_first_lane(WaveActiveBallot(o{} == {m}));",
+        b.0
+    ))?;
+    for v in values {
+        let name = cx.val(v)?;
+        cx.out
+            .line(&format!("{name} = WaveReadLaneAt({name}, {l});"))?;
+    }
+    Ok(())
 }
 
 /// The blocks written once, after a branch, under a flag its arms set:
@@ -554,6 +603,7 @@ fn block(cx: &mut Cx<'_>, b: BlockId) -> Result<(), Refusal> {
             .ok_or(Refusal::Inconsistent("a block without lanes"))?;
     let guards = lane.guards.clone();
     let exit = lane.exit;
+    join_copies(cx, b)?;
     let ops = cx.p.ir.block(b).map_or(0, |x| x.ops.len());
     for i in 0..ops {
         let at = OpRef {
@@ -610,6 +660,14 @@ fn copies(cx: &mut Cx<'_>, from: BlockId, to: BlockId) -> Result<Vec<String>, Re
         }
         let src = cx.val(arg)?;
         pairs.push((cx.name_def(phi.value)?, src));
+    }
+    if has_join_copies(cx, to) {
+        let rpo = cx.p.cfg.reverse_post_order();
+        let at = rpo
+            .iter()
+            .position(|&b| b == from)
+            .ok_or(Refusal::Inconsistent("an edge from an unreached block"))?;
+        pairs.push((format!("o{}", to.0), format!("{at}u")));
     }
     Ok(parallel(cx, pairs))
 }

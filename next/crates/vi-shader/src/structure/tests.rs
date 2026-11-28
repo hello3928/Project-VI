@@ -367,8 +367,24 @@ fn a_scalar_a_divergent_loop_changes_is_exact_where_no_lane_reads_it() {
     assert_eq!(b.and(s.blocks()[2].reach, guard).unwrap(), Bool::FALSE);
 }
 
+/// The phi of `reg` at block `b`.
+fn phi_of(ir: &Ir, b: u32, reg: crate::ir::Reg) -> ValueId {
+    ir.block(BlockId(b))
+        .and_then(|x| x.phis.iter().find(|p| p.reg == reg))
+        .map(|p| p.value)
+        .expect("the join merges the register")
+}
+
+/// The scalars `s` takes from the wave, as (block, register).
+fn copied(ir: &Ir, s: &Structured) -> Vec<(u32, crate::ir::Reg)> {
+    s.join_copies()
+        .iter()
+        .map(|c| (c.block.0, ir.value(c.value).expect("a value").reg))
+        .collect()
+}
+
 #[test]
-fn a_scalar_joined_from_divergent_paths_is_refused() {
+fn a_scalar_joined_from_divergent_paths_is_taken_from_the_wave() {
     let mut a = Asm::new();
     a.w(asm::vopc(op::V_CMP_LT_F32, v(0), 1))
         .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 0, VCC))
@@ -378,14 +394,40 @@ fn a_scalar_joined_from_divergent_paths_is_refused() {
         .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 0))
         .w(asm::vop1(op::V_MOV_B32, 1, 5))
         .end();
-    let (_, s) = run(&a, WaveSize::Wave64);
-    assert!(matches!(
-        s,
-        Err(StructureError::DivergentScalarJoin {
+    let (ir, s) = ok(&a, WaveSize::Wave64);
+    let s5 = crate::ir::Reg::sgpr(5).unwrap();
+    assert_eq!(
+        s.join_copies(),
+        [JoinCopy {
             block: BlockId(2),
-            ..
-        })
-    ));
+            value: phi_of(&ir, 2, s5),
+        }]
+    );
+}
+
+#[test]
+fn a_scalar_joined_where_lanes_leave_a_loop_is_refused() {
+    // The skipped lanes meet the loop's at its exit, where the last path
+    // the wave ran is not the latest in order: no copy is exact.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_LT_F32, v(0), 1))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 0, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::sop1(op::S_MOV_B32, 4, int(0)))
+        .label("loop")
+        .w(asm::sop1(op::S_MOV_B32, 5, 4))
+        .w(asm::sop2(op::S_ADD_U32, 4, 4, int(1)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 4, int(5)))
+        .branch(op::S_CBRANCH_SCC1, "loop")
+        .label("end")
+        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 0))
+        .w(asm::vop1(op::V_MOV_B32, 1, 5))
+        .end();
+    let (_, s) = run(&a, WaveSize::Wave64);
+    assert!(
+        matches!(s, Err(StructureError::DivergentScalarJoin { .. })),
+        "{s:?}"
+    );
 }
 
 #[test]
@@ -630,40 +672,29 @@ fn a_joined_scalar_read_only_where_the_paths_agree_is_exact() {
 }
 
 #[test]
-fn a_joined_scalar_read_where_the_paths_differ_is_refused() {
+fn a_joined_scalar_read_where_the_paths_differ_is_taken_from_the_wave() {
     let body = [asm::vop1(op::V_MOV_B32, 6, 10)];
-    let (_, s) = run(&scalar_set_in_the_first_if(1, &body), WaveSize::Wave64);
-    assert_eq!(
-        s.err(),
-        Some(StructureError::DivergentScalarJoin {
-            block: BlockId(2),
-            reg: crate::ir::Reg::sgpr(10).unwrap(),
-            read: StaleRead::Vector,
-        })
-    );
+    let (ir, s) = ok(&scalar_set_in_the_first_if(1, &body), WaveSize::Wave64);
+    assert_eq!(copied(&ir, &s), [(2, crate::ir::Reg::sgpr(10).unwrap())]);
 }
 
 #[test]
 fn a_value_computed_from_a_joined_scalar_is_stale_where_it_is() {
-    // s11 = s10 + 1 after the join: stale in the same lanes as s10.
+    // s11 = s10 + 1 after the join: stale in the same lanes as s10, so
+    // s10 is taken from the wave where s11 is read there.
     let body = [
         asm::sop2(op::S_ADD_U32, 11, 10, int(1)),
         asm::vop1(op::V_MOV_B32, 6, 11),
     ];
     let (_, s) = ok(&scalar_set_in_the_first_if(0, &body), WaveSize::Wave64);
     assert_eq!(kind(&s, 2), BranchKind::Lane);
-    let (_, s) = run(&scalar_set_in_the_first_if(1, &body), WaveSize::Wave64);
-    assert!(matches!(
-        s,
-        Err(StructureError::DivergentScalarJoin {
-            read: StaleRead::Vector,
-            ..
-        })
-    ));
+    assert!(s.join_copies().is_empty());
+    let (ir, s) = ok(&scalar_set_in_the_first_if(1, &body), WaveSize::Wave64);
+    assert_eq!(copied(&ir, &s), [(2, crate::ir::Reg::sgpr(10).unwrap())]);
 }
 
 #[test]
-fn a_branch_on_a_joined_scalar_is_refused() {
+fn a_branch_on_a_joined_scalar_takes_it_from_the_wave() {
     let mut a = Asm::new();
     a.w(asm::vopc(op::V_CMP_LT_F32, v(0), 1))
         .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 0, VCC))
@@ -676,15 +707,10 @@ fn a_branch_on_a_joined_scalar_is_refused() {
         .w(asm::vop1(op::V_MOV_B32, 1, int(1)))
         .label("out")
         .end();
-    let (_, s) = run(&a, WaveSize::Wave64);
-    assert_eq!(
-        s.err(),
-        Some(StructureError::DivergentScalarJoin {
-            block: BlockId(2),
-            reg: crate::ir::Reg::sgpr(5).unwrap(),
-            read: StaleRead::Branch,
-        })
-    );
+    let (ir, s) = ok(&a, WaveSize::Wave64);
+    assert_eq!(copied(&ir, &s), [(2, crate::ir::Reg::sgpr(5).unwrap())]);
+    // The branch on the wave's copy decides alike in every lane.
+    assert_eq!(kind(&s, 2), BranchKind::Uniform);
 }
 
 #[test]
@@ -717,17 +743,10 @@ fn the_wave_arrives_by_the_path_it_runs_last_not_the_highest_address() {
         .w(asm::vopc(op::V_CMPX_EQ_U32, int(1), 5))
         .branch(op::S_CBRANCH_EXECZ, "end")
         .branch(op::S_BRANCH, "body");
-    let (_, s) = run(&a, WaveSize::Wave64);
-    assert!(
-        matches!(
-            s,
-            Err(StructureError::DivergentScalarJoin {
-                read: StaleRead::Vector,
-                ..
-            })
-        ),
-        "{s:?}"
-    );
+    // Where they meet, every lane takes the wave's s10.
+    let (ir, s) = ok(&a, WaveSize::Wave64);
+    let s10 = crate::ir::Reg::sgpr(10).unwrap();
+    assert!(copied(&ir, &s).iter().any(|c| c.1 == s10), "{s:?}");
 }
 
 #[test]

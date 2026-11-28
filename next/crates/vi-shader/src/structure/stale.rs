@@ -20,7 +20,10 @@
 //! where a read observes it ([`StaleRead`]): a vector op in a lane that
 //! runs it, EXEC where the wave could run an op the lane does not or skip
 //! one it does, a branch in a lane at it, or an op with an effect. A value
-//! stale only where nothing reads it is exact for every read.
+//! stale only where nothing reads it is exact for every read. A scalar
+//! join that a read refuses is taken from the wave instead ([`JoinCopy`])
+//! where the lanes that meet there can read the wave's copy, and the walk
+//! runs again.
 //!
 //! The walk is a worklist over SSA uses. A value's lanes only grow; after
 //! [`MAX_WIDEN`] growths they become every lane, so the walk ends.
@@ -30,12 +33,14 @@ use std::collections::{HashMap, HashSet};
 use super::analysis::{Analysis, block_id};
 use super::bools::{Bool, Bools, TooComplex};
 use super::masks::is_mask_op;
-use super::{LoopExit, LoopInfo, StaleRead, StructureError, loops};
+use super::{JoinCopy, LoopExit, LoopInfo, StaleRead, StructureError, loops};
 use crate::cfg::BlockId;
 use crate::ir::{BranchOn, Ir, OpClass, OpRef, Reg, RegFile, Terminator, ValueId};
 
 /// Growths of one value's stale lanes before they become every lane.
 const MAX_WIDEN: u32 = 8;
+/// Scalar joins one program may take from the wave.
+const MAX_JOIN_COPIES: usize = 32;
 
 /// Where a stale value comes from: what a refusal names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,14 +211,66 @@ impl Analysis<'_> {
     }
 
     /// Refuses the program if a read observes a stale value; returns the
-    /// values loops hand on from their last iteration.
+    /// values loops hand on from their last iteration, and the scalars
+    /// joins take from the wave. A scalar join a read refuses becomes a
+    /// [`JoinCopy`] where it can ([`Analysis::copyable`]), and the walk
+    /// runs again, at most [`MAX_JOIN_COPIES`] times.
     pub(super) fn check_stale(
         &mut self,
         derived: &HashSet<ValueId>,
         loops: &[LoopInfo],
+    ) -> Result<(Vec<LoopExit>, Vec<JoinCopy>), StructureError> {
+        let sites = sites(self.ir)?;
+        let mut copies: Vec<JoinCopy> = Vec::new();
+        for _ in 0..=MAX_JOIN_COPIES {
+            match self.check_stale_once(derived, loops, &sites, &copies) {
+                Err(StructureError::DivergentScalarJoin { block, reg, read })
+                    if copies.len() < MAX_JOIN_COPIES =>
+                {
+                    let Some(value) = self.copyable(block, reg, loops) else {
+                        return Err(StructureError::DivergentScalarJoin { block, reg, read });
+                    };
+                    if copies.iter().any(|c| c.value == value) {
+                        return Err(StructureError::DivergentScalarJoin { block, reg, read });
+                    }
+                    copies.push(JoinCopy { block, value });
+                }
+                r => {
+                    copies.sort_unstable_by_key(|c| (c.block, c.value));
+                    return r.map(|exits| (exits, copies));
+                }
+            }
+        }
+        Err(StructureError::TooComplex)
+    }
+
+    /// The phi of `reg` at `block`, if every lane can take the wave's copy
+    /// of it on entry: the block is entered by forward edges only, none of
+    /// which leaves a loop (where lanes that leave at different iterations
+    /// meet, the last path the wave ran is not the latest in order).
+    fn copyable(&self, block: BlockId, reg: Reg, loops: &[LoopInfo]) -> Option<ValueId> {
+        let blk = self.ir.block(block)?;
+        let inside = |l: &LoopInfo, b: BlockId| l.blocks.binary_search(&b).is_ok();
+        let entered = blk.preds.iter().all(|&p| {
+            self.forward(p, block) && loops.iter().all(|l| inside(l, p) == inside(l, block))
+        });
+        if !entered {
+            return None;
+        }
+        blk.phis.iter().find(|p| p.reg == reg).map(|p| p.value)
+    }
+
+    /// One walk of [`Analysis::check_stale`], with the joins `copies`
+    /// taken from the wave.
+    fn check_stale_once(
+        &mut self,
+        derived: &HashSet<ValueId>,
+        loops: &[LoopInfo],
+        sites: &[(ValueId, Site)],
+        copies: &[JoinCopy],
     ) -> Result<Vec<LoopExit>, StructureError> {
         let mut w = Walk {
-            sites: sites(self.ir)?,
+            sites: sites.to_vec(),
             ..Walk::default()
         };
         for (block, key, lanes) in self.stale_masks.clone() {
@@ -221,8 +278,15 @@ impl Analysis<'_> {
             self.taint(&mut w, key.0, lanes, origin, true)?;
             self.taint(&mut w, key.1, lanes, origin, true)?;
         }
-        self.scalar_joins(&mut w, derived)?;
+        self.scalar_joins(&mut w, derived, copies)?;
         self.drain(&mut w, derived)?;
+        // A copy must not be stale through its arguments: the lane it
+        // copies could hold a value that differs from the wave's.
+        for c in copies {
+            if let Some(t) = w.taint.get(&c.value) {
+                return Err(t.origin.refuse(StaleRead::Copy));
+            }
+        }
         let exits = self.loop_exits(&mut w, derived, loops)?;
         self.drain(&mut w, derived)?;
         // A value handed on must not have become stale since: its last
@@ -490,11 +554,12 @@ impl Analysis<'_> {
 
     /// Scalar phis (not masks) at divergent joins: stale in the lanes that
     /// come by an edge when the wave also ran a later one with another
-    /// value.
+    /// value; the wave's own value in every lane where it is copied.
     fn scalar_joins(
         &mut self,
         w: &mut Walk,
         derived: &HashSet<ValueId>,
+        copies: &[JoinCopy],
     ) -> Result<(), StructureError> {
         let ir = self.ir;
         for (b, block) in ir.blocks().iter().enumerate() {
@@ -503,7 +568,10 @@ impl Analysis<'_> {
             }
             let id = block_id(b);
             for phi in &block.phis {
-                if phi.reg.file() == RegFile::Vector || derived.contains(&phi.value) {
+                if phi.reg.file() == RegFile::Vector
+                    || derived.contains(&phi.value)
+                    || copies.iter().any(|c| c.value == phi.value)
+                {
                     continue;
                 }
                 let mut edges = Vec::new();

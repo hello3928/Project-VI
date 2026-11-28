@@ -10,7 +10,7 @@
 use super::gpu_host::{TITLE_BASE, TITLE_BYTES, host};
 use super::tests::{
     DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, S_LOAD_DWORD, compile, compute, ds,
-    lanes_program, ok, shared_tail_body, vop1_dpp,
+    joined_scalar_body, lanes_program, ok, shared_tail_body, vop1_dpp,
 };
 use super::{HostWave, Options, Signatures, translate};
 use crate::asm::{self, Asm, EXEC, LITERAL, VCC, int, op, v};
@@ -983,6 +983,39 @@ fn whole_quads_of_a_lane_mask_match_the_console_on_the_gpu() {
         "wqm of a mask, split wave64",
         &words,
         WaveSize::Wave64,
+        &ins,
+        model,
+        Options::default(),
+    );
+}
+
+/// a and b: the float pairs in the first 32 lanes, `1 < 0` in the rest,
+/// so one wave of 32 takes the `if` in some lanes and the other in none.
+fn join_inputs() -> [Vec<u32>; 3] {
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    let pick = |v: &[u32], other: f32| -> Vec<u32> {
+        (0..LANES)
+            .map(|i| if i < 32 { v[i] } else { other.to_bits() })
+            .collect()
+    };
+    [pick(&fa, 1.0), pick(&fb, 0.0), ints(121)]
+}
+
+#[test]
+fn a_scalar_joined_from_divergent_paths_is_the_waves_on_the_gpu() {
+    let ins = join_inputs();
+    let model: Model = |_, _, _, i| {
+        let [a, b, _] = join_inputs();
+        let wave = i & !31;
+        let any = (wave..wave + 32).any(|l| f(a[l]) < f(b[l]));
+        Some(if any { 7 } else { 3 })
+    };
+    let taken = (0..32).filter(|&l| f(ins[0][l]) < f(ins[1][l])).count();
+    assert!(taken > 0 && taken < 32, "the first wave diverges");
+    check(
+        "joined scalar",
+        &joined_scalar_body(),
+        WaveSize::Wave32,
         &ins,
         model,
         Options::default(),
