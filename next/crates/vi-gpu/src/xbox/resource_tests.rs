@@ -388,6 +388,16 @@ const REFUSED_AS_THEY_ARE: [(u32, u32, u32); 8] = [
     (29, 0x4, 1),
 ];
 
+/// The host format a title texture of `format` with resource `flags` is
+/// made in: wider where the host needs, typeless for an sRGB texture
+/// written through views.
+fn host_format(format: u32, flags: u32, textures: &crate::device::TextureFormats) -> u32 {
+    let target = flags & 0x5 != 0;
+    let (expected, _) = crate::xbox::formats::texture_format(format, false, target, textures);
+    let written = crate::xbox::formats::written_srgb(expected).filter(|_| flags & 0x4 != 0);
+    written.map_or(expected, |(typeless, _, _)| typeless)
+}
+
 #[test]
 fn every_texture_the_console_makes_gets_a_host_texture() {
     let _serial = serial();
@@ -431,12 +441,7 @@ fn every_texture_the_console_makes_gets_a_host_texture() {
         let key = unsafe { resource(out) }.key();
         let host = gpu.resources().texture(key);
         let host = host.unwrap_or_else(|| panic!("format {format} flags {flags:#x}: no host"));
-        let target = flags & 0x5 != 0;
-        let (expected, _) =
-            crate::xbox::formats::texture_format(format, false, target, &gpu.caps().textures);
-        // An sRGB texture written through views is held typeless.
-        let written = crate::xbox::formats::written_srgb(expected).filter(|_| flags & 0x4 != 0);
-        let expected = written.map_or(expected, |(typeless, _, _)| typeless);
+        let expected = host_format(format, flags, &gpu.caps().textures);
         assert_eq!(
             host.desc().Format.0,
             expected.cast_signed(),
