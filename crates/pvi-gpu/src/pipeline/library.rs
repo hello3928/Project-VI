@@ -473,7 +473,7 @@ pub(crate) fn save(now: bool) {
     };
     let used = used().as_ref().map(Used::list).unwrap_or_default();
     // The new version is named only once its bytes are in its file.
-    let written = write_atomically(&dir.join(CURRENT_FILE), version.as_bytes())
+    let written = publish(dir, &version)
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()))
         .and_then(|()| match &prebuilt {
             Some(list) => write_atomically(&dir.join(PREBUILT_FILE), list.as_bytes()),
@@ -497,6 +497,27 @@ pub(crate) fn save(now: bool) {
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
     }
+}
+
+/// Names `version` (a file in `dir` with its bytes written) the current
+/// library and deletes the older ones, so a run that saves every
+/// `SAVE_EVERY` keeps one library on disk, not one per save (each is about
+/// 1 GB on NVIDIA). The one this process mapped at start stays readable:
+/// Windows deletes it with POSIX semantics, or refuses and [`current`]
+/// deletes it at a later start. Of two saves that overlap, the newer
+/// version stays named: an older one finishing last deletes its own file
+/// instead.
+fn publish(dir: &Path, version: &str) -> std::io::Result<()> {
+    static NAMED: Mutex<String> = Mutex::new(String::new());
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    if version < named.as_str() {
+        let _ = std::fs::remove_file(dir.join(version));
+        return Ok(());
+    }
+    write_atomically(&dir.join(CURRENT_FILE), version.as_bytes())?;
+    version.clone_into(&mut named);
+    remove_older(dir, version);
+    Ok(())
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -662,6 +683,43 @@ mod tests {
         assert!(!d.join(version(1)).exists(), "older");
         assert!(!d.join(LEGACY_FILE).exists(), "earlier builds'");
         assert!(d.join(version(3)).exists(), "newer");
+    }
+
+    /// Each save leaves one library on disk: naming a version deletes the
+    /// older ones. One this process still maps stays readable either way
+    /// (Windows deletes it with POSIX semantics, or refuses and a later
+    /// start deletes it). An older save that finishes after a newer one
+    /// deletes its own file and leaves the newer one named.
+    #[test]
+    fn a_save_leaves_one_library_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let [mapped, a, b, c] = std::array::from_fn(|_| new_version());
+        for v in [&mapped, &a, &b, &c] {
+            std::fs::write(d.join(v), v.as_bytes()).unwrap();
+        }
+        let named = || std::fs::read_to_string(d.join(CURRENT_FILE)).unwrap();
+        let held = Mapped::open(&d.join(&mapped)).unwrap();
+        publish(d, &a).unwrap();
+        assert_eq!(named(), a);
+        publish(d, &c).unwrap();
+        assert_eq!(named(), c);
+        assert!(
+            !d.join(&a).exists() && !d.join(&b).exists(),
+            "older ones go"
+        );
+        publish(d, &b).unwrap();
+        assert_eq!(named(), c, "the newer version stays named");
+        assert!(!d.join(&b).exists(), "the late older save's file goes");
+        assert!(d.join(&c).exists());
+        assert_eq!(
+            held.bytes(),
+            mapped.as_bytes(),
+            "a mapped version stays readable"
+        );
+        drop(held);
+        assert_eq!(current(d).expect("a library").bytes(), c.as_bytes());
+        assert!(!d.join(&mapped).exists(), "gone by the next start");
     }
 
     /// With no version named, the file earlier builds saved is the library;
