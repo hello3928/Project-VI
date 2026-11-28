@@ -626,6 +626,7 @@ dependencies = [
  "tracing",
  "vi-core",
  "vi-formats",
+ "vi-hle",
  "windows",
  "windows-sys",
 ]

@@ -235,12 +235,11 @@ fn samplers_are_made_from_their_words_and_reused() {
 /// Records `commands` copies of 256 bytes into one list.
 fn record_copies(
     pool: &mut CommandPool,
-    completed: u64,
     src: &ID3D12Resource,
     dst: &ID3D12Resource,
     commands: u64,
 ) -> vi_gpu::Recording {
-    let mut recording = pool.acquire(completed).expect("a free list");
+    let mut recording = pool.acquire().expect("a free list");
     for i in 0..commands {
         let hashes = ShaderHashes([0x1000 + i, 0x2000 + i]);
         recording.command(CommandKind::Copy, hashes, |list| {
@@ -266,7 +265,7 @@ fn submit_returns_before_the_gpu_runs_and_the_wait_is_bounded() {
     // SAFETY: a fence on a live device; only the CPU signals it.
     let gate: ID3D12Fence = unsafe { d.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
     queue.gpu_wait(&gate, 1).unwrap();
-    let recording = record_copies(&mut pool, queue.completed(), &src, &dst, 2);
+    let recording = record_copies(&mut pool, &src, &dst, 2);
     let started = Instant::now();
     let ticket = queue.submit([recording]).unwrap();
     assert!(
@@ -279,26 +278,23 @@ fn submit_returns_before_the_gpu_runs_and_the_wait_is_bounded() {
         Err(GpuError::Timeout { .. })
     ));
     // Both lists in flight or recording: the pool of two is full.
-    let held = pool.acquire(queue.completed()).unwrap();
-    assert!(matches!(
-        pool.acquire(queue.completed()),
-        Err(GpuError::Full { .. })
-    ));
+    let held = pool.acquire().unwrap();
+    assert!(matches!(pool.acquire(), Err(GpuError::Full { .. })));
     drop(held);
     // SAFETY: the CPU opens the gate.
     unsafe { gate.Signal(1) }.unwrap();
     queue.wait(ticket, WAIT).unwrap();
     assert!(queue.completed() >= ticket.value());
-    let counts = pool.counts(queue.completed());
+    let counts = pool.counts();
     assert_eq!(
         (counts.lists, counts.recording, counts.in_flight),
         (2, 0, 0)
     );
     // The finished list is reused, not a third made.
-    let again = pool.acquire(queue.completed()).unwrap();
+    let again = pool.acquire().unwrap();
     let second = queue.submit([again]).unwrap();
     queue.wait(second, WAIT).unwrap();
-    assert_eq!(pool.counts(queue.completed()).lists, 2);
+    assert_eq!(pool.counts().lists, 2);
 }
 
 #[test]
@@ -319,13 +315,13 @@ fn breadcrumbs_read_back_what_ran_and_what_waits() {
     );
     // SAFETY: a fence on a live device; only the CPU signals it.
     let gate: ID3D12Fence = unsafe { d.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
-    let first = record_copies(&mut pool, 0, &src, &dst, 5);
+    let first = record_copies(&mut pool, &src, &dst, 5);
     let first_slot = first.slot();
     let ran = queue.submit([first]).unwrap();
     queue.wait(ran, WAIT).unwrap();
     assert_eq!(pool.breadcrumbs().read(first_slot), (5, 5), "all five ran");
     queue.gpu_wait(&gate, 1).unwrap();
-    let second = record_copies(&mut pool, queue.completed(), &src, &dst, 3);
+    let second = record_copies(&mut pool, &src, &dst, 3);
     let second_slot = second.slot();
     let waits = queue.submit([second]).unwrap();
     assert_eq!(
@@ -347,4 +343,66 @@ fn breadcrumbs_read_back_what_ran_and_what_waits() {
     queue.wait(waits, WAIT).unwrap();
     assert_eq!(pool.breadcrumbs().read(second_slot), (3, 3));
     assert!(queue.device_lost().is_none());
+}
+
+#[test]
+fn lists_of_one_pool_retire_by_the_queue_that_ran_them() {
+    let Some((device, _gpu)) = device() else {
+        return;
+    };
+    let d = device.device();
+    let mut pool = CommandPool::new(&device, 2).unwrap();
+    let mut gated = Queue::new(&device, &pool).unwrap();
+    let mut open = Queue::new(&device, &pool).unwrap();
+    let (src, dst) = (
+        buffer(d, D3D12_HEAP_TYPE_UPLOAD, 4096),
+        buffer(d, D3D12_HEAP_TYPE_DEFAULT, 4096),
+    );
+    // SAFETY: a fence on a live device; only the CPU signals it.
+    let gate: ID3D12Fence = unsafe { d.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    gated.gpu_wait(&gate, 1).unwrap();
+    let first = record_copies(&mut pool, &src, &dst, 1);
+    let first_epoch = first.epoch();
+    let waits = gated.submit_all(core::iter::once(first)).unwrap();
+    let second = record_copies(&mut pool, &src, &dst, 1);
+    let second_slot = second.slot();
+    let runs = open.submit([second]).unwrap();
+    open.wait(runs, WAIT).unwrap();
+    assert_eq!(pool.counts().in_flight, 1, "only the gated list");
+    assert_eq!(
+        pool.retired_epoch(),
+        first_epoch - 1,
+        "the gated list holds"
+    );
+    let reused = pool.acquire().unwrap();
+    assert_eq!(reused.slot(), second_slot, "the other queue's list is free");
+    drop(reused);
+    // SAFETY: the CPU opens the gate.
+    unsafe { gate.Signal(1) }.unwrap();
+    gated.wait(waits, WAIT).unwrap();
+    assert_eq!(pool.retired_epoch(), pool.epoch(), "nothing holds");
+    assert_eq!(pool.counts().lists, 2);
+}
+
+#[test]
+fn a_submission_takes_lists_and_a_queue_signals_fences_on_the_gpu() {
+    let Some((device, _gpu)) = device() else {
+        return;
+    };
+    let pool = CommandPool::new(&device, 1).unwrap();
+    let mut queue = Queue::new(&device, &pool).unwrap();
+    assert!(matches!(
+        queue.submit_all(core::iter::empty()),
+        Err(GpuError::OutOfRange { value: 0, .. })
+    ));
+    // SAFETY: a fence on a live device.
+    let fence: ID3D12Fence =
+        unsafe { device.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    queue.gpu_signal(&fence, 3).unwrap();
+    let deadline = Instant::now() + WAIT;
+    // SAFETY: reads a live fence.
+    while unsafe { fence.GetCompletedValue() } < 3 {
+        assert!(Instant::now() < deadline, "the queue signalled the fence");
+        std::thread::yield_now();
+    }
 }

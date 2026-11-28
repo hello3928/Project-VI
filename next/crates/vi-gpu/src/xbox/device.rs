@@ -36,10 +36,11 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::{GUID, Interface};
 
 use crate::device::{AdapterChoice, HostDevice};
+use crate::xbox::gpu::Gpu;
 use crate::xbox::object::{
     self, E_INVALIDARG, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table, This, guard,
 };
-use crate::xbox::{CONSOLE, fence};
+use crate::xbox::{CONSOLE, descriptor_heap, fence, list, pipeline, queue, resource};
 
 /// What device creation returns when no host device can be made.
 const DXGI_ERROR_UNSUPPORTED: Hresult = i32::from_ne_bytes(0x887A_0004_u32.to_ne_bytes());
@@ -77,6 +78,9 @@ pub(crate) struct DeviceBody {
     out_of_line: [u32; 16],
     /// The host device.
     pub(crate) host: HostDevice,
+    /// What the device's children share on the host; it holds its own
+    /// references to the host device's objects.
+    pub(crate) gpu: Gpu,
 }
 
 const _: () = assert!(core::mem::offset_of!(Object<DeviceBody>, body) == 0x10);
@@ -111,9 +115,29 @@ impl DeviceRef {
 
     /// The host device.
     pub(crate) fn host(&self) -> &HostDevice {
-        // SAFETY: this reference keeps the device alive.
-        &unsafe { Object::<DeviceBody>::get(self.0) }.body.host
+        &self.body().host
     }
+
+    /// The host state the device's children share.
+    pub(crate) fn gpu(&self) -> &Gpu {
+        &self.body().gpu
+    }
+
+    fn body(&self) -> &DeviceBody {
+        // SAFETY: this reference keeps the device alive.
+        &unsafe { Object::<DeviceBody>::get(self.0) }.body
+    }
+}
+
+/// `ID3D12DeviceChild::GetDevice` for a child holding `device`: the
+/// device, at any level it answers.
+pub(crate) fn answer_device(device: &DeviceRef, iid: *const GUID, out: *mut This) -> Hresult {
+    object::answer(
+        Kind::Device,
+        iid,
+        is_device(iid).then_some(device.this()),
+        out,
+    )
 }
 
 impl Drop for DeviceRef {
@@ -128,6 +152,18 @@ fn device_slot() -> MutexGuard<'static, usize> {
         .device
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A reference to the live device, if there is one.
+pub(crate) fn live_device() -> Option<DeviceRef> {
+    let slot = device_slot();
+    if *slot == 0 {
+        return None;
+    }
+    // A reference taken under the lock: a last release clears the slot
+    // under it before the device is freed.
+    let this: This = core::ptr::with_exposed_provenance_mut(*slot);
+    Some(DeviceRef::new(this))
 }
 
 /// `d3d12_xs!D3D12XboxCreateDevice`.
@@ -183,6 +219,7 @@ fn the_device() -> crate::Result<This> {
         }
     }
     let host = HostDevice::new(AdapterChoice::Hardware)?;
+    let gpu = Gpu::new(&host)?;
     tracing::info!(adapter = host.adapter_name(), "D3D12.X device made");
     let made = Object::hand_out(
         &FUNCTIONS,
@@ -190,6 +227,7 @@ fn the_device() -> crate::Result<This> {
             null_constant_buffer: 0,
             out_of_line: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             host,
+            gpu,
         },
     );
     let mut slot = device_slot();
@@ -312,8 +350,39 @@ static FUNCTIONS: Table = {
     f[0] = query_interface as *const ();
     f[2] = release as *const ();
     f[7] = node_count as *const (); // 0x38
+    f[8] = queue::create as *const (); // 0x40
+    f[9] = list::create_allocator as *const (); // 0x48
+    f[10] = pipeline::create_graphics as *const (); // 0x50
+    f[11] = pipeline::create_compute as *const (); // 0x58
+    f[12] = list::create_list as *const (); // 0x60
+    f[14] = descriptor_heap::create_heap as *const (); // 0x70
+    f[15] = descriptor_heap::increment_size as *const (); // 0x78
+    f[16] = pipeline::create_root_signature as *const (); // 0x80
+    f[17] = descriptor_heap::create_cbv as *const (); // 0x88
+    f[18] = descriptor_heap::create_srv as *const (); // 0x90
+    f[19] = descriptor_heap::create_uav as *const (); // 0x98
+    f[20] = descriptor_heap::create_rtv as *const (); // 0xa0
+    f[21] = descriptor_heap::create_dsv as *const (); // 0xa8
+    f[22] = descriptor_heap::create_sampler as *const (); // 0xb0
+    f[23] = descriptor_heap::copy as *const (); // 0xb8
+    f[24] = descriptor_heap::copy_simple as *const (); // 0xc0
+    f[25] = resource::allocation_info as *const (); // 0xc8
+    f[26] = resource::custom_heap_properties as *const (); // 0xd0
+    f[27] = resource::create_committed as *const (); // 0xd8
+    f[28] = resource::create_heap as *const (); // 0xe0
+    f[29] = resource::create_placed as *const (); // 0xe8
     f[36] = fence::create as *const (); // 0x120
     f[37] = removed_reason as *const (); // 0x128
+    f[48] = queue::create_x as *const (); // 0x180
+    f[61] = descriptor_heap::create_sampler_x as *const (); // 0x1e8
+    f[62] = pipeline::create_compute_x as *const (); // 0x1f0
+    f[73] = list::create_list_x as *const (); // 0x248
+    // CreateCommittedResourceX: PC's description plus compression
+    // options, which the host has no use for.
+    f[76] = resource::create_committed as *const (); // 0x260
+    f[86] = pipeline::create_stream as *const (); // 0x2b0
+    f[127] = resource::create_committed3 as *const (); // 0x3f8
+    f[133] = resource::create_at_address as *const (); // 0x428
     Table(f)
 };
 
