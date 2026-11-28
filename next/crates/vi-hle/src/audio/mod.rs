@@ -7,8 +7,9 @@
 //! the hardware's contexts in arrays from it ([`shape`]), and drive it by
 //! commands to the coprocessor ([`acp`]). Grand Theft Auto VI uses XMA
 //! contexts ([`xma`]), the Opus decoder ([`xapu`]) and reverb streams of
-//! the DSP ([`dsp`]). Mixed audio leaves through `XAudio2` or `WASAPI`, which
-//! are the host's.
+//! the DSP ([`dsp`]). Mixed audio leaves through `WASAPI` and spatial
+//! audio, which are the host's, given the host's events for the title's
+//! ([`endpoint`]).
 //!
 //! **What we do.** Every call keeps the console's bookkeeping: memory,
 //! device addresses, queues, results, tickets, ring positions, so the
@@ -24,6 +25,7 @@
 
 pub(crate) mod acp;
 pub mod dsp;
+pub mod endpoint;
 pub(crate) mod exports;
 pub mod heap;
 pub(crate) mod memory;
@@ -36,6 +38,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use crate::audio::dsp::Dsp;
+use crate::audio::endpoint::EndpointHooks;
 use crate::audio::heap::ApuHeap;
 use crate::audio::shape::ShapeContexts;
 use crate::audio::xapu::{FormatsOpus, Xapu};
@@ -51,6 +54,8 @@ pub struct AudioHw {
     pub(crate) dsp: Dsp,
     /// One bit per coprocessor command kind seen, for logging the first.
     pub(crate) commands_seen: AtomicU64,
+    /// The host endpoint objects' method tables stood in for.
+    pub(crate) endpoints: EndpointHooks,
 }
 
 impl Default for AudioHw {
@@ -71,6 +76,7 @@ impl AudioHw {
             xapu: Xapu::new(FormatsOpus::boxed),
             dsp: Dsp::new(),
             commands_seen: AtomicU64::new(0),
+            endpoints: EndpointHooks::default(),
         }
     }
 
