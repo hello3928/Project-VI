@@ -333,10 +333,9 @@ fn bind_user_data(
         }
         return Ok(());
     }
-    let retired = gpu.pool().retired_epoch();
     let address = gpu
         .ring()
-        .push(&mut draw.cursor, recording.epoch(), retired, data)?;
+        .push(&mut draw.cursor, recording.epoch(), gpu.pool(), data)?;
     // SAFETY: a root CBV of the bound root signature at an address in the
     // live ring, kept until this recording retires.
     unsafe { list.SetGraphicsRootConstantBufferView(parameter, address) };
