@@ -9,8 +9,8 @@
 
 use super::gpu_host::{TITLE_BASE, TITLE_BYTES, host};
 use super::tests::{
-    DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, compile, compute, ds, lanes_program, ok,
-    vop1_dpp,
+    DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, S_LOAD_DWORD, compile, compute, ds,
+    joined_scalar_body, lanes_program, ok, shared_tail_body, vop1_dpp,
 };
 use super::{HostWave, Options, Signatures, translate};
 use crate::asm::{self, Asm, EXEC, LITERAL, VCC, int, op, v};
@@ -96,15 +96,28 @@ fn same(got: u32, want: u32) -> bool {
 }
 
 /// Runs `body` on the GPU over inputs and compares with `model`.
-#[allow(
-    clippy::many_single_char_names,
-    reason = "a, b, c are the sources, as the programs name them"
-)]
 fn check(
     name: &str,
     body: &[u32],
     wave: WaveSize,
     inputs: &[Vec<u32>; 3],
+    model: Model,
+    options: Options,
+) {
+    check_with(name, body, wave, (inputs, &[]), model, options);
+}
+
+/// [`check`], with `more` title memory dwords set (index, value) beside
+/// the inputs.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "a, b, c are the sources, as the programs name them"
+)]
+fn check_with(
+    name: &str,
+    body: &[u32],
+    wave: WaveSize,
+    (inputs, more): (&[Vec<u32>; 3], &[(usize, u32)]),
     model: Model,
     options: Options,
 ) {
@@ -126,6 +139,9 @@ fn check(
     let mut memory = vec![0u32; TITLE_BYTES / 4];
     for (k, input) in inputs.iter().enumerate() {
         memory[64 * k..64 * k + LANES].copy_from_slice(input);
+    }
+    for &(at, value) in more {
+        memory[at] = value;
     }
     let mut h = host
         .lock()
@@ -814,6 +830,193 @@ fn a_scalar_left_by_a_divergent_loop_is_the_waves_last_iteration() {
         &loop_counter(),
         WaveSize::Wave32,
         &bits,
+        model,
+        Options::default(),
+    );
+}
+
+/// The low dword of the ballot of `a < b` over the 32 lanes from `first`.
+fn less_ballot(first: usize) -> u32 {
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    (0..32)
+        .filter(|&k| f(fa[first + k]) < f(fb[first + k]))
+        .map(|k| 1u32 << k)
+        .sum()
+}
+
+#[test]
+fn a_shared_block_reached_by_two_early_exits_matches_the_console_on_the_gpu() {
+    let body = shared_tail_body(false);
+    let ins = [floats(), floats().into_iter().rev().collect(), ints(91)];
+    // (k1, k2): the shared block from the first arm, from the second, and
+    // each arm's own code.
+    let cases: [(u32, u32, Model, Model); 4] = [
+        (
+            0,
+            0,
+            |_, _, _, i| Some(less_ballot(i & !31)),
+            |_, _, _, _| Some(less_ballot(0)),
+        ),
+        (
+            1,
+            1,
+            |_, _, _, i| Some(less_ballot(i & !31)),
+            |_, _, _, _| Some(less_ballot(0)),
+        ),
+        (0, 1, |_, _, _, _| Some(1), |_, _, _, _| Some(1)),
+        (1, 0, |_, _, _, _| Some(2), |_, _, _, _| Some(2)),
+    ];
+    for (k1, k2, wave32, wave64) in cases {
+        let more = [(256, k1), (257, k2)];
+        check_with(
+            &format!("shared block, wave32, k {k1} {k2}"),
+            &body,
+            WaveSize::Wave32,
+            (&ins, &more),
+            wave32,
+            Options::default(),
+        );
+        // A split wave: the ballot's exchange waits for the group inside
+        // the flagged block, which every thread reaches together.
+        check_with(
+            &format!("shared block, split wave64, k {k1} {k2}"),
+            &body,
+            WaveSize::Wave64,
+            (&ins, &more),
+            wave64,
+            Options::default(),
+        );
+    }
+}
+
+/// `s_wqm_b32` of a value: each nibble with a bit set becomes `0xF`.
+fn wqm32(x: u32) -> u32 {
+    (0..8)
+        .filter(|i| (x >> (4 * i)) & 0xF != 0)
+        .map(|i| 0xF << (4 * i))
+        .sum()
+}
+
+/// `s_quadmask_b32` of a value: bit `i` for each nibble `i` with a bit set.
+fn quadmask32(x: u32) -> u32 {
+    (0..8)
+        .filter(|i| (x >> (4 * i)) & 0xF != 0)
+        .map(|i| 1 << i)
+        .sum()
+}
+
+#[test]
+fn quads_of_a_scalar_value_match_the_console_on_the_gpu() {
+    // s_load_dwordx2 s[8:9] (title bytes 1024); s_wqm_b64 s[10:11],
+    // s_quadmask_b64 s[12:13], s_wqm_b32 s14 of s8, s_quadmask_b32 s15
+    // of s9; v5 = one of them.
+    let ins = [ints(101), ints(102), ints(103)];
+    let words = [0x0010_8001_u32, 0x8000_0F00];
+    let models: [(u32, Model); 6] = [
+        (10, |_, _, _, _| Some(wqm32(0x0010_8001))),
+        (11, |_, _, _, _| Some(wqm32(0x8000_0F00))),
+        (12, |_, _, _, _| {
+            Some(quadmask32(0x0010_8001) | quadmask32(0x8000_0F00) << 8)
+        }),
+        (13, |_, _, _, _| Some(0)),
+        (14, |_, _, _, _| Some(wqm32(0x0010_8001))),
+        (15, |_, _, _, _| Some(quadmask32(0x8000_0F00))),
+    ];
+    for (reg, model) in models {
+        let mut a = Asm::new();
+        a.i(&asm::smem(S_LOAD_DWORD + 1, 8, 0, 1024))
+            .w(asm::sopp(op::S_WAITCNT, 0))
+            .w(asm::sop1(op::S_WQM_B64, 10, 8))
+            .w(asm::sop1(0x2d, 12, 8))
+            .w(asm::sop1(0x09, 14, 8))
+            .w(asm::sop1(0x2c, 15, 9))
+            .w(asm::vop1(op::V_MOV_B32, 5, reg));
+        check_with(
+            &format!("quads of a value, s{reg}"),
+            &a.words(),
+            WaveSize::Wave64,
+            (&ins, &[(256, words[0]), (257, words[1])]),
+            model,
+            Options::default(),
+        );
+    }
+}
+
+/// Whether some lane of lane `i`'s quad has `a < b`.
+fn quad_less(i: usize) -> bool {
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    (i & !3..(i & !3) + 4).any(|l| f(fa[l]) < f(fb[l]))
+}
+
+#[test]
+fn whole_quads_of_a_lane_mask_match_the_console_on_the_gpu() {
+    // vcc = a < b; EXEC = s_wqm(vcc); v5 = 1; EXEC restored: v5 is 1 in
+    // every lane whose quad has a lane with a < b, else c.
+    let ins = [floats(), floats().into_iter().rev().collect(), ints(111)];
+    let model: Model = |_, _, c, i| Some(if quad_less(i) { 1 } else { c });
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::sop1(op::S_MOV_B32, 6, EXEC))
+        .w(asm::sop1(0x09, 10, VCC))
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 10))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)))
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 6));
+    let words = a.words();
+    check(
+        "wqm of a mask, wave32",
+        &words,
+        WaveSize::Wave32,
+        &ins,
+        model,
+        Options::default(),
+    );
+    // A split wave: every quad lies in one host wave.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::sop1(op::S_MOV_B64, 6, EXEC))
+        .w(asm::sop1(op::S_WQM_B64, 10, VCC))
+        .w(asm::sop1(op::S_MOV_B64, EXEC, 10))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)))
+        .w(asm::sop1(op::S_MOV_B64, EXEC, 6));
+    let words = a.words();
+    check(
+        "wqm of a mask, split wave64",
+        &words,
+        WaveSize::Wave64,
+        &ins,
+        model,
+        Options::default(),
+    );
+}
+
+/// a and b: the float pairs in the first 32 lanes, `1 < 0` in the rest,
+/// so one wave of 32 takes the `if` in some lanes and the other in none.
+fn join_inputs() -> [Vec<u32>; 3] {
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    let pick = |v: &[u32], other: f32| -> Vec<u32> {
+        (0..LANES)
+            .map(|i| if i < 32 { v[i] } else { other.to_bits() })
+            .collect()
+    };
+    [pick(&fa, 1.0), pick(&fb, 0.0), ints(121)]
+}
+
+#[test]
+fn a_scalar_joined_from_divergent_paths_is_the_waves_on_the_gpu() {
+    let ins = join_inputs();
+    let model: Model = |_, _, _, i| {
+        let [a, b, _] = join_inputs();
+        let wave = i & !31;
+        let any = (wave..wave + 32).any(|l| f(a[l]) < f(b[l]));
+        Some(if any { 7 } else { 3 })
+    };
+    let taken = (0..32).filter(|&l| f(ins[0][l]) < f(ins[1][l])).count();
+    assert!(taken > 0 && taken < 32, "the first wave diverges");
+    check(
+        "joined scalar",
+        &joined_scalar_body(),
+        WaveSize::Wave32,
+        &ins,
         model,
         Options::default(),
     );

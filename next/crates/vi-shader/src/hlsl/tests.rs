@@ -518,6 +518,106 @@ fn mesh_output_counts_dominate_the_exports_wherever_the_request_is_sent() {
     compile(&t);
 }
 
+/// The (semantic, index, register) of each element of signature part
+/// `part` (`OSG1`, `PSG1`) of a DXIL container.
+fn signature_registers(dxil: &[u8], part: [u8; 4]) -> Vec<(String, u32, u32)> {
+    let u32_at = |b: &[u8], at: usize| -> u32 {
+        b.get(at..at + 4)
+            .map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+    };
+    let parts = u32_at(dxil, 28) as usize;
+    for k in 0..parts {
+        let at = u32_at(dxil, 32 + 4 * k) as usize;
+        if dxil.get(at..at + 4) != Some(&part[..]) {
+            continue;
+        }
+        let data = &dxil[at + 8..];
+        let count = u32_at(data, 0) as usize;
+        let first = u32_at(data, 4) as usize;
+        return (0..count)
+            .map(|e| {
+                let el = first + 32 * e;
+                let name_at = u32_at(data, el + 4) as usize;
+                let name: String = data[name_at..]
+                    .iter()
+                    .take_while(|&&c| c != 0)
+                    .map(|&c| char::from(c))
+                    .collect();
+                (name, u32_at(data, el + 8), u32_at(data, el + 20))
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+/// A mesh program exporting the position, parameters 0-2 to `rows` and
+/// a primitive.
+fn mesh_rows(rows: [u8; 3]) -> NativeProgram {
+    let mut p = mesh(
+        &[
+            exp(12, 0xF, 1),
+            exp(32, 0xF, 1),
+            exp(33, 0xF, 1),
+            exp(34, 0xF, 1),
+            exp(20, 1, 1),
+        ]
+        .concat(),
+        0,
+    );
+    if let StageIo::Ms(m) = &mut p.io {
+        m.outputs = rows
+            .iter()
+            .zip(0u8..)
+            .map(|(&row, param)| VsOutput {
+                usage: Usage::Generic,
+                row,
+                param,
+                fp16: false,
+                pack2: false,
+            })
+            .collect();
+    }
+    p
+}
+
+#[test]
+fn a_mesh_programs_rows_land_in_the_registers_a_pixel_programs_do() {
+    // Rows 0, 2 and 5: rows 1, 3 and 4 are not written but declared whole
+    // (DXC packs narrower ones into other rows' registers), so every row
+    // keeps register 1 + row, after the position, as a pixel program
+    // declares them.
+    let t = ok(&mesh_rows([0, 2, 5]), Options::default());
+    assert!(t.source.contains("uint4 a3 : ATTR3;"), "{}", t.source);
+    let Some(dxil) = compile(&t) else {
+        return;
+    };
+    let regs = signature_registers(&dxil, *b"OSG1");
+    for row in 0..=5u32 {
+        let reg = regs
+            .iter()
+            .find(|(n, i, _)| n == "ATTR" && *i == row)
+            .map(|r| r.2);
+        assert_eq!(reg, Some(row + 1), "row {row}: {regs:?}");
+    }
+}
+
+#[test]
+fn mesh_outputs_past_the_hosts_size_limit_are_refused() {
+    // Rows up to 31 of 64 vertices: 33 rows of four dwords, 33,792 bytes
+    // with the primitives' cull flags, past the validator's 32 KiB.
+    let r = translate(
+        &mesh_rows([0, 1, 31]),
+        Signatures::default(),
+        &Options::default(),
+    );
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::Output("mesh outputs above the host's 32 KiB"))
+    );
+    // Up to row 29 fits (32,000 bytes).
+    compile(&ok(&mesh_rows([0, 1, 29]), Options::default()));
+}
+
 #[test]
 fn mesh_clip_and_cull_distances_follow_the_clip_control_register() {
     // Distances 0-2 clip, 3 culls: pos1 is the first distance vector.
@@ -557,6 +657,12 @@ fn mesh_clip_and_cull_distances_follow_the_clip_control_register() {
 /// Translates the pixel program `code` (barycentrics in v0-v1, a view
 /// table at user data 0, a float render target 0).
 fn table_pixel(code: Vec<u32>) -> Translation {
+    table_pixel_result(code).expect("translates")
+}
+
+/// A pixel program of `code` with a descriptor table at user data 0,
+/// exporting MRT0.
+fn table_pixel_result(code: Vec<u32>) -> Result<Translation, Refusal> {
     let p = NativeProgram {
         stage: HwStage::Ps,
         wave: WaveSize::Wave32,
@@ -585,7 +691,7 @@ fn table_pixel(code: Vec<u32>) -> Translation {
         outputs: &outputs,
         ..Signatures::default()
     };
-    translate(&p, sigs, &Options::default()).expect("translates")
+    translate(&p, sigs, &Options::default())
 }
 
 #[test]
@@ -667,6 +773,108 @@ fn a_typed_store_writes_through_a_writable_typed_view() {
         !typed.is_empty() && typed.iter().all(|v| v.writes),
         "{typed:?}"
     );
+    // The element is the record's byte address over the size of the
+    // descriptor's format, read from its dword 3 at the heap's address.
+    assert_eq!(t.source.matches("vi_typed_element(").count(), 3);
+    let heap = |high| HostConstant::HeapAddress {
+        samplers: false,
+        high,
+    };
+    let constants: Vec<HostConstant> = t.interface.host_constants.iter().map(|c| c.1).collect();
+    assert!(constants.contains(&heap(false)) && constants.contains(&heap(true)));
+    assert!(t.interface.page_table && t.interface.view_strides);
+    compile(&t);
+}
+
+#[test]
+fn a_typed_store_in_a_format_of_its_own_through_a_table_view_is_refused() {
+    // tbuffer_store_format_xyzw v[4:7], v0, s[8:11] offen, format 77: the
+    // host's view is of the descriptor's format.
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 8, 0, 0x20));
+    for k in 4..8 {
+        a.w(asm::vop1(op::V_MOV_B32, k, int(1)));
+    }
+    let store = asm::mubuf(0x07, 4, 0, 8, NULL);
+    a.i(&[0x3A << 26 | 77 << 19 | 7 << 16 | 1 << 12, store[1]])
+        .end();
+    assert_eq!(
+        table_pixel_result(a.words()).map(|_| ()),
+        Err(Refusal::Form {
+            op: "tbuffer_store_format_xyzw",
+            what: "a typed store in a format of its own",
+        })
+    );
+}
+
+#[test]
+fn unordered_views_come_from_the_written_view_slot_table() {
+    // image_load and image_store of the texture at table entry 1, and a
+    // raw buffer_load_dword of entry 2: the texture is a shader resource
+    // view for its load and an unordered access view for its store, the
+    // raw buffer an unordered access view.
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 20, 0, 0x40))
+        .i(&asm::mimg(0x00, 4, 0, 8, 0))
+        .i(&asm::mimg(0x08, 4, 0, 8, 0))
+        .i(&asm::mubuf(op::BUFFER_LOAD_DWORD, 4, 0, 20, NULL))
+        .i(&asm::exp_mrt0(4))
+        .end();
+    let t = table_pixel(a.words());
+    let i = &t.interface;
+    assert!(i.view_slots && i.written_view_slots);
+    let texture = |writes| {
+        i.views
+            .iter()
+            .any(|v| v.index == Some(1) && v.writes == writes && v.unordered() == writes)
+    };
+    assert!(texture(false) && texture(true), "{:?}", i.views);
+    assert!(
+        i.views
+            .iter()
+            .any(|v| v.index == Some(2) && v.kind == ViewKind::Raw && v.unordered()),
+        "{:?}",
+        i.views
+    );
+    assert!(t.source.contains("vi_view_slot((") && t.source.contains("vi_written_slot(("));
+    assert!(t.source.contains("register(t5, space1)"));
+    compile(&t);
+}
+
+#[test]
+fn fixed_samplers_give_their_host_constants_up_to_a_heap_address() {
+    // Four fixed samplers take host constants 4-7; a typed load after them
+    // needs the heap address in two: the samplers go to the table instead.
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 20, 0, 0x40));
+    for k in 0..4 {
+        a.w(asm::sop1(op::S_MOV_B32, 16, int(k + 1)))
+            .w(asm::sop1(op::S_MOV_B32, 17, int(0)))
+            .w(asm::sop1(op::S_MOV_B32, 18, int(0)))
+            .w(asm::sop1(op::S_MOV_B32, 19, int(0)))
+            .i(&asm::mimg(op::IMAGE_SAMPLE, 4, 0, 8, 16));
+    }
+    a.i(&asm::mubuf(0x00, 5, 0, 20, NULL))
+        .i(&asm::exp_mrt0(4))
+        .end();
+    let t = table_pixel(a.words());
+    let constants: Vec<HostConstant> = t.interface.host_constants.iter().map(|c| c.1).collect();
+    assert!(
+        !constants
+            .iter()
+            .any(|c| matches!(c, HostConstant::ImmediateSampler(_))),
+        "{constants:?}"
+    );
+    assert!(constants.contains(&HostConstant::HeapAddress {
+        samplers: false,
+        high: true
+    }));
+    assert_eq!(t.interface.fixed_samplers.len(), 4);
     compile(&t);
 }
 
@@ -696,6 +904,198 @@ fn fixed_samplers_past_the_host_constants_come_from_the_sampler_table() {
     assert_eq!(t.interface.fixed_samplers, vec![[5, 0, 0, 0], [6, 0, 0, 0]]);
     assert!(t.source.contains("vi_fixed_samplers[1]"), "{}", t.source);
     compile(&t);
+}
+
+/// `s_load_dword`.
+pub(super) const S_LOAD_DWORD: u32 = 0x00;
+
+/// Two early exits into one shared block, as uniform branches on k1 and
+/// k2 (dwords at title bytes 1024 and 1028):
+///
+/// ```text
+/// if (k1 == 0) { if (k2 == 0) goto shared; v5 = 1; }
+/// else { if (k2 == 1) goto shared; v5 = 2; }
+/// goto end;
+/// shared: v5 = ballot(a < b);
+/// end:
+/// ```
+///
+/// (the ballot's low dword). With `tail`, the first arm runs
+/// `v5 += 3` after its inner `if`, which the shared block also leads to.
+pub(super) fn shared_tail_body(tail: bool) -> Vec<u32> {
+    let mut a = Asm::new();
+    a.i(&asm::smem(S_LOAD_DWORD, 8, 0, 1024))
+        .i(&asm::smem(S_LOAD_DWORD, 9, 0, 1028))
+        .w(asm::sopp(op::S_WAITCNT, 0))
+        .w(asm::sopc(op::S_CMP_EQ_U32, 8, int(0)))
+        .branch(op::S_CBRANCH_SCC0, "else")
+        .w(asm::sopc(op::S_CMP_EQ_U32, 9, int(0)))
+        .branch(op::S_CBRANCH_SCC1, "shared")
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)));
+    if tail {
+        a.label("tail").w(asm::vop2(0x25, 5, int(3), 5));
+    }
+    a.branch(op::S_BRANCH, "end")
+        .label("else")
+        .w(asm::sopc(op::S_CMP_EQ_U32, 9, int(1)))
+        .branch(op::S_CBRANCH_SCC1, "shared")
+        .w(asm::vop1(op::V_MOV_B32, 5, int(2)))
+        .branch(op::S_BRANCH, "end")
+        .label("shared")
+        .w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::vop1(op::V_MOV_B32, 5, VCC));
+    if tail {
+        a.branch(op::S_BRANCH, "tail");
+    }
+    a.label("end");
+    a.words()
+}
+
+#[test]
+fn a_wave_wide_block_two_exits_of_a_loop_reach_is_written_once_after_it() {
+    // A uniform loop on s8 left for `shared` when s8 reaches k1 or k2, or
+    // for `end` after ten turns: `shared` (a ballot) is written once, after
+    // the loop, not under a flag inside it.
+    let mut a = Asm::new();
+    a.i(&asm::smem(S_LOAD_DWORD, 9, 0, 1024))
+        .i(&asm::smem(S_LOAD_DWORD, 10, 0, 1028))
+        .w(asm::sopp(op::S_WAITCNT, 0))
+        .w(asm::sop1(op::S_MOV_B32, 8, int(0)))
+        .label("loop")
+        .w(asm::sop2(op::S_ADD_U32, 8, 8, int(1)))
+        .w(asm::sopc(op::S_CMP_EQ_U32, 8, 9))
+        .branch(op::S_CBRANCH_SCC1, "shared")
+        .w(asm::sopc(op::S_CMP_EQ_U32, 8, 10))
+        .branch(op::S_CBRANCH_SCC1, "shared")
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(10)))
+        .branch(op::S_CBRANCH_SCC1, "loop")
+        .branch(op::S_BRANCH, "end")
+        .label("shared")
+        .w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::vop1(op::V_MOV_B32, 5, VCC))
+        .label("end");
+    let p = compute(lanes_program(&a.words()), WaveSize::Wave32, 64, 0);
+    let t = ok(&p, Options::default());
+    let body = t.source.split("void main(").nth(1).unwrap_or("");
+    assert_eq!(body.matches("WaveActiveBallot(").count(), 1, "{}", t.source);
+    compile(&t);
+}
+
+#[test]
+fn a_wave_wide_block_two_arms_reach_is_written_once_under_a_flag() {
+    let body = shared_tail_body(false);
+    for (wave, host_wave) in [
+        (WaveSize::Wave32, HostWave::Lanes32),
+        (WaveSize::Wave64, HostWave::Lanes32),
+        (WaveSize::Wave64, HostWave::Lanes64),
+    ] {
+        let p = compute(lanes_program(&body), wave, 64, 0);
+        let t = ok(
+            &p,
+            Options {
+                host_wave,
+                ..Options::default()
+            },
+        );
+        let body = t.source.split("void main(").nth(1).unwrap_or("");
+        let ballots = body.matches("vi_share(").count() + body.matches("WaveActiveBallot(").count();
+        assert_eq!(ballots, 1, "{}", t.source);
+        let flag = t
+            .source
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("bool j"))
+            .and_then(|l| l.strip_suffix(" = false;"))
+            .expect("a flag");
+        assert_eq!(t.source.matches(&format!("j{flag} = true;")).count(), 2);
+        assert!(t.source.contains(&format!("if (j{flag}) {{")));
+        compile(&t);
+    }
+    // When one arm runs more code after it, between the block and the
+    // arms' end, the flag cannot carry its lanes there.
+    let p = compute(
+        lanes_program(&shared_tail_body(true)),
+        WaveSize::Wave32,
+        64,
+        0,
+    );
+    let r = translate(&p, Signatures::default(), &Options::default());
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::Flow(
+            "a shared wave-wide block reached from a nested region"
+        ))
+    );
+}
+
+/// `s8 = 3; if (a < b) s8 = 7;` through EXEC, then `v5 = s8` in every
+/// lane: the wave holds 7 wherever one of its lanes took the `if`.
+pub(super) fn joined_scalar_body() -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 8, int(3)))
+        .w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B32, 6, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::sop1(op::S_MOV_B32, 8, int(7)))
+        .label("end")
+        .w(asm::sop2(op::S_OR_B32, EXEC, EXEC, 6))
+        .w(asm::vop1(op::V_MOV_B32, 5, 8));
+    a.words()
+}
+
+#[test]
+fn a_scalar_joined_from_divergent_paths_reads_the_waves_copy() {
+    let body = joined_scalar_body();
+    let p = compute(lanes_program(&body), WaveSize::Wave32, 64, 0);
+    let t = ok(&p, Options::default());
+    assert!(t.source.contains("WaveActiveMax(o"), "{}", t.source);
+    compile(&t);
+    // The copy needs the whole console wave: a split wave refuses it.
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 8, int(3)))
+        .w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 6, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::sop1(op::S_MOV_B32, 8, int(7)))
+        .label("end")
+        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 6))
+        .w(asm::vop1(op::V_MOV_B32, 5, 8));
+    let p = compute(lanes_program(&a.words()), WaveSize::Wave64, 64, 0);
+    let r = translate(&p, Signatures::default(), &Options::default());
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::CrossHalf(crate::structure::LaneOpKind::ReadLane))
+    );
+    let whole = Options {
+        host_wave: HostWave::Lanes64,
+        ..Options::default()
+    };
+    compile(&ok(&p, whole));
+}
+
+#[test]
+fn s_wqm_of_a_mask_where_lanes_of_the_wave_are_elsewhere_is_refused() {
+    // Inside a lane branch, EXEC = s_wqm(vcc) turns on lanes of the quads
+    // that are elsewhere on the host.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_GT_F32, v(2), 4))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B32, 6, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::sop1(op::S_MOV_B32, 7, EXEC))
+        .w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::sop1(0x09, EXEC, VCC))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)))
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 7))
+        .label("end")
+        .w(asm::sop2(op::S_OR_B32, EXEC, EXEC, 6));
+    let p = compute(lanes_program(&a.words()), WaveSize::Wave32, 64, 0);
+    let r = translate(&p, Signatures::default(), &Options::default());
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::Form {
+            op: "s_wqm_b32",
+            what: "where lanes of the wave are elsewhere"
+        })
+    );
 }
 
 #[test]

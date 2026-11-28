@@ -14,8 +14,13 @@
 //! **Slot tables.** Each title heap's entries (title index to host slot)
 //! can live in a buffer shaders read (`next/docs/shader-abi.md`, the view
 //! and sampler slot tables): [`table_memory`] makes one, and the book
-//! writes the buffer itself as slots come and go. A removed title heap's
-//! buffer is kept until the GPU is past its last use
+//! writes the buffer itself as slots come and go. A view heap's unordered
+//! access views can have a table of their own, the written-view slot table
+//! ([`DescriptorCache::add_written_table`]), a second title heap of the
+//! book: a descriptor read and written then has both views live, each
+//! named by its table, so a draw recorded before the title switches
+//! between them reads the kind it was made for. A removed title heap's
+//! buffers are kept until the GPU is past their last use
 //! ([`DescriptorCache::collect_tables`]).
 //!
 //! **Fixed slots.** Past the cache's slots the heap has a few of its own
@@ -166,6 +171,10 @@ pub struct DescriptorCache {
     table_addresses: [u64; MAX_TITLE_HEAPS],
     /// The lists that bound each title heap's slot table.
     table_users: [Lists; MAX_TITLE_HEAPS],
+    /// Each title heap's written-view slot table, as a title heap of the
+    /// book's own (`None`: its unordered access views are in its slot
+    /// table with the rest).
+    written: [Option<TitleHeapId>; MAX_TITLE_HEAPS],
     dying: Vec<Dying>,
 }
 
@@ -260,6 +269,7 @@ impl DescriptorCache {
             fixed,
             table_addresses: [0; MAX_TITLE_HEAPS],
             table_users: [Lists::NONE; MAX_TITLE_HEAPS],
+            written: [None; MAX_TITLE_HEAPS],
             dying: Vec::with_capacity(MAX_TITLE_HEAPS),
         })
     }
@@ -291,7 +301,13 @@ impl DescriptorCache {
     /// What it holds and has done.
     #[must_use]
     pub fn counts(&self) -> SlotCounts {
-        self.book.counts()
+        // A written-view slot table is part of its title heap.
+        let written = self.written.iter().filter(|w| w.is_some()).count();
+        let mut counts = self.book.counts();
+        counts.title_heaps = counts
+            .title_heaps
+            .saturating_sub(u32::try_from(written).unwrap_or(u32::MAX));
+        counts
     }
 
     /// The resource the live slot `slot` views, if any.
@@ -327,7 +343,51 @@ impl DescriptorCache {
         let heap = self.book.add_title_heap_in(memory)?;
         self.table_addresses[heap.index()] = address;
         self.table_users[heap.index()] = Lists::NONE;
+        self.written[heap.index()] = None;
         Ok(heap)
+    }
+
+    /// Gives title heap `heap` a written-view slot table in `memory` (made
+    /// with [`table_memory`], of the heap's size): its unordered access
+    /// views ([`Access::writes`]) are entries there from now on, its
+    /// shader resource views in its slot table, so a descriptor read here
+    /// and written there has both, each named by its own table
+    /// (`next/docs/shader-abi.md`, the written-view slot table).
+    ///
+    /// # Errors
+    /// [`GpuError::OutOfRange`] for a heap that is not registered, or one
+    /// that has a written table already; as
+    /// [`DescriptorCache::add_title_heap`].
+    pub fn add_written_table(
+        &mut self,
+        heap: TitleHeapId,
+        memory: Box<dyn TableMemory>,
+    ) -> Result<()> {
+        let unregistered = GpuError::OutOfRange {
+            what: "title heap without a written table",
+            value: u64::try_from(heap.index()).unwrap_or(u64::MAX),
+            bound: MAX_TITLE_HEAPS as u64,
+        };
+        if self.book.title_entry(heap, 0).is_none()
+            || self.written.get(heap.index()).is_none_or(Option::is_some)
+        {
+            return Err(unregistered);
+        }
+        let address = memory.gpu_address();
+        let written = self.book.add_title_heap_in(memory)?;
+        self.table_addresses[written.index()] = address;
+        self.table_users[written.index()] = Lists::NONE;
+        self.written[written.index()] = None;
+        self.written[heap.index()] = Some(written);
+        Ok(())
+    }
+
+    /// The book's title heap whose table names `heap`'s views of `access`.
+    fn table_of(&self, heap: TitleHeapId, access: Access) -> TitleHeapId {
+        match self.written.get(heap.index()).copied().flatten() {
+            Some(written) if access.writes() => written,
+            _ => heap,
+        }
     }
 
     /// Forgets a title heap released as `released` says (the pool's
@@ -342,10 +402,22 @@ impl DescriptorCache {
         heap: TitleHeapId,
         released: impl Into<Stamp>,
     ) -> Result<()> {
+        let released = released.into();
+        let written = self.written.get_mut(heap.index()).and_then(Option::take);
+        self.remove_table(heap, released)?;
+        if let Some(written) = written {
+            self.remove_table(written, released)?;
+        }
+        Ok(())
+    }
+
+    /// Forgets one of the book's title heaps, as
+    /// [`DescriptorCache::remove_title_heap`] says.
+    fn remove_table(&mut self, heap: TitleHeapId, released: Stamp) -> Result<()> {
         let memory = self.book.remove_title_heap(heap)?;
         self.table_addresses[heap.index()] = 0;
         let users = core::mem::take(&mut self.table_users[heap.index()]);
-        let stamp = released.into().merge(Stamp::new(0, users));
+        let stamp = released.merge(Stamp::new(0, users));
         if self.dying.len() < self.dying.capacity() {
             self.dying.push(Dying { stamp, memory });
         } else {
@@ -388,6 +460,23 @@ impl DescriptorCache {
         let address = self.table_address(heap)?;
         self.table_users[heap.index()] |= lists;
         Some(address)
+    }
+
+    /// The GPU address of `heap`'s written-view slot table, if it has one
+    /// shaders can read, for a recording of `lists` to bind, as
+    /// [`DescriptorCache::bind_table`].
+    pub fn bind_written_table(&mut self, heap: TitleHeapId, lists: Lists) -> Option<u64> {
+        let written = self.written.get(heap.index()).copied().flatten()?;
+        self.bind_table(written, lists)
+    }
+
+    /// The host slot of the unordered access view of descriptor `index` of
+    /// `heap` (`u32::MAX`: none), as shaders find it in its written-view
+    /// slot table; `None` for a heap without one.
+    #[must_use]
+    pub fn written_entry(&self, heap: TitleHeapId, index: u32) -> Option<u32> {
+        let written = self.written.get(heap.index()).copied().flatten()?;
+        self.book.title_entry(written, index)
     }
 
     /// Removed title heaps' slot tables kept for the GPU.
@@ -452,6 +541,7 @@ impl DescriptorCache {
         use_at: impl Into<Stamp>,
     ) -> Result<ViewRef> {
         debug_assert_eq!(self.kind, CacheKind::Views, "a view heap");
+        let heap = self.table_of(heap, access);
         let key = view_key(words, access);
         if let Lookup::Hit(slot) = self.book.lookup(heap, index, &key, use_at)? {
             return Ok(ViewRef::Hit(slot));

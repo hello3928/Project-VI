@@ -29,6 +29,8 @@ pub(super) struct Parts<'a> {
     pub resources: &'a Resources,
     pub signatures: Signatures<'a>,
     pub options: Options,
+    /// Fixed samplers go to the fixed-sampler table, not host constants.
+    pub samplers_in_table: bool,
 }
 
 /// Who reads a value.
@@ -157,6 +159,7 @@ pub(super) fn emit(parts: &Parts<'_>, bools: Bools) -> Result<Translation, Refus
         for v in &mut cx.iface.views {
             v.writes |= v.kind == super::ViewKind::Typed;
         }
+        cx.iface.note_slot_tables();
     }
     if cx.iface.page_table {
         // The page table is indexed from the base the host passes.
@@ -510,11 +513,6 @@ impl<'a> Cx<'a> {
     /// Whether some op, phi or branch reads `v`.
     pub fn is_read(&self, v: ValueId) -> bool {
         !self.readers_of(v).is_empty()
-    }
-
-    /// Whether `op` at `at` is a lane op of kind `k`.
-    pub fn lane_op(&self, at: OpRef, k: LaneOpKind) -> bool {
-        self.lane_ops.get(&at).is_some_and(|v| v.contains(&k))
     }
 
     /// The reach of the block being lowered.

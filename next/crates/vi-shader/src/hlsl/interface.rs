@@ -12,8 +12,10 @@
 /// samplers and heap addresses in host constants 4-7, the sampler-table
 /// entry size and the stage-to-stage parameter layout. Version 3 adds the
 /// fixed-sampler table (`t4, space1`) for fixed samplers past the host
-/// constants.
-pub const ABI_VERSION: u32 = 3;
+/// constants. Version 4 adds the written-view slot table (`t5, space1`):
+/// a program finds the unordered access views it reads and writes there,
+/// and its shader resource views in the view slot table.
+pub const ABI_VERSION: u32 = 4;
 
 /// The most user-data dwords a stage has (`b0`).
 pub const MAX_USER_DATA: usize = 32;
@@ -184,6 +186,18 @@ pub struct ViewUse {
     pub writes: bool,
 }
 
+impl ViewUse {
+    /// Whether the program reads it through an unordered access view, whose
+    /// host slot it finds in the written-view slot table (`t5, space1`):
+    /// raw views always, other kinds where `writes` is set. A shader
+    /// resource view's slot is in the view slot table (`t0, space1`). A
+    /// texture the program both reads and writes is two uses, one of each.
+    #[must_use]
+    pub fn unordered(&self) -> bool {
+        self.kind == ViewKind::Raw || self.writes
+    }
+}
+
 /// A sampler a program reads through a sampler table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SamplerUse {
@@ -256,8 +270,11 @@ pub struct Interface {
     pub views: Vec<ViewUse>,
     /// Samplers read through tables.
     pub samplers: Vec<SamplerUse>,
-    /// Reads the view slot table (`t0, space1`).
+    /// Reads the view slot table (`t0, space1`): shader resource views.
     pub view_slots: bool,
+    /// Reads the written-view slot table (`t5, space1`): unordered access
+    /// views ([`ViewUse::unordered`]).
+    pub written_view_slots: bool,
     /// Reads the sampler slot table (`t1, space1`).
     pub sampler_slots: bool,
     /// Reads title memory through the page table (`t2, space1`).
@@ -301,6 +318,7 @@ impl Interface {
             views: Vec::new(),
             samplers: Vec::new(),
             view_slots: false,
+            written_view_slots: false,
             sampler_slots: false,
             page_table: false,
             page_writes: false,
@@ -330,11 +348,16 @@ impl Interface {
         kind: ViewKind,
         writes: bool,
     ) {
-        self.view_slots = true;
-        let found = self
-            .views
-            .iter_mut()
-            .find(|v| v.table_dword == table_dword && v.index == index && v.kind == kind);
+        // A texture's reads and writes are separate views; a buffer's are
+        // one (a raw view is always unordered, and a program that writes a
+        // typed view reads every typed view unordered).
+        let texture = matches!(kind, ViewKind::Texture(_) | ViewKind::TextureUint(_));
+        let found = self.views.iter_mut().find(|v| {
+            v.table_dword == table_dword
+                && v.index == index
+                && v.kind == kind
+                && (!texture || v.writes == writes)
+        });
         match found {
             Some(v) => v.writes |= writes,
             None => self.views.push(ViewUse {
@@ -344,6 +367,13 @@ impl Interface {
                 writes,
             }),
         }
+        self.note_slot_tables();
+    }
+
+    /// Sets which slot tables the views are read through.
+    pub(crate) fn note_slot_tables(&mut self) {
+        self.view_slots = self.views.iter().any(|v| !v.unordered());
+        self.written_view_slots = self.views.iter().any(ViewUse::unordered);
     }
 
     pub(crate) fn add_sampler(&mut self, table_dword: u8, index: Option<u32>) {

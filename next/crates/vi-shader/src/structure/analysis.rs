@@ -483,7 +483,7 @@ impl<'a> Analysis<'a> {
         let derived = self.derived();
         let loops = loops::find(self.cfg, self.ir)?;
         let loops = self.mark_divergent_loops(loops)?;
-        let mut loop_exits = self.check_stale(&derived, &loops)?;
+        let (mut loop_exits, join_copies) = self.check_stale(&derived, &loops)?;
         loop_exits.sort_unstable_by_key(|e| (e.header, e.value));
         let waterfalls = loops::waterfalls(self.program, self.ir, &loops);
         let lane_ops = lanes::find(self.program, self.ir, &derived)?;
@@ -513,6 +513,7 @@ impl<'a> Analysis<'a> {
             waterfalls,
             discards,
             loop_exits,
+            join_copies,
             rounds,
         })
     }
