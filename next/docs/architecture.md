@@ -55,6 +55,13 @@ Which resources move to video memory is a policy measured in the world, not a gu
 
 **This decision has to be proven before anything is built on it.** Milestone M2 is a spike on the RTX 3060: a section mapped at chosen addresses and aliased, opened as a D3D12 heap, written by the CPU and read by a shader, written by a shader and read by the CPU, with bandwidth numbers. If it fails, this document changes before any other code is written.
 
+**M2 result (RTX 3060, driver 616.92; `crates/vi-memory/SPIKE.md`): it works, with one blocker.** CPU and GPU see each other's writes through a section in both directions, through aliased views too, with no copy and no flush, and the GPU reaches it at the PCIe rate (25.8 GB/s in, 26.2 GB/s out, the same as D3D12's own upload and readback heaps). What the design must take into account:
+
+- **Blocker: a heap opened with `OpenExistingHeapFromFileMapping` keeps its section's commit charged after it is released, even after the process exits**, until Windows restarts. Opening the view's address instead (`OpenExistingHeapFromAddress`) left nothing charged within the process. Whether that holds across the process's exit is the next measurement; nothing is built on section heaps until one of the two is shown not to leak.
+- Only fully committed sections can be heaps, and opening one makes it resident: title GPU memory is committed and resident when the title allocates it, never lazily.
+- A heap holds at most 4 GiB − 64 KiB, so a larger title allocation is several sections.
+- Tile mappings are refused on these heaps, so GPU-side contiguity exists only within one section. Shaders reach title memory through the page table (one descriptor per section, the offset looked up per access), which the design already uses.
+
 ## Other decisions
 
 ### Descriptors: sized to what is used, not to the title's heap
