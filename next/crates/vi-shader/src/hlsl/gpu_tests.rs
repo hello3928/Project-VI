@@ -547,6 +547,46 @@ fn exec_masked_flow_matches_the_console_on_the_gpu() {
     );
 }
 
+/// The bit-length loop, also left when v5 reaches 8: two exit blocks
+/// (`end_long` and `end`), each taken when the last lanes leave by it.
+fn two_exit_loop() -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B64, 6, EXEC))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(0)))
+        .label("loop")
+        .w(asm::vopc(0xc5, int(0), 2))
+        .w(asm::sop2(op::S_AND_B64, EXEC, EXEC, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::vop2(0x25, 5, int(1), 5))
+        .w(asm::vop2(0x16, 2, int(1), 2))
+        .w(asm::vopc(op::V_CMP_EQ_U32, int(8), 5))
+        .w(asm::sop2(op::S_ANDN2_B64, EXEC, EXEC, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end_long")
+        .branch(0x02, "loop")
+        .label("end_long")
+        .w(asm::sop1(op::S_MOV_B32, 9, int(1)))
+        .branch(0x02, "end")
+        .label("end")
+        .w(asm::sop1(op::S_MOV_B64, EXEC, 6));
+    a.words()
+}
+
+#[test]
+fn a_loop_with_two_exit_blocks_matches_the_console_on_the_gpu() {
+    let words = two_exit_loop();
+    let p = compute(lanes_program(&words), WaveSize::Wave64, 64, 0);
+    let t = ok(&p, Options::default());
+    assert!(t.source.contains("ex0 = 1u;"), "{}", t.source);
+    let bits = [ints(61), ints(62), ints(63)];
+    check(
+        "two-exit loop",
+        &words,
+        WaveSize::Wave64,
+        &bits,
+        |a, _, _, _| Some((32 - a.leading_zeros()).min(8)),
+        Options::default(),
+    );
+}
 /// The bit-length loop with a scalar counter (s8) read after the loop:
 /// the wave's count, its longest lane's.
 fn loop_counter() -> Vec<u32> {
