@@ -252,10 +252,10 @@ fn memory_no_buffer_holds_is_read_through_the_open_mapping_around_it() {
     let beside = first + KIB_64 + 256;
     let users = gpu.sections().counts().users;
     let (at_first, placed) = gpu
-        .mapped_memory(0, first, 16)
+        .mapped_memory(first, 16)
         .expect("the buffer's mapping is open");
     let (at_beside, _) = gpu
-        .mapped_memory(0, beside, 64)
+        .mapped_memory(beside, 64)
         .expect("the memory beside it is in the same mapping");
     assert_eq!(at_beside - at_first, KIB_64 + 256, "the title's layout");
     let key = gpu.resources().at_address(first).map(|(key, _)| key);
@@ -271,7 +271,7 @@ fn memory_no_buffer_holds_is_read_through_the_open_mapping_around_it() {
         "not counted as a user"
     );
     assert!(
-        gpu.mapped_memory(0, first + 2 * KIB_64, 16).is_none(),
+        gpu.mapped_memory(first + 2 * KIB_64, 16).is_none(),
         "past the mapping"
     );
     drop(placed);
@@ -279,7 +279,7 @@ fn memory_no_buffer_holds_is_read_through_the_open_mapping_around_it() {
     release(heap, 1);
     gpu.retire();
     assert!(
-        gpu.mapped_memory(0, beside, 64).is_none(),
+        gpu.mapped_memory(beside, 64).is_none(),
         "no buffer keeps the mapping open"
     );
     drop(owner);

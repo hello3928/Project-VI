@@ -121,7 +121,7 @@ fn mapped_address(
     bytes: u64,
 ) -> Option<u64> {
     let stamp = recording.stamp();
-    let (at, placed) = gpu.mapped_memory(stamp.epoch, address, bytes.max(1))?;
+    let (at, placed) = gpu.mapped_memory(address, bytes.max(1))?;
     if draw.keeps_mapping(placed.as_raw().addr()) {
         gpu.keep(stamp, placed);
     }

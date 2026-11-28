@@ -319,6 +319,20 @@ impl SectionHeaps {
         self.use_open(base, bytes)
     }
 
+    /// The open mapping that holds all of title memory `at..at + len`, not
+    /// counted as used: the caller's reference keeps its heap, and the
+    /// memory under it, until let go of. Unlike
+    /// [`SectionHeaps::use_existing`] it asks the system nothing (a lookup
+    /// of the open table alone), so a draw may make it.
+    #[must_use]
+    pub fn holding(&self, at: u64, len: u64) -> Option<Arc<SectionBuffer>> {
+        self.lock()
+            .iter()
+            .flatten()
+            .find(|o| o.buffer.offset_of(at, len).is_some())
+            .map(|o| Arc::clone(&o.buffer))
+    }
+
     /// The open mapping at `base`, `bytes` long, counted once more.
     fn use_open(&self, base: u64, bytes: u64) -> Option<Arc<SectionBuffer>> {
         use_in(&mut self.lock(), base, bytes)
