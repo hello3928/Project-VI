@@ -1292,3 +1292,75 @@ fn group_shared_memory_matches_the_console_on_the_gpu() {
         Options::default(),
     );
 }
+
+/// The mask `m` of the lanes with `3 < (a & 7)` is saved (s10), and EXEC
+/// narrowed to the others; a mask op on `m` (`s_and s12, s10, s10`) then
+/// tests whether some lane of the wave, running or not, is in it, and on
+/// that path `then` runs before v5 is set to 1 in the lanes EXEC holds.
+fn mask_test_outside_exec(wave64: bool, then: u32) -> Vec<u32> {
+    const V_CMP_LT_U32: u32 = 0xc1;
+    let (mov, and, andn2) = if wave64 {
+        (op::S_MOV_B64, op::S_AND_B64, op::S_ANDN2_B64)
+    } else {
+        (op::S_MOV_B32, 0x0e, 0x14)
+    };
+    let mut a = Asm::new();
+    a.w(asm::vop2(0x1b, 2, int(7), 2))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(0)))
+        .w(asm::sop1(mov, 6, EXEC))
+        .w(asm::vopc(V_CMP_LT_U32, int(3), 2))
+        .w(asm::sop1(mov, 10, VCC))
+        .w(asm::sop2(andn2, EXEC, EXEC, 10))
+        .w(asm::sop2(and, 12, 10, 10))
+        .branch(op::S_CBRANCH_SCC0, "skip")
+        .w(then)
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)))
+        .label("skip")
+        .w(asm::sop1(mov, EXEC, 6));
+    a.words()
+}
+
+#[test]
+fn a_mask_test_of_lanes_outside_exec_matches_the_console_where_its_path_drops_the_others() {
+    // The path sets EXEC to the mask's lanes first: the lanes running
+    // with their bit clear never run it, so each lane goes by its own bit.
+    let model: Model = |a, _, _, _| Some(u32::from(a & 7 > 3));
+    let ins = || [ints(121), ints(122), ints(123)];
+    for (name, wave, wave64) in [
+        ("mask test outside exec, wave32", WaveSize::Wave32, false),
+        (
+            "mask test outside exec, split wave64",
+            WaveSize::Wave64,
+            true,
+        ),
+    ] {
+        let mov = if wave64 { op::S_MOV_B64 } else { op::S_MOV_B32 };
+        let body = mask_test_outside_exec(wave64, asm::sop1(mov, EXEC, 10));
+        check(name, &body, wave, &ins(), model, Options::default());
+    }
+}
+
+#[test]
+fn a_mask_test_of_lanes_outside_exec_is_refused_where_its_path_keeps_the_others() {
+    // A vector op first runs in the lanes EXEC holds, whose own bit is
+    // clear: no host lane can know the wave's choice.
+    let nop = asm::vop1(op::V_MOV_B32, 7, int(0));
+    for (wave, wave64) in [(WaveSize::Wave32, false), (WaveSize::Wave64, true)] {
+        let p = compute(
+            lanes_program(&mask_test_outside_exec(wave64, nop)),
+            wave,
+            64,
+            0,
+        );
+        let r = translate(&p, Signatures::default(), &Options::default());
+        assert!(
+            matches!(
+                r,
+                Err(super::Refusal::Structure(
+                    crate::structure::StructureError::MaskTestOutside(_)
+                ))
+            ),
+            "{r:?}"
+        );
+    }
+}

@@ -12,7 +12,7 @@ use super::{
     lanes, loops,
 };
 use crate::cfg::{BlockId, Cfg};
-use crate::ir::{BranchOn, Ir, OpRef, Reg, Terminator, ValueId};
+use crate::ir::{BranchOn, Ir, OpClass, OpRef, Reg, Terminator, ValueId};
 use crate::isa::{Program, WaveSize};
 
 /// A lane mask by the values of its low and high dword (the low one twice
@@ -349,6 +349,26 @@ impl<'a> Analysis<'a> {
         let set = self.b.and(active, mask)?;
         let unset = self.b.not(mask)?;
         let clear = self.b.and(active, unset)?;
+        // A mask within the EXEC the branch reads (a compare under it)
+        // holds no lane that is not running. Any other may hold lanes
+        // outside EXEC, or of the wave's lanes elsewhere; a wave running
+        // here meets the uniform conditions of getting here.
+        let within = self.b.implies(mask, exec_bits)?;
+        let here = self.b.exists_lane(active)?;
+        let idle = self.b.not(active)?;
+        let idle = self.b.and(idle, here)?;
+        let outside = self.b.and(mask, idle)?;
+        if !within && outside != Bool::FALSE && clear != Bool::FALSE {
+            // Lanes not running here can hold the mask's lanes, so the
+            // wave can take the path of some lane set with lanes running
+            // whose own bit is clear. Each lane going by its own bit is
+            // exact only if that path drops those lanes from EXEC before
+            // anything runs in them.
+            if self.drops_first(block, any, clear)? {
+                return Ok((pick(self, mask)?, BranchKind::Lane));
+            }
+            return Err(StructureError::MaskTestOutside(block));
+        }
         let some_set = self.b.exists_lane(set)?;
         let some_clear = self.b.exists_lane(clear)?;
         if self.b.and(some_set, some_clear)? == Bool::FALSE {
@@ -356,6 +376,50 @@ impl<'a> Analysis<'a> {
         }
         let wave = self.b.atom(Atom::WaveAny(block))?;
         Ok((pick(self, wave)?, BranchKind::WaveAny { mask }))
+    }
+
+    /// Whether the successor of `block` the wave takes where some lane of
+    /// the tested mask is set (the branch's target if `any`, else its
+    /// fall-through) writes EXEC without the lanes `lanes` before
+    /// anything reads EXEC there: only scalar ops that do not read it come
+    /// first, and the write saves no copy of it.
+    fn drops_first(
+        &mut self,
+        block: BlockId,
+        any: bool,
+        lanes: Bool,
+    ) -> Result<bool, StructureError> {
+        let ir = self.ir;
+        let b = ir.block(block).ok_or(StructureError::Inconsistent)?;
+        let Terminator::Branch {
+            taken, not_taken, ..
+        } = b.terminator
+        else {
+            return Ok(false);
+        };
+        let path = if any { taken } else { not_taken };
+        let ops = &ir.block(path).ok_or(StructureError::Inconsistent)?.ops;
+        for op in ops {
+            let reads = ir.reads(op).iter().any(|u| u.reg.is_exec());
+            let Some(lo) = ir.write(op, Reg::EXEC_LO) else {
+                let scalar = matches!(op.class, OpClass::Scalar | OpClass::ScalarMemory);
+                if reads || !scalar {
+                    return Ok(false);
+                }
+                continue;
+            };
+            let saves = ir
+                .writes(op)
+                .iter()
+                .any(|w| !w.reg.is_exec() && w.reg != Reg::SCC);
+            if saves && reads {
+                return Ok(false);
+            }
+            let key = self.exec_key(lo, ir.write(op, Reg::EXEC_HI));
+            let bits = self.mask(key)?.bits;
+            return Ok(self.b.and(bits, lanes)? == Bool::FALSE);
+        }
+        Ok(false)
     }
 
     /// Checks each loop-mask hypothesis on its back edges; returns the

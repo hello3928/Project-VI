@@ -292,6 +292,11 @@ pub enum StructureError {
         /// What reads it.
         read: StaleRead,
     },
+    /// A branch on whether a mask has a lane set, where lanes not running
+    /// can hold its lanes, and the path the wave then takes keeps running
+    /// lanes whose own bit is clear in EXEC.
+    #[error("a mask test at block {0:?} counts lanes not running, and its path keeps others")]
+    MaskTestOutside(BlockId),
     /// The IR and its graph disagree; a bug.
     #[error("the IR does not match its graph")]
     Inconsistent,
