@@ -40,7 +40,9 @@ use crate::xbox::gpu::Gpu;
 use crate::xbox::object::{
     self, E_INVALIDARG, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table, This, guard,
 };
-use crate::xbox::{CONSOLE, descriptor_heap, dxgi, fence, frame, list, pipeline, queue, resource};
+use crate::xbox::{
+    CONSOLE, descriptor_heap, dxgi, fence, frame, indirect, list, pipeline, queue, resource,
+};
 
 /// What device creation returns when no host device can be made.
 const DXGI_ERROR_UNSUPPORTED: Hresult = i32::from_ne_bytes(0x887A_0004_u32.to_ne_bytes());
@@ -218,6 +220,14 @@ fn the_device() -> crate::Result<This> {
             return Ok(this);
         }
     }
+    // Host writes into title memory (file reads) mark the textures over
+    // them; a runner that installed its own observer keeps it.
+    if vi_hle::runtime()
+        .set_write_observer(crate::xbox::title_written)
+        .is_err()
+    {
+        tracing::debug!("a write observer is installed already; textures rely on hashes");
+    }
     let host = HostDevice::new(AdapterChoice::Hardware)?;
     let gpu = Gpu::new(&host)?;
     tracing::info!(adapter = host.adapter_name(), "D3D12.X device made");
@@ -386,6 +396,7 @@ static FUNCTIONS: Table = {
     f[29] = resource::create_placed as *const (); // 0xe8
     f[36] = fence::create as *const (); // 0x120
     f[37] = removed_reason as *const (); // 0x128
+    f[41] = indirect::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
     f[61] = descriptor_heap::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0

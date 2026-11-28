@@ -46,6 +46,7 @@ use crate::xbox::object::{
     Table, This, guard,
 };
 use crate::xbox::resources::{Home, ResourceKey, Shape};
+use crate::xbox::textures;
 
 /// Every interface a heap answers to.
 const HEAP_IIDS: [GUID; 4] = [
@@ -145,6 +146,11 @@ impl ResourceBody {
     pub(crate) fn key(&self) -> ResourceKey {
         self.key
     }
+
+    /// The device it belongs to.
+    pub(crate) fn device(&self) -> &DeviceRef {
+        &self.device
+    }
 }
 
 impl Drop for ResourceBody {
@@ -227,7 +233,8 @@ fn hand_out(device: This, made: Made, iid: *const GUID, out: *mut This) -> Hresu
         let home = gpu.make_buffer_home(made.address, made.footprint.size);
         (Shape::Buffer, home.map(Home::Buffer))
     } else {
-        (Shape::Texture, None)
+        let home = textures::make_home(gpu, &made.desc, made.address, &made.footprint);
+        (Shape::Texture, home.map(Home::Texture))
     };
     let added = gpu
         .resources()

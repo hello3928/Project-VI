@@ -26,7 +26,7 @@
 //! **No D3D12 under a lock.** Callers keep the cache behind a lock, so
 //! making a descriptor is split in two: [`DescriptorCache::begin_view`]
 //! finds the slot or claims one, the caller writes the descriptor with
-//! the lock released, and [`DescriptorCache::finish_view`] records it.
+//! the lock released, and [`DescriptorCache::finish`] records it.
 //! A claimed slot is on no list, so nothing else touches it in between.
 //! [`DescriptorCache::reference_view`] does all three, for callers that
 //! hold no lock.
@@ -286,6 +286,12 @@ impl DescriptorCache {
     #[must_use]
     pub fn counts(&self) -> SlotCounts {
         self.book.counts()
+    }
+
+    /// The resource the live slot `slot` views, if any.
+    #[must_use]
+    pub fn slot_resource(&self, slot: HostSlot) -> Option<ResourceId> {
+        self.book.resource_of(slot)
     }
 
     /// Fixed slots handed out, and how many there are.

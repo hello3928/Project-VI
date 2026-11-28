@@ -254,6 +254,12 @@ impl SlotBook {
         self.counts
     }
 
+    /// The resource live slot `slot` views, if any.
+    pub(crate) fn resource_of(&self, slot: HostSlot) -> Option<ResourceId> {
+        let s = self.slots.get(to_usize(slot.0))?;
+        (s.state == State::Live && s.resource != NONE).then_some(ResourceId(s.resource))
+    }
+
     /// Counts a reference whose words were no descriptor.
     pub(crate) fn note_decode_error(&mut self) {
         self.counts.decode_errors += 1;

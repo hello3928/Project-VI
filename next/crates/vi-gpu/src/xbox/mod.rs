@@ -43,22 +43,31 @@ pub(crate) mod formats;
 pub(crate) mod frame;
 pub(crate) mod gpu;
 pub(crate) mod hle;
+pub(crate) mod image_views;
+pub(crate) mod indirect;
 pub(crate) mod layout;
 pub(crate) mod list;
 pub(crate) mod list_commands;
+pub(crate) mod list_output;
 pub(crate) mod list_root;
 pub(crate) mod object;
 pub(crate) mod page_views;
 pub(crate) mod pipeline;
 pub(crate) mod pipeline_build;
 pub(crate) mod pipeline_state;
+pub(crate) mod present;
 pub(crate) mod queue;
 pub(crate) mod resource;
 pub(crate) mod resources;
+pub(crate) mod targets;
+#[cfg(test)]
+pub(crate) mod test_programs;
 #[cfg(test)]
 pub(crate) mod testing;
+pub(crate) mod textures;
 pub(crate) mod view_maker;
 pub(crate) mod views;
+
 pub use device::CHECKED_VERSION;
 pub use exports::{DLL, EXPORTS, ExportKind, GpuExport, lookup};
 pub use gpu::GpuDiagnostics;
@@ -122,6 +131,17 @@ pub(crate) fn translator() -> &'static dyn ShaderTranslator {
 #[must_use]
 pub fn diagnostics() -> Option<GpuDiagnostics> {
     device::live_device().map(|device| device.gpu().diagnostics())
+}
+
+/// `vi-hle`'s write observer (`vi_hle::WriteObserver`): the host is about
+/// to write `len` bytes of title memory at `address` for the title (a
+/// file read), so the textures over it are uploaded again at their next
+/// use. Installed when the device is made, unless one is installed
+/// already; a runner that installs its own calls this from it.
+pub fn title_written(address: usize, len: usize) {
+    if let Some(device) = device::live_device() {
+        device.gpu().note_title_write(address as u64, len as u64);
+    }
 }
 
 /// How many D3D12.X objects the title holds now; zero once it has

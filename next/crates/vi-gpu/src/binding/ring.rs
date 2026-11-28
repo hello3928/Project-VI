@@ -4,7 +4,7 @@
 //!
 //! One mapped buffer of [`RING_BYTES`] is split into blocks of
 //! [`BLOCK_BYTES`]. A recording takes a whole block when it needs room
-//! ([`UserDataRing::claim`]) and stamps it with its epoch; it fills the
+//! ([`UserDataRing::push`]) and stamps it with its epoch; it fills the
 //! block itself, 256 bytes a stage (a CBV's alignment), with no lock. A
 //! block is free again once the pool's retired epoch reaches its stamp:
 //! every list that read it has completed. When every block is held, a
@@ -74,7 +74,7 @@ impl UserDataRing {
 
     /// Writes `data` as one stage's user data for the recording of `epoch`
     /// at `cursor`, taking a block when it needs one; the GPU address to
-    /// bind, or `None` when every block is held.
+    /// bind.
     ///
     /// # Errors
     /// [`GpuError::Full`] when no block is free.

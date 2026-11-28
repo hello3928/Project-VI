@@ -21,12 +21,14 @@
 //! released resource, as it could on the console).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use vi_core::RateLimited;
 
 use crate::buffer::BufferHome;
 use crate::descriptor::ResourceId;
 use crate::error::{GpuError, Result};
+use crate::texture::HostTexture;
 
 /// The most title resources alive at once (the descriptor cache's
 /// resource index has the same size).
@@ -37,6 +39,10 @@ pub(crate) const MAX_GRAVES: usize = 16_384;
 
 /// The most overlapping resources an address lookup looks past.
 const OVERLAP_LOOKS: usize = 16;
+
+/// The most resources starting before a written range that a write's
+/// lookup looks at (a write is reported per file read, not per store).
+const MAX_OVERLAP_SCAN: usize = 4_096;
 
 /// What a resource is, as the table needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +58,8 @@ pub(crate) enum Shape {
 pub(crate) enum Home {
     /// A buffer's.
     Buffer(BufferHome),
+    /// A texture's.
+    Texture(Arc<HostTexture>),
 }
 
 /// A live resource's record.
@@ -207,7 +215,52 @@ impl Resources {
     pub(crate) fn buffer(&self, key: ResourceKey) -> Option<BufferHome> {
         match self.live(key)?.home.as_ref()? {
             Home::Buffer(home) => Some(home.clone()),
+            Home::Texture(_) => None,
         }
+    }
+
+    /// The host texture of live texture `key`.
+    pub(crate) fn texture(&self, key: ResourceKey) -> Option<Arc<HostTexture>> {
+        match self.live(key)?.home.as_ref()? {
+            Home::Texture(texture) => Some(Arc::clone(texture)),
+            Home::Buffer(_) => None,
+        }
+    }
+
+    /// The host texture of the live resource at index `id`, if it is a
+    /// texture (descriptor slots name resources by index alone).
+    pub(crate) fn texture_by_id(&self, id: ResourceId) -> Option<Arc<HostTexture>> {
+        let entry = self.entries.get(usize::try_from(id.0).ok()?)?;
+        match entry.home.as_ref().filter(|_| entry.live)? {
+            Home::Texture(texture) => Some(Arc::clone(texture)),
+            Home::Buffer(_) => None,
+        }
+    }
+
+    /// The host textures of live textures whose memory meets `at..at +
+    /// len`, at most `out.len()`; how many.
+    pub(crate) fn textures_over(
+        &self,
+        at: u64,
+        len: u64,
+        out: &mut [Option<Arc<HostTexture>>],
+    ) -> usize {
+        let end = at.saturating_add(len);
+        let mut count = 0;
+        let starts = self.by_address.range(..(end, 0)).rev();
+        for (&(_, index), &stop) in starts.take(MAX_OVERLAP_SCAN) {
+            if count == out.len() {
+                break;
+            }
+            if stop <= at {
+                continue;
+            }
+            if let Some(Home::Texture(t)) = self.entries[index as usize].home.as_ref() {
+                out[count] = Some(Arc::clone(t));
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Copies the title's bytes of live buffer `key` into its home, if it
@@ -216,6 +269,9 @@ impl Resources {
         let Some(Home::Buffer(home)) = self.live(key).and_then(|e| e.home.as_ref()) else {
             return 0;
         };
+        if home.is_zero_copy() {
+            return 0;
+        }
         // SAFETY: the entry is live, so its resource (and the title memory
         // it holds) is alive: a resource leaves the table before its
         // memory is freed, under this table's lock, which the caller holds.

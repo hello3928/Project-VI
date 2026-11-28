@@ -11,16 +11,23 @@
 //! - [`section`]: title memory opened as heaps, where title buffers live
 //!   with no copy; [`buffer`]: the seam that names a buffer's home, and
 //!   the copied home where a section cannot be opened.
-//! - [`shader`]: the translator seam pipelines are built through.
+//! - [`texture`]: host textures, detiled from title memory on the CPU and
+//!   again when it changes.
+//! - [`shader`]: the translator seam pipelines are built through, and
+//!   [`binding`]: the binding contract's GPU side (the interface a
+//!   translation declares, the fixed root signatures, user data, slot and
+//!   page tables).
+//! - `window`: the window frames are presented to.
 //! - [`xbox`]: the D3D12.X objects the title holds (`d3d12_xs.dll`):
-//!   device, fences, queues, allocators, lists, descriptor heaps in title
-//!   memory, heaps and resources, root signatures, pipelines; and its
+//!   device and its DXGI side, fences, queues and presents, allocators,
+//!   lists, descriptor heaps in title memory, heaps and resources, root
+//!   signatures, pipelines, command signatures, the frame clock; and its
 //!   export table.
 //!
-//! What this crate does not do yet: bind the title's root arguments and
-//! descriptor tables to translated programs, graphics host pipelines,
-//! host textures (detiling), render targets and clears, indirect
-//! execution, page mappings, or present.
+//! What this crate does not do yet: page mapping batches, mesh pipelines,
+//! overlay planes, queries, wait-on-memory and bottom-of-pipe writes,
+//! copies between textures, GPU detiling, and copying GPU writes of
+//! textures back to title memory.
 
 pub mod binding;
 pub mod breadcrumbs;
@@ -33,6 +40,8 @@ mod os;
 pub mod section;
 pub mod shader;
 pub mod submit;
+pub mod texture;
+mod window;
 pub mod xbox;
 
 pub use breadcrumbs::{CommandKind, ListProgress, Marker, ShaderHashes};

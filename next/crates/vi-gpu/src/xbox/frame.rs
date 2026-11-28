@@ -238,21 +238,21 @@ mod tests {
     #[test]
     fn waits_for_one_kind_take_one_tick_each_and_origins_count_frames() {
         let clock = FrameClock::default();
-        clock.set_interval(Duration::from_millis(5));
+        clock.set_interval(Duration::from_millis(50));
         let started = Instant::now();
-        let (came, token) = clock.wait(ORIGIN, Duration::from_millis(100), false);
+        let (came, token) = clock.wait(ORIGIN, Duration::from_millis(500), false);
         assert!(came);
         assert_eq!(token, Some(1));
-        let (came, token) = clock.wait(ORIGIN, Duration::from_millis(100), false);
+        let (came, token) = clock.wait(ORIGIN, Duration::from_millis(500), false);
         assert!(came && token == Some(2));
         assert!(
-            started.elapsed() >= Duration::from_millis(4),
+            started.elapsed() >= Duration::from_millis(45),
             "the second waited a tick"
         );
         let (came, token) = clock.wait(ORIGIN, Duration::ZERO, true);
         assert!(!came, "polled before the next tick");
         assert_eq!(token, Some(3), "a token even on time-out");
-        let (_, token) = clock.wait(2, Duration::from_millis(100), false);
+        let (_, token) = clock.wait(2, Duration::from_millis(500), false);
         assert_eq!(token, None, "a flip makes no token");
         assert_eq!(clock.frames(), 3);
     }

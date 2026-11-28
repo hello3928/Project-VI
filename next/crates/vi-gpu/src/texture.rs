@@ -1,0 +1,389 @@
+//! Host textures: the video-memory home of a title texture
+//! (`docs/architecture.md`, "The central decision"). The title's texture
+//! lives in its own memory in the console's tiled layout, which a PC GPU
+//! cannot sample, so it gets a host texture of the same shape, and its
+//! bytes are detiled into it on the CPU with `vi-formats` (a GPU compute
+//! detile replaces this later).
+//!
+//! **When it is detiled.** A texture is uploaded before a command uses it
+//! when its title memory may have changed since the last upload: it is
+//! made [`HostTexture::mark_changed`] (made so, by the write observer for
+//! host writes on the title's behalf such as file reads, and by the hash
+//! check). CPU stores the title makes itself reach nothing we can see, so
+//! a texture not known to have changed is hashed at most once a frame,
+//! within a per-frame byte budget ([`HostTexture::check`]); a texture the
+//! GPU wrote (a render target, a written view) is never compared, since
+//! its host copy is the newer one, until the title's memory is reported
+//! written again.
+//!
+//! **What it is not.** A texture in a swizzle mode `vi-formats` cannot
+//! address (the XOR modes, multisampled surfaces) is not uploaded: it
+//! holds zeros until the GPU writes it, logged once per texture. GPU
+//! writes are not copied back to title memory.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use vi_formats::{Layout, LinearPitch, Subresource, SurfaceDesc};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+
+use crate::error::{GpuError, Result};
+use crate::shader::shader_hash;
+
+/// The most subresources an upload covers.
+pub const MAX_SUBRESOURCES: usize = 256;
+
+/// The largest texture uploaded at once.
+pub const MAX_UPLOAD_BYTES: u64 = 256 << 20;
+
+/// A title texture's host home.
+#[derive(Debug)]
+pub struct HostTexture {
+    resource: ID3D12Resource,
+    desc: D3D12_RESOURCE_DESC,
+    title: u64,
+    bytes: u64,
+    layout: Option<Layout>,
+    /// The title's memory may differ from the host texture.
+    changed: AtomicBool,
+    /// The GPU wrote the host texture: it is the newer copy.
+    gpu_written: AtomicBool,
+    /// The hash of the title bytes at the last upload or check.
+    hash: AtomicU64,
+    /// The frame it was last hashed in.
+    checked: AtomicU64,
+    /// An upload was refused for its layout, logged.
+    refused: AtomicBool,
+}
+
+// SAFETY: a free-threaded COM object, plain data and atomics.
+unsafe impl Send for HostTexture {}
+// SAFETY: as above.
+unsafe impl Sync for HostTexture {}
+
+impl HostTexture {
+    /// A host texture described by `desc` (formats already the host's) for
+    /// the title texture of `bytes` at `title`, laid out as `surface` there.
+    ///
+    /// # Errors
+    /// [`GpuError::Call`] when D3D12 refuses the texture.
+    pub fn new(
+        device: &ID3D12Device,
+        desc: &D3D12_RESOURCE_DESC,
+        title: u64,
+        bytes: u64,
+        surface: Option<SurfaceDesc>,
+    ) -> Result<Self> {
+        let props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: a committed texture on a live device; every pointer
+        // outlives the call.
+        unsafe {
+            device.CreateCommittedResource(
+                &raw const props,
+                D3D12_HEAP_FLAG_NONE,
+                &raw const *desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &raw mut resource,
+            )
+        }
+        .map_err(|e| GpuError::call("CreateCommittedResource(texture)", &e))?;
+        let resource = resource.ok_or(GpuError::Call {
+            call: "CreateCommittedResource(texture)",
+            hresult: 0,
+        })?;
+        let layout = surface.and_then(|s| Layout::new(&s).ok());
+        Ok(Self {
+            resource,
+            desc: *desc,
+            title,
+            bytes,
+            layout,
+            changed: AtomicBool::new(true),
+            gpu_written: AtomicBool::new(false),
+            hash: AtomicU64::new(0),
+            checked: AtomicU64::new(0),
+            refused: AtomicBool::new(false),
+        })
+    }
+
+    /// The host texture.
+    #[must_use]
+    pub fn resource(&self) -> &ID3D12Resource {
+        &self.resource
+    }
+
+    /// Its description.
+    #[must_use]
+    pub fn desc(&self) -> &D3D12_RESOURCE_DESC {
+        &self.desc
+    }
+
+    /// The title memory it stands for: its address and size.
+    #[must_use]
+    pub fn title(&self) -> (u64, u64) {
+        (self.title, self.bytes)
+    }
+
+    /// The title wrote its memory (or may have): the next use uploads it.
+    pub fn mark_changed(&self) {
+        self.gpu_written.store(false, Ordering::Release);
+        self.changed.store(true, Ordering::Release);
+    }
+
+    /// The GPU wrote the host texture: title memory no longer says what it
+    /// holds.
+    pub fn mark_gpu_written(&self) {
+        self.gpu_written.store(true, Ordering::Release);
+        self.changed.store(false, Ordering::Release);
+    }
+
+    /// Whether the next use must upload it, hashing its title memory if it
+    /// was not hashed in `frame` and `budget` (bytes left to hash in the
+    /// frame, taken from) allows.
+    pub fn check(&self, frame: u64, budget: &AtomicU64) -> bool {
+        if self.gpu_written.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.changed.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.checked.swap(frame, Ordering::AcqRel) == frame {
+            return false;
+        }
+        let taken = budget.fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+            left.checked_sub(self.bytes)
+        });
+        if taken.is_err() {
+            return false;
+        }
+        let now = self.title_hash();
+        now != self.hash.load(Ordering::Acquire)
+    }
+
+    /// The hash of its title bytes.
+    fn title_hash(&self) -> u64 {
+        shader_hash(self.title_bytes())
+    }
+
+    /// Its title bytes.
+    fn title_bytes(&self) -> &[u8] {
+        let at: *const u8 =
+            core::ptr::with_exposed_provenance(usize::try_from(self.title).unwrap_or(0));
+        // SAFETY: the resource that owns this home keeps its title memory
+        // alive, and the home is used only while it is live; the bytes
+        // are read as plain data the title may be writing (a torn read
+        // shows as a change, uploaded again next time).
+        unsafe { core::slice::from_raw_parts(at, usize::try_from(self.bytes).unwrap_or(0)) }
+    }
+
+    /// Records the upload of its title bytes into `list`, the host
+    /// texture in the copy-destination state; the staging buffer, which
+    /// must live until the list has run. `None` when there is nothing to
+    /// upload (a layout `vi-formats` cannot address, logged once).
+    ///
+    /// # Errors
+    /// [`GpuError::Call`] when D3D12 refuses the staging buffer;
+    /// [`GpuError::OutOfRange`] past [`MAX_UPLOAD_BYTES`] or
+    /// [`MAX_SUBRESOURCES`].
+    pub fn upload(
+        &self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+    ) -> Result<Option<ID3D12Resource>> {
+        let Some(layout) = self.layout.as_ref().filter(|l| l.is_addressable()) else {
+            if !self.refused.swap(true, Ordering::Relaxed) {
+                tracing::debug!(
+                    title = self.title,
+                    "a texture in a layout not detiled on the CPU"
+                );
+            }
+            self.changed.store(false, Ordering::Release);
+            return Ok(None);
+        };
+        let mut footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); MAX_SUBRESOURCES];
+        let (count, total) = self.footprints(device, layout, &mut footprints)?;
+        let staging = staging_buffer(device, total)?;
+        let hash = self.title_hash();
+        fill(&staging, layout, self.title_bytes(), &footprints[..count])?;
+        for (index, footprint) in footprints[..count].iter().enumerate() {
+            copy(list, &self.resource, &staging, index, footprint);
+        }
+        self.hash.store(hash, Ordering::Release);
+        self.changed.store(false, Ordering::Release);
+        Ok(Some(staging))
+    }
+
+    /// D3D12's copyable footprints of every subresource; how many, and
+    /// their bytes together.
+    fn footprints(
+        &self,
+        device: &ID3D12Device,
+        layout: &Layout,
+        out: &mut [D3D12_PLACED_SUBRESOURCE_FOOTPRINT; MAX_SUBRESOURCES],
+    ) -> Result<(usize, u64)> {
+        let count = layout.desc().mips as usize * layout.copy_slices() as usize;
+        if count == 0 || count > MAX_SUBRESOURCES {
+            return Err(GpuError::OutOfRange {
+                what: "texture subresources",
+                value: count as u64,
+                bound: MAX_SUBRESOURCES as u64 + 1,
+            });
+        }
+        let mut total = 0u64;
+        // SAFETY: fills `count` footprints of a live device's description
+        // into `out`, which holds at least that many.
+        unsafe {
+            device.GetCopyableFootprints(
+                &raw const self.desc,
+                0,
+                u32::try_from(count).unwrap_or(0),
+                0,
+                Some(out.as_mut_ptr()),
+                None,
+                None,
+                Some(&raw mut total),
+            );
+        }
+        if total == 0 || total > MAX_UPLOAD_BYTES {
+            return Err(GpuError::OutOfRange {
+                what: "texture upload bytes",
+                value: total,
+                bound: MAX_UPLOAD_BYTES + 1,
+            });
+        }
+        Ok((count, total))
+    }
+}
+
+/// An upload buffer of `bytes`.
+fn staging_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource> {
+    let props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_UPLOAD,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: a committed upload buffer on a live device; pointers outlive
+    // the call.
+    unsafe {
+        device.CreateCommittedResource(
+            &raw const props,
+            D3D12_HEAP_FLAG_NONE,
+            &raw const desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+            &raw mut buffer,
+        )
+    }
+    .map_err(|e| GpuError::call("CreateCommittedResource(staging)", &e))?;
+    buffer.ok_or(GpuError::Call {
+        call: "CreateCommittedResource(staging)",
+        hresult: 0,
+    })
+}
+
+/// Detiles `tiled` into `staging`, subresource by subresource at
+/// `footprints` (D3D12 numbers them mip by mip within each slice).
+fn fill(
+    staging: &ID3D12Resource,
+    layout: &Layout,
+    tiled: &[u8],
+    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+) -> Result<()> {
+    let total = footprints.last().map_or(0, |f| {
+        f.Offset
+            + u64::from(f.Footprint.RowPitch)
+                * u64::from(f.Footprint.Height)
+                * u64::from(f.Footprint.Depth)
+    });
+    let len = usize::try_from(total).unwrap_or(0);
+    let mut mapped = core::ptr::null_mut();
+    let nothing_read = D3D12_RANGE { Begin: 0, End: 0 };
+    // SAFETY: maps a live upload buffer of at least `len` bytes.
+    unsafe { staging.Map(0, Some(&raw const nothing_read), Some(&raw mut mapped)) }
+        .map_err(|e| GpuError::call("Resource::Map(staging)", &e))?;
+    // SAFETY: the mapping holds the buffer's bytes, at least `len`, and
+    // nothing else reads or writes them until it is unmapped below.
+    let linear = unsafe { core::slice::from_raw_parts_mut(mapped.cast::<u8>(), len) };
+    let mips = layout.desc().mips.max(1);
+    let mut result = Ok(());
+    for (index, f) in footprints.iter().enumerate() {
+        let index = u32::try_from(index).unwrap_or(0);
+        let sub = Subresource {
+            mip: index % mips,
+            slice: index / mips,
+        };
+        let row = u64::from(f.Footprint.RowPitch);
+        let pitch = LinearPitch {
+            row,
+            depth: row * u64::from(f.Footprint.Height),
+        };
+        let start = usize::try_from(f.Offset).unwrap_or(usize::MAX).min(len);
+        if let Err(error) = layout.detile_subresource(tiled, sub, &mut linear[start..], pitch) {
+            tracing::debug!(?error, ?sub, "a subresource was not detiled");
+            result = Err(GpuError::OutOfRange {
+                what: "texture subresource",
+                value: u64::from(index),
+                bound: footprints.len() as u64,
+            });
+            break;
+        }
+    }
+    // SAFETY: unmaps the mapping made above; `linear` is not used after.
+    unsafe { staging.Unmap(0, None) };
+    result
+}
+
+/// Records the copy of subresource `index` from `staging` at `footprint`.
+fn copy(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    staging: &ID3D12Resource,
+    index: usize,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    let to = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: core::mem::ManuallyDrop::new(Some(texture.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: u32::try_from(index).unwrap_or(0),
+        },
+    };
+    let from = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: core::mem::ManuallyDrop::new(Some(staging.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: *footprint,
+        },
+    };
+    // SAFETY: a copy between a live upload buffer and a live texture in
+    // the copy-destination state, on an open list.
+    unsafe { list.CopyTextureRegion(&raw const to, 0, 0, 0, &raw const from, None) };
+    drop(core::mem::ManuallyDrop::into_inner(to.pResource));
+    drop(core::mem::ManuallyDrop::into_inner(from.pResource));
+}

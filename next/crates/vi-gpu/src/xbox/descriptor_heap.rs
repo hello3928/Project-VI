@@ -481,7 +481,6 @@ pub(crate) extern "system" fn create_dsv(
 }
 
 /// The target record at `handle`, if one is there.
-#[cfg(test)]
 pub(crate) fn target_record(handle: u64) -> Option<TargetRecord> {
     let at = usize::try_from(handle).ok().filter(|&a| a != 0)?;
     let from: *const TargetRecord = core::ptr::with_exposed_provenance(at);

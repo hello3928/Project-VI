@@ -9,11 +9,12 @@
 //! Locks are taken one at a time, never nested, and never held across a
 //! D3D12 call; the pool takes none.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use vi_core::RateLimited;
-use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12Device};
+use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12Device, ID3D12Resource};
 
 use crate::binding::RootSignatures;
 use crate::binding::page_table::PageTable;
@@ -27,12 +28,14 @@ use crate::device::HostDevice;
 use crate::error::Result;
 use crate::section::{SectionBuffer, SectionCounts, SectionHeaps};
 use crate::submit::{CommandPool, MAX_COMMAND_LISTS, PoolCounts, Recording};
+use crate::texture::HostTexture;
 use crate::xbox::fence_watch::FenceWatch;
 use crate::xbox::frame::FrameClock;
 use crate::xbox::page_views::PageViews;
 use crate::xbox::pipeline::Shaders;
 use crate::xbox::pipeline_build::Builder;
 use crate::xbox::resources::{Home, MAX_RESOURCES, ResourceKey, Resources};
+use crate::xbox::targets::TargetHeaps;
 
 /// Host view slots: well above what a frame references, and a sixteenth
 /// of NVIDIA's cap.
@@ -44,6 +47,12 @@ pub(crate) const PAGE_VIEW_SLOTS: u32 = 8_192;
 
 /// The most released host objects one submission lets go of.
 const BURY_BATCH: usize = 256;
+
+/// Title texture bytes hashed per frame to find CPU stores into textures.
+pub(crate) const HASH_BUDGET: u64 = 32 << 20;
+
+/// The most staging buffers waiting for the GPU.
+pub(crate) const MAX_KEPT: usize = 4_096;
 
 /// What the device's host state holds, for the diagnostics line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +93,13 @@ pub(crate) struct Gpu {
     ring: UserDataRing,
     pages: PageViews,
     frames: FrameClock,
+    targets: TargetHeaps,
+    /// Frames presented.
+    presents: AtomicU64,
+    /// Title texture bytes still to hash this frame.
+    hash_budget: AtomicU64,
+    /// Host objects lists in flight use, with the epoch of the last.
+    kept: Mutex<VecDeque<(u64, ID3D12Resource)>>,
     shaders: Mutex<Shaders>,
     builder: Builder,
     /// A list's commands were dropped: the pool was full.
@@ -135,6 +151,10 @@ impl Gpu {
             ring: UserDataRing::new(host.device())?,
             pages: PageViews::new(host.device())?,
             frames: FrameClock::default(),
+            targets: TargetHeaps::new(host.device())?,
+            presents: AtomicU64::new(0),
+            hash_budget: AtomicU64::new(HASH_BUDGET),
+            kept: Mutex::new(VecDeque::with_capacity(MAX_KEPT)),
             shaders: Mutex::new(Shaders::default()),
             pool_full: RateLimited::new(
                 "every host command list is recording or in flight; a title list's commands were dropped",
@@ -185,9 +205,71 @@ impl Gpu {
         self.pages.table()
     }
 
+    /// The rings of host target views.
+    pub(crate) fn targets(&self) -> &TargetHeaps {
+        &self.targets
+    }
+
     /// The frame clock.
     pub(crate) fn frames(&self) -> &FrameClock {
         &self.frames
+    }
+
+    /// Frames presented so far: the frame texture checks are counted in.
+    pub(crate) fn frame(&self) -> u64 {
+        self.presents.load(Ordering::Acquire)
+    }
+
+    /// The title texture bytes still to hash this frame.
+    pub(crate) fn hash_budget(&self) -> &AtomicU64 {
+        &self.hash_budget
+    }
+
+    /// A frame was presented: the hash budget starts again.
+    pub(crate) fn presented(&self) {
+        self.presents.fetch_add(1, Ordering::AcqRel);
+        self.hash_budget.store(HASH_BUDGET, Ordering::Release);
+    }
+
+    /// Keeps `object` until the pool's retired epoch reaches `epoch`: a
+    /// list of that epoch reads it. Past [`MAX_KEPT`] the oldest is let go
+    /// early (logged).
+    pub(crate) fn keep(&self, epoch: u64, object: ID3D12Resource) {
+        let early = {
+            let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+            let early = (kept.len() >= MAX_KEPT).then(|| kept.pop_front()).flatten();
+            kept.push_back((epoch, object));
+            early
+        };
+        if early.is_some() {
+            tracing::warn!("too many staging buffers wait for the GPU; the oldest was let go");
+        }
+        drop(early);
+    }
+
+    /// Lets go of what lists up to `retired` used, after the lock.
+    fn release_kept(&self, retired: u64) {
+        let mut done: [Option<ID3D12Resource>; BURY_BATCH] = [const { None }; BURY_BATCH];
+        {
+            let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+            for slot in &mut done {
+                if kept.front().is_none_or(|(e, _)| *e > retired) {
+                    break;
+                }
+                *slot = kept.pop_front().map(|(_, object)| object);
+            }
+        }
+        drop(done);
+    }
+
+    /// The host write of `len` bytes at title address `at` (a file read)
+    /// changes the textures over it: they are uploaded at their next use.
+    pub(crate) fn note_title_write(&self, at: u64, len: u64) {
+        let mut changed: [Option<Arc<HostTexture>>; 64] = [const { None }; 64];
+        self.resources().textures_over(at, len, &mut changed);
+        for texture in changed.iter().flatten() {
+            texture.mark_changed();
+        }
     }
 
     /// Counts `count` user-data dwords that read as 0 for want of their
@@ -298,6 +380,7 @@ impl Gpu {
             drop(tables);
         }
         self.pages.retire(self, retired);
+        self.release_kept(retired);
     }
 
     /// Counts a skipped draw or dispatch whose pipeline has `shaders`;

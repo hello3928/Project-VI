@@ -268,6 +268,17 @@ pub(crate) struct StreamDesc {
     stream: *const u8,
 }
 
+impl StreamDesc {
+    /// A description of `stream`, as a title passes it.
+    #[cfg(test)]
+    pub(crate) fn new(stream: &[u8]) -> Self {
+        Self {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        }
+    }
+}
+
 const GRAPHICS_STAGES: [Stage; 5] = [
     Stage::Vertex,
     Stage::Pixel,

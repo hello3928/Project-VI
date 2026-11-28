@@ -16,17 +16,19 @@
 //! it takes the resource table's lock only to look the address up.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SHADER_RESOURCE_VIEW_DESC,
-    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV,
-    D3D12_TEX2D_UAV, D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12Device, ID3D12Resource,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV, D3D12_TEX2D_UAV, D3D12_UAV_DIMENSION_TEXTURE2D,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12Device,
+    ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
 use crate::descriptor::host::{buffer_bytes, buffer_srv_desc, buffer_uav_desc};
-use crate::descriptor::{Access, BufferView, ConsoleView, ResourceId, ViewMaker};
+use crate::descriptor::{Access, BufferView, ConsoleView, ImageView, ResourceId, ViewMaker};
 use crate::error::Result;
 use crate::xbox::gpu::Gpu;
+use crate::xbox::image_views;
 
 /// Resolves console views against the device's resources.
 pub(crate) struct TitleViews<'a> {
@@ -87,6 +89,46 @@ impl<'a> TitleViews<'a> {
     }
 }
 
+impl TitleViews<'_> {
+    /// The host view of image view `view`, if a texture starts at its
+    /// address.
+    fn image(
+        &self,
+        device: &ID3D12Device,
+        view: &ImageView,
+        dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> Option<ResourceId> {
+        let (key, offset) = self.gpu.resources().at_address(view.base)?;
+        let texture = self.gpu.resources().texture(key).filter(|_| offset == 0)?;
+        match self.access {
+            Access::Read => {
+                let srv = image_views::srv(view, &texture);
+                // SAFETY: a view of a live host texture, in its shape, into
+                // a claimed slot of the cache's live heap.
+                unsafe {
+                    device.CreateShaderResourceView(texture.resource(), Some(&raw const srv), dest);
+                }
+            }
+            Access::Write => {
+                if texture.desc().Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+                    return None;
+                }
+                let uav = image_views::uav(view, &texture);
+                // SAFETY: as above, on a texture made to allow it.
+                unsafe {
+                    device.CreateUnorderedAccessView(
+                        texture.resource(),
+                        None::<&ID3D12Resource>,
+                        Some(&raw const uav),
+                        dest,
+                    );
+                }
+            }
+        }
+        Some(key.id)
+    }
+}
+
 /// A null 2D texture view at `dest`, of the kind `access` needs.
 pub(crate) fn null_view(device: &ID3D12Device, access: Access, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
     match access {
@@ -135,7 +177,8 @@ impl ViewMaker for TitleViews<'_> {
     ) -> Result<Option<ResourceId>> {
         let made = match view {
             ConsoleView::Buffer(b) => self.buffer(device, b, dest),
-            ConsoleView::Image(_) | ConsoleView::Null => None,
+            ConsoleView::Image(i) => self.image(device, i, dest),
+            ConsoleView::Null => None,
         };
         if made.is_none() {
             null_view(device, self.access, dest);

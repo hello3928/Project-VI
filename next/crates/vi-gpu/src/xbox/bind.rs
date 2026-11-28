@@ -21,7 +21,10 @@
 //! The host heaps are set once per recording, before the first root
 //! signature, as D3D12 requires.
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12GraphicsCommandList};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    ID3D12DescriptorHeap, ID3D12GraphicsCommandList,
+};
 
 use crate::binding::interface::{HostConstant, Interface, MAX_USER_DATA};
 use crate::binding::user_data::{Heaps, RootArgs, assemble};
@@ -36,6 +39,7 @@ use crate::xbox::descriptor_heap::{self, TitleHeap};
 use crate::xbox::gpu::Gpu;
 use crate::xbox::list_commands::DrawState;
 use crate::xbox::pipeline_build::Build;
+use crate::xbox::textures::TextureStates;
 use crate::xbox::view_maker::TitleViews;
 
 /// `b0`'s dwords, as D3D12 counts them.
@@ -107,7 +111,12 @@ pub(crate) fn bind(
         } else {
             &draw.graphics_args
         };
-        let data = program_data(gpu, recording.epoch(), interface, args, heaps)?;
+        let uses = Uses {
+            list,
+            epoch: recording.epoch(),
+            textures: &mut draw.textures,
+        };
+        let data = program_data(gpu, uses, interface, args, heaps)?;
         bind_user_data(gpu, recording, draw, set, interface, &data)?;
     }
     bind_tables(gpu, list, set, build, heaps)?;
@@ -153,15 +162,50 @@ fn set_root_signature(gpu: &Gpu, list: &ID3D12GraphicsCommandList, set: StageSet
     }
 }
 
+/// Where a draw's views are used: its list, the list's epoch and the
+/// states it put textures in.
+struct Uses<'a> {
+    list: &'a ID3D12GraphicsCommandList,
+    epoch: u64,
+    textures: &'a mut TextureStates,
+}
+
+impl Uses<'_> {
+    /// Moves the texture view `slot` shows, if it shows one, to the state
+    /// `access` needs.
+    fn texture(&mut self, gpu: &Gpu, slot: HostSlot, access: Access) {
+        let Some(id) = gpu.cache(CacheKind::Views).slot_resource(slot) else {
+            return;
+        };
+        let Some(texture) = gpu.resources().texture_by_id(id) else {
+            return;
+        };
+        let state = match access {
+            Access::Read => D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            Access::Write => {
+                texture.mark_gpu_written();
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+            }
+        };
+        let required = self
+            .textures
+            .require(gpu, self.list, self.epoch, &texture, state);
+        if let Err(error) = required {
+            gpu.note_unmade(&error);
+        }
+    }
+}
+
 /// `interface`'s user data, with every view and sampler it declares
-/// referenced for the recording of `epoch`.
+/// referenced for the recording of `uses`.
 fn program_data(
     gpu: &Gpu,
-    epoch: u64,
+    mut uses: Uses<'_>,
     interface: &Interface,
     args: &RootArgs,
     heaps: ListHeaps,
 ) -> core::result::Result<[u32; MAX_USER_DATA], Unbound> {
+    let epoch = uses.epoch;
     let (data, missed) = assemble(interface, args, heaps.spans());
     if missed.unset + missed.outside > 0 {
         gpu.note_unresolved(missed.unset + missed.outside);
@@ -175,8 +219,9 @@ fn program_data(
         } else {
             Access::Read
         };
-        if let Err(error) = reference_view(gpu, heap, index, access, epoch) {
-            gpu.note_unmade(&error);
+        match reference_view(gpu, heap, index, access, epoch) {
+            Ok(slot) => uses.texture(gpu, slot, access),
+            Err(error) => gpu.note_unmade(&error),
         }
     }
     for sampler in &interface.samplers {

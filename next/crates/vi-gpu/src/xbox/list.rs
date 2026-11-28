@@ -175,6 +175,7 @@ pub(crate) fn take_for_submission(this: This) -> Option<Recording> {
         return None;
     }
     let recording = state.recording.take()?;
+    state.draw.textures.restore(recording.list());
     let gpu = list(this).device.gpu();
     gpu.copy_in(state.draw.touched());
     if state.draw.untouched() > 0 {
@@ -387,6 +388,8 @@ static LIST_FUNCTIONS: Table = {
     f[139] = reset_x as *const (); // 0x458
     list_commands::fill(&mut f);
     crate::xbox::list_root::fill(&mut f);
+    crate::xbox::list_output::fill(&mut f);
+    crate::xbox::indirect::fill(&mut f);
     Table(f)
 };
 

@@ -10,14 +10,17 @@
 //! **What we do.** State the host takes as it is (topology, viewports,
 //! scissors, blend factor, stencil reference) goes straight to the host
 //! list. Root arguments are kept per bind point
-//! ([`crate::xbox::list_root`]). A draw or dispatch runs only when its
+//! ([`crate::xbox::list_root`]); inputs, targets and clears are
+//! [`crate::xbox::list_output`], indirect execution
+//! [`crate::xbox::indirect`]. A draw or dispatch runs only when its
 //! pipeline has a host pipeline ([`crate::xbox::pipeline::request`]) and
 //! its programs bind ([`crate::xbox::bind`]); otherwise it is skipped and
 //! counted, never waited for. A command that runs is recorded between
 //! breadcrumbs that carry its pipeline's shader hashes. Unordered access
-//! and aliasing barriers become host barriers on every resource; buffer
-//! transitions need none (title buffers stay in the common state and are
-//! promoted on use). A buffer copy copies between the buffers' host
+//! and aliasing barriers become host barriers on every resource; the
+//! title's transitions are not followed: buffers stay in the common state
+//! and are promoted on use, and textures are moved by the list's own
+//! state table (`crate::xbox::textures`). A buffer copy copies between the buffers' host
 //! homes; a buffer with a copied home is copied in from title memory when
 //! the list is submitted ([`DrawState::touch`]).
 
@@ -41,6 +44,7 @@ use crate::xbox::object::{Held, This, guard};
 use crate::xbox::pipeline;
 use crate::xbox::resource;
 use crate::xbox::resources::ResourceKey;
+use crate::xbox::textures::TextureStates;
 
 /// The most distinct resources one list uses before more are not copied
 /// in (logged).
@@ -61,6 +65,8 @@ pub(crate) struct DrawState {
     pub(crate) cursor: Cursor,
     /// Whether the host heaps are set on this recording.
     pub(crate) host_heaps_set: bool,
+    /// The states the list put textures in.
+    pub(crate) textures: TextureStates,
     /// The root signature set on this recording.
     pub(crate) bound_set: Option<StageSet>,
     /// The resources the list uses, each once.
@@ -74,6 +80,7 @@ impl DrawState {
     pub(crate) fn new() -> Self {
         Self {
             touched: Vec::with_capacity(MAX_TOUCHED),
+            textures: TextureStates::new(),
             ..Self::default()
         }
     }
@@ -88,6 +95,7 @@ impl DrawState {
         self.host_heaps_set = false;
         self.bound_set = None;
         self.touched.clear();
+        self.textures.clear();
         self.untouched = 0;
     }
 
@@ -211,7 +219,7 @@ extern "system" fn set_heaps(this: This, count: u32, heaps: *const This) {
 
 /// Runs a draw or dispatch of `kind` with `record` when the list's
 /// pipeline is ready; skips and counts it otherwise.
-fn run(
+pub(crate) fn run(
     this: This,
     kind: CommandKind,
     values: DrawValues,
@@ -255,7 +263,7 @@ fn run(
 }
 
 /// Counts a skipped draw or dispatch on the device of list `this`.
-fn skipped(this: This) {
+pub(crate) fn skipped(this: This) {
     // SAFETY: called from list methods with the live list the title passes.
     let list = unsafe { crate::xbox::list::body(this) };
     list.device().gpu().note_skipped(list_hashes(this));
