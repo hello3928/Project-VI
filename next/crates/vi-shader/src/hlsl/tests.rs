@@ -467,10 +467,15 @@ pub(super) fn mesh(body: &[u32], clip_cntl: u32) -> NativeProgram {
         ));
     }
     a.i(body).end();
+    mesh_of(a.words(), clip_cntl)
+}
+
+/// The mesh program `code`: 64 lanes, 64 vertices and triangles.
+fn mesh_of(code: Vec<u32>, clip_cntl: u32) -> NativeProgram {
     NativeProgram {
         stage: HwStage::Ms,
         wave: WaveSize::Wave64,
-        code: a.words(),
+        code,
         vgprs: 8,
         sgprs: None,
         lds_bytes: None,
@@ -485,6 +490,32 @@ pub(super) fn mesh(body: &[u32], clip_cntl: u32) -> NativeProgram {
             topology: 2,
         }),
     }
+}
+
+#[test]
+fn mesh_output_counts_dominate_the_exports_wherever_the_request_is_sent() {
+    // The allocation sent only by wave 0 (s3 bits 24-27, after a scalar
+    // branch), then pos0 and a primitive from every lane.
+    const S_SENDMSG: u32 = 0x10;
+    const S_BFE_U32: u32 = 0x27;
+    let mut a = Asm::new();
+    a.w(asm::sop2(S_BFE_U32, 8, 3, asm::LITERAL))
+        .w(0x18 | 4 << 16)
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(0)))
+        .branch(op::S_CBRANCH_SCC1, "exports")
+        .w(asm::sop1(op::S_MOV_B32, 124, asm::LITERAL))
+        .w(64 | 64 << 12)
+        .w(asm::sopp(S_SENDMSG, 9))
+        .label("exports");
+    for k in 1..=4 {
+        a.w(asm::vop1(op::V_MOV_B32, k, int(0)));
+    }
+    a.i(&exp(12, 0xF, 1)).i(&exp(20, 1, 1)).end();
+    let t = ok(&mesh_of(a.words(), 0), Options::default());
+    let counts = t.source.find("SetMeshOutputCounts(64u, 64u);");
+    let first_branch = t.source.find("[branch] if");
+    assert!(counts.is_some() && counts < first_branch, "{}", t.source);
+    compile(&t);
 }
 
 #[test]

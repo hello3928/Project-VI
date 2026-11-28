@@ -17,8 +17,10 @@
 //!   where the stage data puts them; `exp pos0` is `SV_Position`, `exp
 //!   param<n>` the `ATTR<row>` its output row names, raw dwords.
 //! - Mesh: v5 the group id times the group size, s3 the wave index in
-//!   bits 24-27; lane n exports vertex n and primitive n; `GS_ALLOC_REQ`
-//!   (`m0 = vertices | primitives << 12`) sets the output counts.
+//!   bits 24-27; lane n exports vertex n and primitive n. The output
+//!   counts are the program's maxima from the start, every primitive
+//!   degenerate and culled until exported, so the console's own request
+//!   (`GS_ALLOC_REQ`, `m0 = vertices | primitives << 12`) adds nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -749,11 +751,11 @@ fn prim_export(cx: &mut Cx<'_>, data: &str, out: &mut OpOut) {
     out.effects.push("}".into());
 }
 
-pub(super) fn message(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<OpOut, Refusal> {
+pub(super) fn message(cx: &mut Cx<'_>, _op: &Op, inst: &Instruction) -> Result<OpOut, Refusal> {
     let Fields::Sopp(s) = inst.fields else {
         return Ok(OpOut::default());
     };
-    let mut out = OpOut::default();
+    let out = OpOut::default();
     if inst.name() != "s_sendmsg" || s.imm & 0xF != GS_ALLOC_REQ {
         return Ok(out);
     }
@@ -762,21 +764,32 @@ pub(super) fn message(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<Op
             "an output allocation outside a mesh program",
         ));
     }
-    let m0 =
-        cx.p.ir
-            .read(op, Reg::M0)
-            .ok_or(Refusal::Inconsistent("GS_ALLOC_REQ without m0"))?;
-    let m0 = cx.val(m0)?;
-    let lim = cx.iface.mesh.unwrap_or(MeshLimits {
-        vertices: 0,
-        primitives: 0,
-        topology: 2,
-    });
-    out.pure.push(format!(
-        "SetMeshOutputCounts(min({m0} & 0xFFFu, {}u), min(({m0} >> 12) & 0xFFFu, {}u));",
-        lim.vertices, lim.primitives
-    ));
+    // The counts are set once at entry to the program's maxima, with every
+    // primitive degenerate and culled until the program exports it
+    // ([`mesh_prologue`]): what the console allocates below the maxima
+    // draws the same. The host's call must dominate every output write,
+    // which the console's request (sent from one lane, after a branch)
+    // need not.
     Ok(out)
+}
+
+/// The mesh program's first statements: `SetMeshOutputCounts` at its
+/// maxima, and every primitive degenerate (`(0, 0, 0)`) and culled.
+fn mesh_prologue(cx: &Cx<'_>, lines: &mut Vec<String>) {
+    let Some(m) = cx.iface.mesh else {
+        return;
+    };
+    let (v, p) = (m.vertices.max(1), m.primitives.max(1));
+    let threads = cx.iface.threads[0].max(1);
+    let zero = if m.topology == 1 {
+        "uint2(0u, 0u)"
+    } else {
+        "uint3(0u, 0u, 0u)"
+    };
+    lines.push(format!("SetMeshOutputCounts({v}u, {p}u);"));
+    lines.push(format!(
+        "for (uint k = vi_gi; k < {p}u; k += {threads}u) {{ vi_tris[k] = {zero}; vi_prims[k].cull = true; }}"
+    ));
 }
 
 pub(super) fn discard(cx: &mut Cx<'_>, lanes: Bool) -> Result<(), Refusal> {
@@ -946,6 +959,9 @@ fn vertex_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
 /// lane index.
 pub(super) fn entry_init(cx: &Cx<'_>) -> Vec<String> {
     let mut lines = Vec::new();
+    if cx.stage == Stage::Mesh {
+        mesh_prologue(cx, &mut lines);
+    }
     for (&t, &ty) in &cx.st.targets {
         lines.push(format!("vi_o{t} = ({})0;", type_of(ty)));
     }
