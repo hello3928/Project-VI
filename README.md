@@ -77,7 +77,7 @@ The title's own x86-64 code runs unchanged inside our process. Project VI suppli
 
 Project VI is being rewritten from scratch in [`next/`](next/), designed around what the current runtime taught us. The central change: the CPU and the GPU share **one copy** of the game's memory, so the shadow copies, change tracking and copy-back that cost the current runtime most of its frame time and gigabytes of memory are gone. Every line follows a strict [coding standard](next/docs/coding-standard.md) in the spirit of NASA/JPL's *Power of Ten*: no recursion, bounded loops, no allocation on hot paths, no leaks. See [next/docs/architecture.md](next/docs/architecture.md).
 
-*As of 2026-11-29, on an RTX 3060 (driver 616.92) and title 1.0.2.1. About 107,000 lines of Rust and 825 tests, all passing under `clippy -D warnings` with pedantic lints.*
+*As of 2026-11-29, on an RTX 3060 (driver 616.92) and title 1.0.2.1. About 107,000 lines of Rust and 834 tests, all passing under `clippy -D warnings` with pedantic lints.*
 
 ### Milestones
 
@@ -88,7 +88,7 @@ Project VI is being rewritten from scratch in [`next/`](next/), designed around 
 | M2 | Memory: one copy shared by CPU and GPU | ✅ | Works at full PCIe speed (25.9 GB/s in, 23.7 GB/s out), no leak across process exit; remaps never leave a gap another thread can fault in |
 | M3 | Boot: the title runs to its first window | ✅ | The title runs its frame loop and presents steadily at about 29 fps (3,298 frames over 113 s, no device removal), crash-free over 12 runs in a row |
 | M4 | Shaders: translate the title's programs | 🟡 | Decode 100 %, structuring 96.5 %, HLSL that DXC validates 70.0 % (below) |
-| M5 | First frames: menus at 30 fps | 🟡 | The title's first graphics pipelines build and draw, 3 draws a frame, then 21 after its first scene load (at 2 to 3.5 minutes), at 30 fps; four 6-minute runs in a row end with no crash and no exception, teardown included. Its first compute program dispatches every frame. Rectangle-list passes now cover the screen and the menu's draws read their vertex and index data. The presented frame was black because translated programs wrote positions and colours as converted integers rather than float bits; that is fixed, and what the frame shows now is still to be measured (`next/docs/textures.md`) |
+| M5 | First frames: menus at 30 fps | 🟡 | The title's first graphics pipelines build and draw, 3 draws a frame, then 21 after its first scene load, which now comes 8 to 12 s in (it took 2.5 to 3 minutes at 6 fps); the menus hold the title's 30 fps, frames 33.3 ms at the median and 33.6 ms at the 90th percentile, with 20 ms of each spent waiting for the frame clock (`PVI_FRAME_TIMING`, 3 runs); four 6-minute runs in a row end with no crash and no exception, teardown included. Its first compute program dispatches every frame. Rectangle-list passes now cover the screen and the menu's draws read their vertex and index data. The presented frame was black because translated programs wrote positions and colours as converted integers rather than float bits; that is fixed, and what the frame shows now is still to be measured (`next/docs/textures.md`) |
 | M6 | The world, measured against the current runtime | ❌ | |
 | M7 | Replace the current runtime | ❌ | |
 

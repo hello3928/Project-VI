@@ -58,7 +58,7 @@ With the second and third fixed and the first patched by hand, the passes cover 
 7. **View formats.** The view's own format is not used: an sRGB view of a UNORM texture samples without the sRGB decode, and a typeless reinterpretation is not made.
 8. **The GPU pass covers only memory a title buffer has opened** (placed textures beside buffers in a heap). Opening a heap for a texture alone is not done yet; committed textures are detiled on the CPU. It no longer leaks: title memory freed while a heap is open on it waits for the heap to close (`section.rs`, `SectionHeaps::free_when_closed`).
 9. **Page mappings.** The queue's `CopyPageMappingsBatchX` (slot 0xf8), which maps pages of the registered page pool (`xbox/page_pool.rs`) into the title's tiled heap, is not written: the title first calls it within seconds of boot (with one batch), to place streamed texture pages. A tiled texture there reads whatever the destination shows. It needs the physical page shown at a pool address, which `vi-memory` does not look up yet.
-10. **Per-upload allocations.** Each upload makes a committed buffer (staging or rows) and CPU-hashes the whole texture; both belong in a pool and a worker (coding standard rule 3, architecture "Threads").
+10. **Per-upload allocations.** Each upload makes a committed buffer (staging or rows) and CPU-hashes the whole texture; both belong in a pool and a worker (coding standard rule 3, architecture "Threads"). Measured (`PVI_FRAME_TIMING`): a staging or rows buffer costs 2.3 ms to make, and hashing about 5.5 ms per 30 MB on the recording thread. Since the first scene load comes 11 s in and a refused upload is not tried again, they cost frames only during loads; at the menus no texture is uploaded.
 
 ## Wrong
 
