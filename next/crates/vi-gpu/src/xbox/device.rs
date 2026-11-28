@@ -41,8 +41,8 @@ use crate::xbox::object::{
     self, E_INVALIDARG, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table, This, guard,
 };
 use crate::xbox::{
-    CONSOLE, descriptor_heap, dxgi, fence, frame, indirect, list, page_pool, pipeline, query,
-    queue, resource,
+    CONSOLE, descriptor_heap, dxgi, fence, frame, indirect, list, native_pipeline, page_pool,
+    pipeline, query, queue, resource,
 };
 
 /// What device creation returns when no host device can be made.
@@ -400,8 +400,10 @@ static FUNCTIONS: Table = {
     f[39] = query::create as *const (); // 0x138
     f[41] = indirect::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
+    f[57] = native_pipeline::create_graphics as *const (); // 0x1c8
     f[61] = descriptor_heap::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
+    f[67] = native_pipeline::create_compute as *const (); // 0x218
     f[70] = descriptor_heap::create_placed_srv as *const (); // 0x230
     f[71] = descriptor_heap::create_placed_uav as *const (); // 0x238
     f[73] = list::create_list_x as *const (); // 0x248

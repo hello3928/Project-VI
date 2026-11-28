@@ -228,7 +228,8 @@ fn a_ballot_across_halves_goes_through_group_shared_memory() {
     let t = ok(&p, Options::default());
     assert!(t.source.contains("vi_share("), "{}", t.source);
     compile(&t);
-    // Inside a lane branch not every thread reaches the exchange.
+    // Inside a lane branch not every thread reaches the exchange: the arm
+    // is closed around it, and opened again after.
     let mut a = Asm::new();
     a.w(asm::vopc(op::V_CMP_GT_F32, v(2), 4))
         .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 6, VCC))
@@ -237,8 +238,9 @@ fn a_ballot_across_halves_goes_through_group_shared_memory() {
         .label("end")
         .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 6));
     let branchy = compute(lanes_program(&a.words()), WaveSize::Wave64, 64, 0);
-    let r = translate(&branchy, Signatures::default(), &Options::default());
-    assert!(matches!(r, Err(Refusal::CrossHalf(_))), "{r:?}");
+    let t = ok(&branchy, Options::default());
+    assert!(t.source.contains("vi_share(vi_sv, vi_sg)"), "{}", t.source);
+    compile(&t);
     let approx = Options {
         approximate_halves: true,
         ..Options::default()
@@ -256,6 +258,69 @@ fn a_ballot_across_halves_goes_through_group_shared_memory() {
         &compute(lanes_program(&body), WaveSize::Wave64, 32, 0),
         Options::default(),
     ));
+}
+
+#[test]
+fn a_lane_read_in_a_lane_branch_needs_its_source_in_every_lane() {
+    // v_mov_b32 v9, v2 in the branch, then v_readlane_b32 s8, v9, 40: a
+    // lane outside the branch keeps an older v9, which the translation
+    // has no value for.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_GT_F32, v(2), 4))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 6, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::vop1(op::V_MOV_B32, 9, v(2)))
+        .i(&asm::vop3(op::V_READLANE_B32, 8, [v(9), int(40), 0]))
+        .w(asm::vop1(op::V_MOV_B32, 5, 8))
+        .label("end")
+        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 6));
+    let p = compute(lanes_program(&a.words()), WaveSize::Wave64, 64, 0);
+    let r = translate(&p, Signatures::default(), &Options::default());
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::CrossHalf(crate::structure::LaneOpKind::ReadLane))
+    );
+}
+
+#[test]
+fn an_exchange_in_a_loop_not_every_thread_runs_alike_is_refused() {
+    let body = [
+        asm::vopc(op::V_CMP_LT_F32, v(2), 3),
+        asm::vop1(op::V_MOV_B32, 5, VCC),
+    ];
+    // Inside a loop in the arm the arm cannot be closed.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_GT_F32, v(2), 4))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 6, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::sop1(op::S_MOV_B32, 8, int(0)))
+        .label("loop")
+        .i(&body)
+        .w(asm::sop2(op::S_ADD_U32, 8, 8, int(1)))
+        .w(asm::sopc(op::S_CMP_EQ_U32, 8, int(3)))
+        .branch(op::S_CBRANCH_SCC0, "loop")
+        .label("end")
+        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 6));
+    let looped = compute(lanes_program(&a.words()), WaveSize::Wave64, 64, 0);
+    let r = translate(&looped, Signatures::default(), &Options::default());
+    assert!(matches!(r, Err(Refusal::CrossHalf(_))), "{r:?}");
+    // A loop that runs as many times as the wave's first thread index
+    // says: the group's two waves iterate 0 and 64 times, so its barriers
+    // would not pair up.
+    let mut a = Asm::new();
+    a.w(asm::vop1(op::V_READFIRSTLANE_B32, 8, v(0)))
+        .w(asm::sop1(op::S_MOV_B32, 9, int(0)))
+        .label("loop")
+        .i(&body)
+        .w(asm::sop2(op::S_ADD_U32, 9, 9, int(1)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 9, 8))
+        .branch(op::S_CBRANCH_SCC1, "loop");
+    let waves = compute(lanes_program(&a.words()), WaveSize::Wave64, 128, 0);
+    let r = translate(&waves, Signatures::default(), &Options::default());
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::CrossHalf(crate::structure::LaneOpKind::Ballot))
+    );
 }
 
 #[test]
@@ -1163,5 +1228,83 @@ fn an_unset_vgpr_that_lanes_only_keep_reads_as_zero() {
         0,
     );
     let t = ok(&p, Options::default());
+    compile(&t);
+}
+
+/// A wave32 pixel program that discards where `0.5 < v0` within a
+/// branch some lanes take (`v0 > v1`), then exports MRT0; `tail` goes
+/// at the end of the branch, before EXEC is set again at the join.
+fn discard_in_a_branch(tail: &[u32]) -> NativeProgram {
+    const V_CMPX_LT_F32: u32 = 0x11;
+    const S_AND_B32: u32 = 0x0e;
+    const S_ANDN2_B32: u32 = 0x14;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 18, EXEC))
+        .w(asm::vopc(op::V_CMP_GT_F32, v(0), 1))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B32, 20, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "join")
+        .w(asm::sop1(op::S_MOV_B32, 22, EXEC))
+        .w(asm::vopc(V_CMPX_LT_F32, 240, 0))
+        .w(asm::sop2(S_ANDN2_B32, 18, 18, EXEC))
+        .branch(op::S_CBRANCH_SCC0, "kill")
+        .w(asm::sop2(S_AND_B32, EXEC, 22, 18))
+        .i(tail)
+        .label("join")
+        .w(asm::sop2(S_AND_B32, EXEC, 20, 18))
+        .w(asm::vop1(op::V_MOV_B32, 2, 242))
+        .w(asm::vop1(op::V_MOV_B32, 3, 242))
+        .w(asm::vop1(op::V_MOV_B32, 4, 242))
+        .w(asm::vop1(op::V_MOV_B32, 5, 242))
+        .i(&asm::exp_mrt0(2))
+        .end()
+        .label("kill")
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 18))
+        .end();
+    NativeProgram {
+        stage: HwStage::Ps,
+        wave: WaveSize::Wave32,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: Vec::new(),
+        resources: Vec::new(),
+        io: StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 2,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+    }
+}
+
+fn mrt0_pixel(p: &NativeProgram) -> Result<Translation, Refusal> {
+    let outputs = [signature("SV_Target", 0, 64, 3)];
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    translate(p, sigs, &Options::default())
+}
+
+#[test]
+fn a_discard_in_a_branch_some_lanes_skip_reads_no_wave_test() {
+    // The SCC of the live mask's update only decides the discard's exit,
+    // which no lane takes: no lane needs it as data.
+    let t = mrt0_pixel(&discard_in_a_branch(&[])).expect("translates");
+    assert!(t.source.contains("discard;"), "{}", t.source);
+    let body = t.source.split("void main").nth(1).unwrap_or_default();
+    assert!(!body.contains("WaveActiveAnyTrue"), "{}", t.source);
+    compile(&t);
+}
+
+#[test]
+fn a_mask_copied_only_into_an_exec_nothing_reads_needs_no_ballot() {
+    // s_wqm_b32 s4, s18; s_and_b32 exec, s22, s4: an EXEC the join sets
+    // again before any vector op runs, so the mask is never read.
+    let tail = [asm::sop1(0x09, 4, 18), asm::sop2(0x0e, EXEC, 22, 4)];
+    let t = mrt0_pixel(&discard_in_a_branch(&tail)).expect("translates");
+    let body = t.source.split("void main").nth(1).unwrap_or_default();
+    assert!(!body.contains("WaveActiveBallot"), "{}", t.source);
     compile(&t);
 }

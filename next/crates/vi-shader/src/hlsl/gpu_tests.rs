@@ -607,6 +607,77 @@ fn a_loop_with_two_exit_blocks_matches_the_console_on_the_gpu() {
     );
 }
 
+/// Lanes leave a loop when the iteration count reaches `a & 7`, with v5
+/// that count; the loop runs while some lane is still in it (its own
+/// mask, `s_andn2 lanes, lanes, exec` after EXEC is narrowed to the
+/// lanes that leave) and at most six times, after which the lanes left
+/// in it get 63. The wave test of the lanes in the loop, which are
+/// outside EXEC there, only decides the exit.
+fn find_first_loop(wave64: bool) -> Vec<u32> {
+    let (mov, and, andn2, saveexec) = if wave64 {
+        (
+            op::S_MOV_B64,
+            op::S_AND_B64,
+            op::S_ANDN2_B64,
+            op::S_AND_SAVEEXEC_B64,
+        )
+    } else {
+        (op::S_MOV_B32, 0x0e, 0x14, op::S_AND_SAVEEXEC_B32)
+    };
+    let mut a = Asm::new();
+    a.w(asm::vop2(0x1b, 2, int(7), 2))
+        .w(asm::sop1(mov, 6, EXEC))
+        .w(asm::sop1(mov, 8, EXEC))
+        .w(asm::sop1(op::S_MOV_B32, 12, int(0)))
+        .label("loop")
+        .w(asm::vop1(op::V_MOV_B32, 5, 12))
+        .w(asm::vopc(op::V_CMP_EQ_U32, 12, 2))
+        .w(asm::sop1(saveexec, 10, VCC))
+        .w(asm::sop2(andn2, 8, 8, EXEC))
+        .branch(op::S_CBRANCH_SCC0, "end")
+        .w(asm::sop2(and, EXEC, 10, 8))
+        .w(asm::sop2(op::S_ADD_U32, 12, 12, int(1)))
+        .w(asm::sopc(op::S_CMP_EQ_U32, 12, int(6)))
+        .branch(op::S_CBRANCH_SCC0, "loop")
+        .w(asm::vop1(op::V_MOV_B32, 5, int(63)))
+        .label("end")
+        .w(asm::sop1(mov, EXEC, 6));
+    a.words()
+}
+
+#[test]
+fn a_loop_its_lanes_leave_by_their_own_mask_matches_the_console_on_the_gpu() {
+    let model: Model = |a, _, _, _| Some(if a & 7 < 6 { a & 7 } else { 63 });
+    let ins = || [ints(101), ints(102), ints(103)];
+    check(
+        "loop mask, wave32",
+        &find_first_loop(false),
+        WaveSize::Wave32,
+        &ins(),
+        model,
+        Options::default(),
+    );
+    check(
+        "loop mask, split wave64",
+        &find_first_loop(true),
+        WaveSize::Wave64,
+        &ins(),
+        model,
+        Options::default(),
+    );
+    let wide = Options {
+        host_wave: HostWave::Lanes64,
+        ..Options::default()
+    };
+    let p = compute(
+        lanes_program(&find_first_loop(true)),
+        WaveSize::Wave64,
+        64,
+        0,
+    );
+    compile(&ok(&p, wide));
+}
+
 /// A vertex program exporting the position and parameters to output
 /// rows `rows` (params 0, 1, ...), all from v1-v4.
 fn exporting_vertex_program(rows: &[u8]) -> NativeProgram {
@@ -799,6 +870,113 @@ fn wave_values_across_the_halves_of_a_split_wave_match_the_console_on_the_gpu() 
     );
 }
 
+/// `body` in the lanes where `0.5 < a`, of a 64-lane wave.
+fn in_a_lane_branch(body: &[u32]) -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_LT_F32, 240, 2))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 6, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .i(body)
+        .label("end")
+        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 6));
+    a.words()
+}
+
+/// The lanes of `first..first + 32` where `0.5 < a` and `a < b`.
+fn branch_ballot(first: usize) -> u32 {
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    (0..32)
+        .filter(|&k| 0.5 < f(fa[first + k]) && f(fa[first + k]) < f(fb[first + k]))
+        .map(|k| 1u32 << k)
+        .sum()
+}
+
+#[test]
+fn wave_values_in_a_lane_branch_of_a_split_wave_match_the_console_on_the_gpu() {
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    let ins = || [fa.clone(), fb.clone(), ints(111)];
+    let low: Model = |a, _, c, _| Some(if 0.5 < f(a) { branch_ballot(0) } else { c });
+    let high: Model = |a, _, c, _| Some(if 0.5 < f(a) { branch_ballot(32) } else { c });
+    for (name, dword, model) in [
+        ("ballot low dword in a branch", VCC, low),
+        ("ballot high dword in a branch", VCC + 1, high),
+    ] {
+        let body = [
+            asm::vopc(op::V_CMP_LT_F32, v(2), 3),
+            asm::vop1(op::V_MOV_B32, 5, dword),
+        ];
+        check(
+            name,
+            &in_a_lane_branch(&body),
+            WaveSize::Wave64,
+            &ins(),
+            model,
+            Options::default(),
+        );
+    }
+    // A branch taken when some lane of the wave is lane 35 (in the branch,
+    // since its a is 1.0): the upper half decides it for the lower.
+    let mut test = Asm::new();
+    test.w(asm::vopc(op::V_CMP_EQ_U32, int(35), 0))
+        .w(asm::sop2(op::S_AND_B64, VCC, EXEC, VCC))
+        .branch(op::S_CBRANCH_VCCZ, "skip")
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)))
+        .label("skip");
+    let p = compute(
+        lanes_program(&in_a_lane_branch(&test.words())),
+        WaveSize::Wave64,
+        64,
+        0,
+    );
+    let t = ok(&p, Options::default());
+    assert!(t.source.contains("vi_share(vi_sv, vi_sg)"), "{}", t.source);
+    check(
+        "wave test in a branch",
+        &in_a_lane_branch(&test.words()),
+        WaveSize::Wave64,
+        &ins(),
+        |a, _, c, _| Some(if 0.5 < f(a) { 1 } else { c }),
+        Options::default(),
+    );
+}
+
+#[test]
+fn lane_reads_in_a_lane_branch_of_a_split_wave_match_the_console_on_the_gpu() {
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    let ins = || [fa.clone(), fb.clone(), ints(112)];
+    // v_readlane_b32 s8, v2, 40; v_mov_b32 v5, s8: lane 40's a, though
+    // lane 40 is outside the branch (its a is -3.0).
+    let mut read = Asm::new();
+    read.i(&asm::vop3(op::V_READLANE_B32, 8, [v(2), int(40), 0]))
+        .w(asm::vop1(op::V_MOV_B32, 5, 8));
+    let body = read.words();
+    check(
+        "lane read in a branch",
+        &in_a_lane_branch(&body),
+        WaveSize::Wave64,
+        &ins(),
+        |a, _, c, _| Some(if 0.5 < f(a) { floats()[40] } else { c }),
+        Options::default(),
+    );
+    // v_readfirstlane_b32 s8, v2; v_mov_b32 v5, s8: the a of the first
+    // lane in the branch, which may be in either half.
+    let body = [
+        asm::vop1(op::V_READFIRSTLANE_B32, 8, v(2)),
+        asm::vop1(op::V_MOV_B32, 5, 8),
+    ];
+    check(
+        "first lane in a branch",
+        &in_a_lane_branch(&body),
+        WaveSize::Wave64,
+        &ins(),
+        |a, _, c, _| {
+            let first = floats().into_iter().find(|&x| 0.5 < f(x));
+            if 0.5 < f(a) { first } else { Some(c) }
+        },
+        Options::default(),
+    );
+}
+
 /// The bit-length loop with a scalar counter (s8) read after the loop:
 /// the wave's count, its longest lane's.
 fn loop_counter() -> Vec<u32> {
@@ -884,6 +1062,38 @@ fn a_shared_block_reached_by_two_early_exits_matches_the_console_on_the_gpu() {
             WaveSize::Wave64,
             (&ins, &more),
             wave64,
+            Options::default(),
+        );
+    }
+}
+
+#[test]
+fn a_shared_block_in_a_lane_branch_of_a_split_wave_matches_the_console_on_the_gpu() {
+    // The shared block's exchange is under its flag, inside the lane
+    // branch: both are closed around it.
+    let body = in_a_lane_branch(&shared_tail_body(false));
+    let p = compute(lanes_program(&body), WaveSize::Wave64, 64, 0);
+    let t = ok(&p, Options::default());
+    assert!(t.source.contains("vi_share(vi_sv, vi_sg)"), "{}", t.source);
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    let ins = [fa, fb, ints(92)];
+    let cases: [(u32, u32, Model); 4] = [
+        (0, 0, |a, _, c, _| {
+            Some(if 0.5 < f(a) { branch_ballot(0) } else { c })
+        }),
+        (1, 1, |a, _, c, _| {
+            Some(if 0.5 < f(a) { branch_ballot(0) } else { c })
+        }),
+        (0, 1, |a, _, c, _| Some(if 0.5 < f(a) { 1 } else { c })),
+        (1, 0, |a, _, c, _| Some(if 0.5 < f(a) { 2 } else { c })),
+    ];
+    for (k1, k2, model) in cases {
+        check_with(
+            &format!("shared block in a lane branch, k {k1} {k2}"),
+            &body,
+            WaveSize::Wave64,
+            (&ins, &[(256, k1), (257, k2)]),
+            model,
             Options::default(),
         );
     }

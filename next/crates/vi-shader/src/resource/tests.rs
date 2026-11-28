@@ -188,3 +188,29 @@ fn values_joined_from_different_origins_are_joined() {
     assert!(matches!(r.origin(u.words[0]), Some(Origin::Joined { .. })));
     assert_eq!(u.source, Source::Mixed);
 }
+
+#[test]
+fn a_sampler_built_of_constant_ops_is_a_constant() {
+    // s_movk_i32 s16, 0x92; s_bfm_b32 s17, 2, 22; s_lshl_b32 s18, 3, 4;
+    // s_mov_b32 s19, 0: four words the code fixes, as compilers build an
+    // immediate sampler.
+    const S_MOVK_I32: u32 = 0x00;
+    const S_BFM_B32: u32 = 0x24;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20))
+        .w(asm::sopk(S_MOVK_I32, 16, 0x92))
+        .w(asm::sop2(S_BFM_B32, 17, int(2), int(22)))
+        .w(asm::sop2(op::S_LSHL_B32, 18, int(3), int(4)))
+        .w(asm::sop1(op::S_MOV_B32, 19, int(0)))
+        .i(&asm::mimg(op::IMAGE_SAMPLE, 0, 4, 8, 16))
+        .end();
+    let r = trace_asm(&a, &[param(RootKind::Table, 0, 1, 0)]);
+    let [_, sampler] = r.uses() else {
+        panic!("{:?}", r.uses())
+    };
+    assert_eq!(sampler.source, Source::Constant);
+    let words: Vec<_> = sampler.words.iter().map(|&w| r.origin(w)).collect();
+    let expected = [0x92, 3 << 22, 3 << 4, 0].map(|c| Some(Origin::Constant(c)));
+    assert_eq!(words, expected);
+}

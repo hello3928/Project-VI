@@ -26,7 +26,9 @@
 //! - `pipeline`: root signatures and pipeline states; `pipeline_state`:
 //!   a graphics pipeline's fixed-function state; `pipeline_build`: the
 //!   thread that makes host pipelines with the installed translator
-//!   ([`install_translator`]).
+//!   ([`install_translator`]); `native_pipeline`: pipelines of raw
+//!   programs (machine code with register blobs), `native_state` their
+//!   fixed-function state and `native_census` what becomes of them.
 //! - `gpu`: what the device's children share on the host; `counters`:
 //!   the ten-second line of what its pools hold;
 //!   `fixed_samplers`: the samplers programs' code fixes.
@@ -70,6 +72,9 @@ pub(crate) mod list_output;
 pub(crate) mod list_queries;
 pub(crate) mod list_root;
 pub(crate) mod list_upload;
+pub(crate) mod native_census;
+pub(crate) mod native_pipeline;
+pub(crate) mod native_state;
 pub(crate) mod object;
 pub(crate) mod page_mapping;
 pub(crate) mod page_pool;
@@ -114,6 +119,8 @@ pub(crate) struct Console {
     pub(crate) panicked: RateLimited,
     /// The shader translator, once installed.
     translator: OnceLock<Box<dyn ShaderTranslator>>,
+    /// What became of the raw pipelines the title made.
+    pub(crate) native: native_census::NativeCounts,
 }
 
 /// The crate's one process-wide value: the console has one graphics
@@ -125,6 +132,7 @@ pub(crate) static CONSOLE: Console = Console {
     reported: [const { [const { AtomicBool::new(false) }; TABLE_SLOTS] }; KINDS],
     panicked: RateLimited::new("a D3D12.X method panicked; the title got its failure value"),
     translator: OnceLock::new(),
+    native: native_census::NativeCounts::new(),
 };
 
 /// A translator was installed a second time.

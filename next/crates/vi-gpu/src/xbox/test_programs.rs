@@ -355,13 +355,17 @@ fn colour_interface() -> Interface {
     interface
 }
 
-/// Translates the containers above; refuses the rest.
+/// Translates the containers above, and raw program records with the
+/// HLSL translator; refuses the rest.
 struct TestTranslator {
     programs: Vec<(&'static [u8], Translated)>,
 }
 
 impl ShaderTranslator for TestTranslator {
     fn translate(&self, code: &ShaderCode<'_>) -> Result<Translated, Refusal> {
+        if vi_shader::container::raw::Record::is_record(code.bytes) {
+            return crate::HlslTranslator.translate(code);
+        }
         self.programs
             .iter()
             .find(|(bytes, _)| *bytes == code.bytes)

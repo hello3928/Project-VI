@@ -77,7 +77,7 @@ The title's own x86-64 code runs unchanged inside our process. Project VI suppli
 
 Project VI is being rewritten from scratch in [`next/`](next/), designed around what the current runtime taught us. The central change: the CPU and the GPU share **one copy** of the game's memory, so the shadow copies, change tracking and copy-back that cost the current runtime most of its frame time and gigabytes of memory are gone. Every line follows a strict [coding standard](next/docs/coding-standard.md) in the spirit of NASA/JPL's *Power of Ten*: no recursion, bounded loops, no allocation on hot paths, no leaks. See [next/docs/architecture.md](next/docs/architecture.md).
 
-*As of 2026-11-29, on an RTX 3060 (driver 616.92) and title 1.0.2.1. About 107,000 lines of Rust and 839 tests, all passing under `clippy -D warnings` with pedantic lints.*
+*As of 2026-11-29, on an RTX 3060 (driver 616.92) and title 1.0.2.1. About 107,000 lines of Rust and 860 tests, all passing under `clippy -D warnings` with pedantic lints.*
 
 ### Milestones
 
@@ -87,7 +87,7 @@ Project VI is being rewritten from scratch in [`next/`](next/), designed around 
 | M1 | Load: map the title, bind every import | ✅ | All 924 imports of the title and its DLLs bind |
 | M2 | Memory: one copy shared by CPU and GPU | ✅ | Works at full PCIe speed (25.9 GB/s in, 23.7 GB/s out), no leak across process exit; remaps never leave a gap another thread can fault in |
 | M3 | Boot: the title runs to its first window | ✅ | The title runs its frame loop and presents steadily at about 29 fps (3,298 frames over 113 s, no device removal), crash-free over 12 runs in a row |
-| M4 | Shaders: translate the title's programs | 🟡 | Decode 100 %, structuring 96.5 %, HLSL that DXC validates 70.0 % (below) |
+| M4 | Shaders: translate the title's programs | 🟡 | Decode 100 %, structuring 96.5 %, HLSL that DXC validates 81.4 % (below) |
 | M5 | First frames: menus at 30 fps | ✅ | The title's first menu screen shows after its first scene load, which now comes 8 to 12 s in (it took 2.5 to 3 minutes at 6 fps), and holds the title's 30 fps: frames 33.3 ms at the median and 33.6 ms at the 90th percentile, 20 ms of each spent waiting for the frame clock, 21 draws and a compute dispatch a frame (`PVI_FRAME_TIMING`, 3 runs). 6-minute runs end with no crash or exception, teardown included. What it took is in `next/docs/textures.md` ("Why the presented frame was black"); page mappings into the tiled heap are made in title memory |
 | M6 | The world, measured against the current runtime | ❌ | |
 | M7 | Replace the current runtime | ❌ | |
@@ -99,9 +99,9 @@ Project VI is being rewritten from scratch in [`next/`](next/), designed around 
 | Imports bound (`pvi-next run`) | 924 / 924 | `████████████████████` 100 % |
 | Shader programs decoded | 26,698 / 26,698 | `████████████████████` 100 % |
 | Shader programs structured | 25,762 / 26,698 | `███████████████████░` 96.5 % |
-| Shader programs translated to HLSL that DXC validates | 17,850 / 25,516 | `██████████████░░░░░░` 70.0 % |
+| Shader programs translated to HLSL that DXC validates | 20,773 / 25,516 | `████████████████░░░░` 81.4 % |
 
-The shader counts come from the user's own shader pack, over every program in it, and the full DXC pass (every translated program compiled and validated; 2 hours on 8 threads). Per stage: compute 451 of 1,529 (wave32) and 655 of 1,151 (wave64), mesh 6,522 of 8,291, pixel 285 of 1,121 (wave32) and 8,073 of 10,916 (wave64), vertex 1,864 of 2,118; one pixel program fails validation (a loop DXC finds no exit from). 724 mesh programs are refused for outputs over the validator's 32 KiB: every parameter row up to the highest is declared so that the pixel program links, and 600 of them would fit with the rows they write alone. The largest refusals left are wave tests of masks that hold lanes outside EXEC (3,106), wave tests across the two halves of a 64-lane wave (802) and the mesh output size (724).
+The shader counts come from the user's own shader pack, over every program in it: a full emission census, DXC over every program that newly emits (2,923, all validate) and over a sample of up to 600 per stage of the rest (all validate), on top of the earlier full DXC pass (2 hours on 8 threads). Per stage: compute 623 of 1,529 (wave32) and 826 of 1,151 (wave64), mesh 6,928 of 8,291, pixel 652 of 1,121 (wave32) and 9,877 of 10,916 (wave64), vertex 1,867 of 2,118; one pixel program fails validation (a loop DXC finds no exit from). 796 mesh programs are refused for outputs over the validator's 32 KiB: every parameter row up to the highest is declared so that the pixel program links. The largest refusals left are the mesh output size (796), masks merged with data (514), masks joined where lanes from different paths meet (468) and samplers built in code (463); wave tests across the two halves of a 64-lane wave are down to 124.
 
 ### Crates
 
@@ -186,12 +186,14 @@ The title caps itself at **30 fps**, so the target is **33.3 ms a frame**. Measu
 - [x] **PGO trained on game runs:** the profile is written before the title's process ends
 - [x] **Rewrite from scratch** in [`next/`](next/): architecture, coding standard, the workspace (M0); one memory shared by CPU and GPU, proven on the RTX 3060 (M2)
 - [x] **Rewrite: load and boot** (M1, M3): every import binds; the title boots crash-free and presents steadily
-- [ ] **Rewrite: shaders** (M4): structuring at 96.5 %, HLSL that DXC validates at 70.0 %, the remaining refusals next
+- [ ] **Rewrite: shaders** (M4): structuring at 96.5 %, HLSL that DXC validates at 81.4 %, the remaining refusals next
 
 ### Project VI: next
 
 - [x] **Rewrite: menus at 30 fps** (M5): the first menu screen renders and holds the title's 30 fps cap
 - [ ] **Rewrite: the world** measured against the current runtime (M6)
+- [x] **Raw pipelines:** the title's 28,139 pipelines of bare machine code with register blobs (device slots 0x1c8 and 0x218, 25,450 graphics and 2,689 compute, all refused before) are made, their programs translated like container ones and bound by the same contract (`next/docs/shader-abi.md`, "Raw programs"); none is drawn on the first menu screen. `PVI_NATIVE_CENSUS=1` builds them all at boot and counts the results: 1,754 of the 8,043 distinct compute, vertex and pixel programs translate and compile, and 1,303 pipelines are made
+- [ ] **Raw pipelines, the rest:** mesh programs (12,062 of the graphics pipelines), vertex programs that fetch their vertices through the console's vertex buffer table, and the translator's refusals of the others
 - [x] **Frame-rate setting** in `pvi-next`, for testing only: `PVI_FRAME_INTERVAL=60` (any rate from 10 to 1000) or `uncapped` replaces the title's 30 fps, since the frame clock it waits on is ours. The title's physics follow its frame rate, so anything but 30 runs the game faster or slower
 - [ ] **Exact cross-half compute on 32-lane GPUs:** the 345 programs that exchange across the halves, translated exactly instead of refused or approximated
 - [ ] **Video memory growth** over long sessions: find what grows and fix it

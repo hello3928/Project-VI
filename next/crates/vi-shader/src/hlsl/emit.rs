@@ -105,6 +105,15 @@ pub(super) struct Cx<'a> {
     pub desc_data: HashSet<OpRef>,
     /// Descriptor address variables (`d<n>`).
     pub addr_vars: Vec<u32>,
+    /// Ops with no effect whose results only dead ops read ([`find_dead`]).
+    pub dead: HashSet<OpRef>,
+    /// Branch conditions held in variables (`c<n>`, [`flow`]).
+    pub arm_vars: u32,
+    /// The flags of hoisted blocks, by block (`j<n>`, [`flow`]).
+    pub flag_vars: std::collections::BTreeSet<u32>,
+    /// Exchanges that close arms around them (`vi_sv`, `vi_sg`,
+    /// [`lanes`]).
+    pub split_shares: u32,
 }
 
 /// Steps [`Cx::constant_of`] may take.
@@ -151,6 +160,7 @@ pub(super) fn emit(parts: &Parts<'_>, bools: Bools) -> Result<Translation, Refus
     stage::prepare(&mut cx)?;
     memory::check_descriptor_values(&mut cx)?;
     bools::plan_atoms(&mut cx);
+    find_dead(&mut cx)?;
     stage::entry_values(&mut cx)?;
     flow::emit_body(&mut cx)?;
     cx.check_forms()?;
@@ -267,6 +277,10 @@ impl<'a> Cx<'a> {
             desc_loads: HashMap::new(),
             desc_data: HashSet::new(),
             addr_vars: Vec::new(),
+            dead: HashSet::new(),
+            arm_vars: 0,
+            flag_vars: std::collections::BTreeSet::new(),
+            split_shares: 0,
         };
         cx.find_readers();
         bools::more_masks(&mut cx)?;
@@ -510,9 +524,11 @@ impl<'a> Cx<'a> {
         self.readers.get(&v).map_or(&[], Vec::as_slice)
     }
 
-    /// Whether some op, phi or branch reads `v`.
+    /// Whether some op that is lowered, a phi or a branch reads `v`.
     pub fn is_read(&self, v: ValueId) -> bool {
-        !self.readers_of(v).is_empty()
+        self.readers_of(v)
+            .iter()
+            .any(|r| !matches!(r, Reader::Op(at) if self.dead.contains(at)))
     }
 
     /// The reach of the block being lowered.
@@ -594,6 +610,16 @@ impl<'a> Cx<'a> {
                 lines.push(format!("bool a{i} = false;"));
             }
         }
+        for i in 0..self.arm_vars {
+            lines.push(format!("bool c{i} = false;"));
+        }
+        for b in &self.flag_vars {
+            lines.push(format!("bool j{b} = false;"));
+        }
+        if self.split_shares > 0 {
+            lines.push("uint vi_sv = 0u;".into());
+            lines.push("bool vi_sg = false;".into());
+        }
         lines
     }
 
@@ -630,7 +656,7 @@ impl<'a> Cx<'a> {
 pub(super) fn emit_op(cx: &mut Cx<'_>, at: OpRef, guard: Option<Bool>) -> Result<(), Refusal> {
     let op = cx.op_at(at)?;
     let inst = cx.inst(op)?;
-    if is_dead(cx, op) {
+    if cx.dead.contains(&at) {
         return Ok(());
     }
     cx.cur = at;
@@ -681,18 +707,82 @@ pub(super) fn emit_op(cx: &mut Cx<'_>, at: OpRef, guard: Option<Bool>) -> Result
     Ok(())
 }
 
-/// An op with no effect whose results nothing reads.
-fn is_dead(cx: &Cx<'_>, op: &Op) -> bool {
+/// The ops with no effect whose results nothing reads but such ops: a
+/// mask copied into a register that only a dead EXEC write reads has no
+/// lowering to find. A result an atom names (a compare's lane, an
+/// `s_wqm`'s quads, a value a lane condition tests) keeps its op. A
+/// worklist from the ops nothing reads, back through what each reads;
+/// each op enters it at most once.
+fn find_dead(cx: &mut Cx<'_>) -> Result<(), Refusal> {
+    let named = atom_values(cx);
+    let ir = cx.p.ir;
+    let mut dead = HashSet::new();
+    let mut work: Vec<OpRef> = Vec::new();
+    for (b, block) in ir.blocks().iter().enumerate() {
+        for i in 0..block.ops.len() {
+            let at = OpRef {
+                block: BlockId(u32::try_from(b).map_err(|_| Refusal::TooLarge)?),
+                op: u32::try_from(i).map_err(|_| Refusal::TooLarge)?,
+            };
+            if unread(cx, &named, &dead, at) {
+                work.push(at);
+            }
+        }
+    }
+    let bound = work.len() + ir.values().len() + 1;
+    for _ in 0..bound {
+        let Some(at) = work.pop() else {
+            break;
+        };
+        if !dead.insert(at) {
+            continue;
+        }
+        let op = cx.op_at(at)?;
+        for u in ir.reads(op).iter().chain(ir.keeps(op)) {
+            if let Some(Def::Op(d)) = ir.value(u.value).map(|i| i.def)
+                && !dead.contains(&d)
+                && unread(cx, &named, &dead, d)
+            {
+                work.push(d);
+            }
+        }
+    }
+    cx.dead = dead;
+    Ok(())
+}
+
+/// Whether the op at `at` has no effect, no result an atom names, and no
+/// reader but the ops in `dead`.
+fn unread(cx: &Cx<'_>, named: &HashSet<ValueId>, dead: &HashSet<OpRef>, at: OpRef) -> bool {
+    let Ok(op) = cx.op_at(at) else {
+        return false;
+    };
     let pure = matches!(
         op.class,
         OpClass::Scalar | OpClass::Vector | OpClass::ScalarMemory
     );
-    pure && cx
-        .p
-        .ir
-        .writes(op)
+    pure && cx.p.ir.writes(op).iter().all(|w| {
+        !named.contains(&w.value)
+            && bools::capture_lane(cx, w.value, "").is_none()
+            && bools::helper_atom(cx, w.value).is_none()
+            && cx
+                .readers_of(w.value)
+                .iter()
+                .all(|r| matches!(r, Reader::Op(r) if dead.contains(r)))
+    })
+}
+
+/// The values the atoms of the lane conditions read as data.
+fn atom_values(cx: &Cx<'_>) -> HashSet<ValueId> {
+    cx.bools
+        .atoms()
         .iter()
-        .all(|w| !cx.is_read(w.value) && bools::capture_lane(cx, w.value, "").is_none())
+        .filter_map(|a| match *a {
+            Atom::Scc(v) | Atom::Zero(v) | Atom::Opaque(v) | Atom::Helper(v) => Some(v),
+            Atom::Equal { value, .. } => Some(value),
+            _ => None,
+        })
+        .collect()
 }
 
 fn write_effects(

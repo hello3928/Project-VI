@@ -65,6 +65,8 @@ enum Task {
     ReopenIf(String),
     /// A line that opens a block.
     Open(String),
+    /// An arm on a variable that opens a block ([`super::text::Arm`]).
+    OpenArm(super::text::Arm),
     PopLoop,
     /// The hoisted block is written next: arms no longer flag it.
     Unpend(BlockId),
@@ -151,8 +153,9 @@ fn run(cx: &mut Cx<'_>, w: &mut Walk, task: Task) -> Result<(), Refusal> {
         }
         Task::Close => cx.out.close("}"),
         Task::Reopen => cx.out.reopen("} else {"),
-        Task::ReopenIf(cond) => cx.out.reopen(&format!("}} else if ({cond}) {{")),
+        Task::ReopenIf(cond) => cx.out.reopen_other(&format!("}} else if ({cond}) {{")),
         Task::Open(line) => cx.out.open(&line),
+        Task::OpenArm(arm) => cx.out.open_arm("", arm),
         Task::PopLoop => {
             w.ctx.pop();
             Ok(())
@@ -432,7 +435,8 @@ fn hoist(
         return Ok(());
     };
     for &b in &blocks {
-        cx.out.line(&format!("bool j{} = false;", b.0))?;
+        cx.flag_vars.insert(b.0);
+        cx.out.line(&format!("j{} = false;", b.0))?;
         w.pending.push(Pending {
             block: b,
             stop: join,
@@ -447,7 +451,19 @@ fn hoist(
             fresh: false,
         });
         w.tasks.push(Task::Unpend(b));
-        w.tasks.push(Task::Open(format!("if (j{}) {{", b.0)));
+        // Every lane that reaches `b` passes the flag's test where `cur`'s
+        // arms end, and `cur` dominates `b`.
+        let outer =
+            cx.p.structured
+                .blocks()
+                .get(b.index())
+                .map_or(Bool::FALSE, |l| l.reach);
+        w.tasks.push(Task::OpenArm(super::text::Arm {
+            var: format!("j{}", b.0),
+            negated: false,
+            block: cur,
+            outer,
+        }));
     }
     Ok(())
 }
@@ -600,7 +616,30 @@ fn branch(
         fresh: false,
     });
     w.tasks.push(Task::Lines(then_copies));
-    cx.out.open(&format!("{attr}if ({cond}) {{"))
+    open_arms(cx, attr, &cond)
+}
+
+/// Opens a branch's first arm. Where wave-wide values of a split wave
+/// pass through group-shared memory, its condition goes to a variable of
+/// its own (`c<n>`), so the exchange can close the arm and open it again
+/// ([`super::lanes`]).
+fn open_arms(cx: &mut Cx<'_>, attr: &str, cond: &str) -> Result<(), Refusal> {
+    if !super::lanes::exchanges(cx) {
+        return cx.out.open(&format!("{attr}if ({cond}) {{"));
+    }
+    let var = format!("c{}", cx.arm_vars);
+    cx.arm_vars += 1;
+    cx.out.line(&format!("{var} = {cond};"))?;
+    let outer = cx.reach();
+    cx.out.open_arm(
+        attr,
+        super::text::Arm {
+            var,
+            negated: false,
+            block: cx.block,
+            outer,
+        },
+    )
 }
 
 /// The ops of `b`, then the wave-wide test its branch needs.

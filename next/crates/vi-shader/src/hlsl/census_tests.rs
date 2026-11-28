@@ -11,8 +11,17 @@
 //! `PVI_CENSUS_WORKERS` sets the threads (at most [`MAX_WORKERS`]), and
 //! `PVI_CENSUS_DUMP` names a folder outside the repository for a few
 //! failing sources, for debugging.
+//!
+//! To compile what a change makes emit: `PVI_CENSUS_EMITTED` names a file
+//! outside the repository that the run writes the ids of its emitting
+//! programs to (hashes of their code, one per line), and
+//! `PVI_CENSUS_KNOWN` such a file from an earlier run: its programs then
+//! emit without compiling, but for the first `PVI_CENSUS_KNOWN_SAMPLE`
+//! per stage (default [`KNOWN_SAMPLE`]), and the report counts the new
+//! ones apart.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,8 +39,13 @@ const WORKERS: usize = 12;
 const MAX_WORKERS: usize = 64;
 /// Failing sources written per kind when dumping.
 const DUMPS_PER_KIND: usize = 3;
+/// Known programs compiled per stage, unless `PVI_CENSUS_KNOWN_SAMPLE`
+/// says otherwise.
+const KNOWN_SAMPLE: usize = 600;
 
 struct Item {
+    /// A hash of the code, wave size, stage and VGPR count.
+    id: u64,
     program: NativeProgram,
     inputs: Vec<SignatureElement>,
     outputs: Vec<SignatureElement>,
@@ -56,6 +70,19 @@ struct Tally {
     validate_time: Duration,
     emit_time: Duration,
     dumped: BTreeMap<String, usize>,
+    /// Programs not in `PVI_CENSUS_KNOWN` that emit, and that validate.
+    new_emitted: BTreeMap<String, usize>,
+    new_validated: BTreeMap<String, usize>,
+    emitted_ids: Vec<u64>,
+}
+
+/// What the run does with one program that emits.
+#[derive(Clone, Copy)]
+struct Plan {
+    /// It is not in `PVI_CENSUS_KNOWN`.
+    new: bool,
+    /// It is compiled.
+    compile: bool,
 }
 
 fn stage_key(p: &NativeProgram) -> String {
@@ -76,8 +103,10 @@ fn gather(data: &[u8], limit: usize) -> Vec<Item> {
         for p in &c.programs {
             let mut h = DefaultHasher::new();
             (&p.code, p.wave == WaveSize::Wave64, p.stage, p.vgprs).hash(&mut h);
-            if out.len() < limit && seen.insert(h.finish()) {
+            let id = h.finish();
+            if out.len() < limit && seen.insert(id) {
                 out.push(Item {
+                    id,
                     program: p.clone(),
                     inputs: c.inputs.clone(),
                     outputs: c.outputs.clone(),
@@ -140,7 +169,7 @@ fn dump(tally: &mut Tally, key: &str, t: &Translation) {
     clippy::many_single_char_names,
     reason = "a test tally: t the translation, g the lock"
 )]
-fn run_one(dxc: &Dxc, item: &Item, options: Options, tally: &Mutex<Tally>) {
+fn run_one(dxc: &Dxc, (item, plan): (&Item, Plan), options: Options, tally: &Mutex<Tally>) {
     let key = stage_key(&item.program);
     let sigs = Signatures {
         inputs: &item.inputs,
@@ -171,8 +200,9 @@ fn run_one(dxc: &Dxc, item: &Item, options: Options, tally: &Mutex<Tally>) {
             return;
         }
     };
-    if emit_only() {
+    if emit_only() || !plan.compile {
         let mut g = lock();
+        note_new(&mut g, item.id, plan, &key);
         g.emit_time += emit_time;
         *g.total.entry(key.clone()).or_default() += 1;
         *g.emitted.entry(key).or_default() += 1;
@@ -188,10 +218,22 @@ fn run_one(dxc: &Dxc, item: &Item, options: Options, tally: &Mutex<Tally>) {
     let r = dxc.compile(&job);
     let elapsed = started.elapsed();
     let mut g = lock();
+    note_new(&mut g, item.id, plan, &key);
     g.emit_time += emit_time;
     *g.total.entry(key.clone()).or_default() += 1;
     *g.emitted.entry(key.clone()).or_default() += 1;
+    if plan.new && r.is_ok() {
+        *g.new_validated.entry(key.clone()).or_default() += 1;
+    }
     count_compile(&mut g, key, r, elapsed, &t);
+}
+
+/// Records that the program `id` emits, and whether it is new.
+fn note_new(g: &mut Tally, id: u64, plan: Plan, key: &str) {
+    g.emitted_ids.push(id);
+    if plan.new {
+        *g.new_emitted.entry(key.to_owned()).or_default() += 1;
+    }
 }
 
 /// `PVI_CENSUS_EMIT_ONLY=1`: translate without compiling.
@@ -354,6 +396,7 @@ fn the_users_shader_pack_translates_compiles_and_validates() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(WORKERS)
         .clamp(1, MAX_WORKERS);
+    let plans = plans(&items);
     let tally = Mutex::new(Tally::default());
     let next = AtomicUsize::new(0);
     let started = Instant::now();
@@ -362,15 +405,68 @@ fn the_users_shader_pack_translates_compiles_and_validates() {
             s.spawn(|| {
                 for _ in 0..items.len() {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(i) else { break };
-                    run_one(dxc, item, options, &tally);
+                    let (Some(item), Some(&plan)) = (items.get(i), plans.get(i)) else {
+                        break;
+                    };
+                    run_one(dxc, (item, plan), options, &tally);
                 }
             });
         }
     });
     let mut t = tally.into_inner().expect("no worker panicked");
     report(&mut t, started.elapsed(), items.len());
+    write_emitted(&mut t);
     assert!(!items.is_empty(), "no programs found");
+}
+
+/// Per item, whether `PVI_CENSUS_KNOWN` lists it, and whether it is
+/// compiled: every new one, and the first known ones of each stage.
+fn plans(items: &[Item]) -> Vec<Plan> {
+    let known: HashSet<u64> = std::env::var_os("PVI_CENSUS_KNOWN")
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .map(|s| {
+            s.lines()
+                .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let sample = std::env::var("PVI_CENSUS_KNOWN_SAMPLE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(KNOWN_SAMPLE);
+    let mut sampled: BTreeMap<String, usize> = BTreeMap::new();
+    items
+        .iter()
+        .map(|i| {
+            let new = !known.contains(&i.id);
+            let n = sampled.entry(stage_key(&i.program)).or_default();
+            let compile = new || {
+                *n += 1;
+                *n <= sample
+            };
+            Plan {
+                new: new && !known.is_empty(),
+                compile,
+            }
+        })
+        .collect()
+}
+
+/// The new programs per stage, and `PVI_CENSUS_EMITTED` written.
+fn write_emitted(t: &mut Tally) {
+    for (k, n) in &t.new_emitted {
+        let v = t.new_validated.get(k).copied().unwrap_or(0);
+        eprintln!("hlsl census: {k}: {n} new programs emit, {v} of them validate");
+    }
+    let Some(path) = std::env::var_os("PVI_CENSUS_EMITTED") else {
+        return;
+    };
+    t.emitted_ids.sort_unstable();
+    let mut text = String::new();
+    for i in &t.emitted_ids {
+        let _ = writeln!(text, "{i:016x}");
+    }
+    let _ = std::fs::write(path, text);
 }
 
 /// Debugging aid: `PVI_CENSUS_SHOW=<reason part>` writes the SSA text of
@@ -468,6 +564,7 @@ fn container_item(data: &[u8], want: &str) -> Option<Item> {
         }
         let c = ShaderContainer::parse(&bytes).ok()?;
         return c.programs.first().map(|p| Item {
+            id: 0,
             program: p.clone(),
             inputs: c.inputs.clone(),
             outputs: c.outputs.clone(),
@@ -552,6 +649,7 @@ fn find_item(data: &[u8], want: &str) -> Option<Item> {
                 .iter()
                 .find(|p| p.stage == crate::container::HwStage::Cs)?;
             Some(Item {
+                id: 0,
                 program: p.clone(),
                 inputs: c.inputs.clone(),
                 outputs: c.outputs.clone(),
