@@ -191,7 +191,7 @@ The title caps itself at **30 fps**, so the target is **33.3 ms a frame**. Measu
 ### Project VI: next
 
 - [ ] **Rewrite: menus at 30 fps** (M5), then the world measured against the current runtime (M6)
-- [ ] **Frame-rate setting:** `PVI_FRAME_INTERVAL` (30 fps by default; 60 or uncapped to try), since the frame clock the title waits on is ours
+- [x] **Frame-rate setting** in `pvi-next`: `PVI_FRAME_INTERVAL=60` (any rate from 10 to 1000) or `uncapped` replaces the title's 30 fps, since the frame clock it waits on is ours. Whether physics, animation and cutscenes hold at other rates is untested
 - [ ] **Exact cross-half compute on 32-lane GPUs:** the 345 programs that exchange across the halves, translated exactly instead of refused or approximated
 - [ ] **Video memory growth** over long sessions: find what grows and fix it
 - [ ] **Our own shader translation:** the 21 programs refused for other reasons (lane-mask joins of untracked masks, lane masks read as data, `v_permlanex16_b32`, a partial-channel image store, barycentrics read directly), and the 71 mesh programs over the 32 KB output limit

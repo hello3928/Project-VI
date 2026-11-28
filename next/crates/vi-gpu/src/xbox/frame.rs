@@ -24,13 +24,99 @@
 //! **Unknown.** Event offsets are ignored (every event is at the tick);
 //! statistics are not kept (none are returned). Every wait is bounded by
 //! [`MAX_FRAME_WAIT`], whatever time-out the title passes.
+//!
+//! **The frame-rate setting.** [`ENV_FRAME_INTERVAL`] replaces the interval
+//! the title asks for ([`pacing`]): a rate in frames per second, or
+//! `uncapped`, where every frame wait ends at once and presents do not wait
+//! for the vertical blank. The title was made for 30 fps; whether all of it
+//! (physics, animation, cutscenes) holds at other rates is not known.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::xbox::device;
 use crate::xbox::object::{E_UNEXPECTED, Hresult, S_FALSE, S_OK, This, guard};
+
+/// The environment variable that replaces the title's frame interval: a
+/// rate in frames per second ([`MIN_FPS`] to [`MAX_FPS`]), `uncapped` (or
+/// `0`), or unset for the title's own.
+pub const ENV_FRAME_INTERVAL: &str = "PVI_FRAME_INTERVAL";
+
+/// The lowest rate [`ENV_FRAME_INTERVAL`] takes.
+pub const MIN_FPS: u32 = 10;
+
+/// The highest rate [`ENV_FRAME_INTERVAL`] takes.
+pub const MAX_FPS: u32 = 1000;
+
+/// How fast frames come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pacing {
+    /// At the interval the title asks for (its 30 fps).
+    Title,
+    /// At this interval, whatever the title asks for.
+    Fixed(Duration),
+    /// As fast as the title and the GPU go: frame waits end at once and
+    /// presents do not wait for the vertical blank.
+    Uncapped,
+}
+
+impl Pacing {
+    /// The pacing an [`ENV_FRAME_INTERVAL`] value asks for; `None` for a
+    /// value that is not one.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.is_empty() || value.eq_ignore_ascii_case("title") {
+            return Some(Self::Title);
+        }
+        if value == "0" || value.eq_ignore_ascii_case("uncapped") {
+            return Some(Self::Uncapped);
+        }
+        let fps: u32 = value.parse().ok()?;
+        (MIN_FPS..=MAX_FPS)
+            .contains(&fps)
+            .then(|| Self::Fixed(Duration::from_nanos(1_000_000_000 / u64::from(fps))))
+    }
+
+    /// The interval frames come at when the title asks for `asked`.
+    #[must_use]
+    pub fn interval(self, asked: Duration) -> Duration {
+        match self {
+            Self::Title => asked,
+            Self::Fixed(interval) => interval,
+            Self::Uncapped => Duration::ZERO,
+        }
+    }
+
+    /// Whether presents wait for the vertical blank.
+    #[must_use]
+    pub fn vsync(self) -> bool {
+        !matches!(self, Self::Uncapped)
+    }
+}
+
+/// The pacing [`ENV_FRAME_INTERVAL`] sets for this process, read once; a
+/// value that is not one is the title's own, with a warning.
+pub fn pacing() -> Pacing {
+    static PACING: OnceLock<Pacing> = OnceLock::new();
+    *PACING.get_or_init(|| {
+        let Some(value) = std::env::var_os(ENV_FRAME_INTERVAL) else {
+            return Pacing::Title;
+        };
+        let value = value.to_string_lossy();
+        if let Some(pacing) = Pacing::parse(&value) {
+            tracing::info!(?pacing, "{ENV_FRAME_INTERVAL}: frame rate set");
+            return pacing;
+        }
+        tracing::warn!(
+            %value,
+            "{ENV_FRAME_INTERVAL}: not a rate from {MIN_FPS} to {MAX_FPS} or `uncapped`; the title's own is used"
+        );
+        Pacing::Title
+    })
+}
 
 /// The interval before the title sets one.
 const SIXTIETH: Duration = Duration::from_micros(16_667);
@@ -165,11 +251,12 @@ pub(crate) extern "system" fn set_interval(
     _flags: u32,
 ) -> Hresult {
     guard(E_UNEXPECTED, || {
-        let interval = match length {
+        let asked = match length {
             0 => SIXTIETH,
             us => Duration::from_micros(u64::from(us)),
         };
-        tracing::info!(?interval, "frame interval");
+        let interval = pacing().interval(asked);
+        tracing::info!(?asked, ?interval, "frame interval");
         // SAFETY: the title calls the method on the live device.
         unsafe { device::gpu_of(this) }
             .frames()
@@ -234,6 +321,58 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_frame_rate_setting_reads_rates_uncapped_and_the_titles_own() {
+        assert_eq!(Pacing::parse(""), Some(Pacing::Title));
+        assert_eq!(Pacing::parse(" title "), Some(Pacing::Title));
+        assert_eq!(Pacing::parse("uncapped"), Some(Pacing::Uncapped));
+        assert_eq!(Pacing::parse("UNCAPPED"), Some(Pacing::Uncapped));
+        assert_eq!(Pacing::parse("0"), Some(Pacing::Uncapped));
+        assert_eq!(
+            Pacing::parse("60"),
+            Some(Pacing::Fixed(Duration::from_nanos(16_666_666)))
+        );
+        assert_eq!(
+            Pacing::parse("30"),
+            Some(Pacing::Fixed(Duration::from_nanos(33_333_333)))
+        );
+        assert_eq!(
+            Pacing::parse("1000"),
+            Some(Pacing::Fixed(Duration::from_millis(1)))
+        );
+        for refused in ["9", "1001", "-60", "60fps", "6.5", "fast"] {
+            assert_eq!(Pacing::parse(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_pacing_decides_the_interval_and_vsync() {
+        let asked = Duration::from_micros(33_333);
+        assert_eq!(Pacing::Title.interval(asked), asked);
+        let sixty = Duration::from_nanos(16_666_666);
+        assert_eq!(Pacing::Fixed(sixty).interval(asked), sixty);
+        assert_eq!(Pacing::Uncapped.interval(asked), Duration::ZERO);
+        assert!(Pacing::Title.vsync() && Pacing::Fixed(sixty).vsync());
+        assert!(!Pacing::Uncapped.vsync());
+    }
+
+    #[test]
+    fn an_uncapped_clock_ends_every_wait_at_once() {
+        let clock = FrameClock::default();
+        clock.set_interval(Pacing::Uncapped.interval(Duration::from_micros(33_333)));
+        let started = Instant::now();
+        for frame in 1..=100 {
+            let (came, token) = clock.wait(ORIGIN, Duration::from_millis(500), false);
+            assert!(came);
+            assert_eq!(token, Some(frame));
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 
     #[test]
     fn waits_for_one_kind_take_one_tick_each_and_origins_count_frames() {
