@@ -277,6 +277,45 @@ fn mapping_pages_replaces_what_the_range_showed() {
 }
 
 #[test]
+fn a_decommit_unmaps_only_the_whole_pages_in_its_range() {
+    let (mut memory, _arenas) = memory();
+    let at = memory
+        .allocate(4 * PAGE_SIZE, 0, Placement::Anywhere, 0)
+        .unwrap();
+    for (index, marker) in (0..4).zip(10_u8..) {
+        memory.write(page(at, index), &[marker]).unwrap();
+    }
+    // From 4 KiB into page 0 to 4 KiB into page 3: pages 1 and 2 go, the
+    // partial pages at both ends stay.
+    let from = TitleAddress::new(at.get() + 0x1000);
+    memory.decommit(from, 3 * PAGE_SIZE).unwrap();
+    assert!(memory.lookup(page(at, 1)).is_none());
+    assert!(memory.lookup(page(at, 2)).is_none());
+    assert_eq!(
+        (byte_at(&memory, at), byte_at(&memory, page(at, 3))),
+        (10, 13)
+    );
+    // Less than a page, inside one: nothing goes.
+    memory
+        .decommit(TitleAddress::new(at.get() + 0x2000), 0x1000)
+        .unwrap();
+    assert_eq!(byte_at(&memory, at), 10);
+    // Size 0 runs to the reservation's end, from the next whole page on.
+    memory
+        .decommit(TitleAddress::new(page(at, 3).get() + 8), 0)
+        .unwrap();
+    assert_eq!(byte_at(&memory, page(at, 3)), 13, "page 3 is only in part");
+    memory.decommit(page(at, 3), 0).unwrap();
+    assert!(memory.lookup(page(at, 3)).is_none());
+    assert!(matches!(
+        memory.decommit(page(at, 3), 2 * PAGE_SIZE),
+        Err(MemoryError::NotReserved { .. })
+    ));
+    memory.release(at).unwrap();
+    assert_empty(&memory);
+}
+
+#[test]
 fn committing_part_of_a_reservation_then_all_keeps_what_was_there() {
     let (mut memory, _arenas) = memory();
     let at = reserve(&mut memory, 4);

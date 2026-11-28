@@ -360,6 +360,47 @@ impl ConsoleMemory {
         arena.unmap(sections, at, len)
     }
 
+    /// Decommits `[at, at + len)`, any bytes inside one reservation (`len`
+    /// 0: from `at` to the reservation's end): unmaps the whole pages in
+    /// it, as [`ConsoleMemory::unmap`] does.
+    ///
+    /// A page the range covers only in part stays committed. Windows
+    /// decommits every page a range touches, but a page here is 64 KiB
+    /// while the title counts in 4 KiB, so the rest of a page at either
+    /// end may hold what the title still uses; whether the console would
+    /// drop it is not known, and keeping it is the safe choice (logged at
+    /// debug).
+    ///
+    /// # Errors
+    /// [`MemoryError::NotReserved`] when the range is not inside one
+    /// reservation; [`MemoryError::Os`] when the system refuses.
+    pub fn decommit(&mut self, at: TitleAddress, len: u64) -> Result<()> {
+        let not_reserved = MemoryError::NotReserved { at, len };
+        let reservation = self.reservation(at).ok_or(not_reserved.clone())?;
+        let reservation_end = reservation.at.get() + reservation.len;
+        let end = match len {
+            0 => reservation_end,
+            _ => at.get().checked_add(len).ok_or(not_reserved.clone())?,
+        };
+        if end > reservation_end {
+            return Err(not_reserved);
+        }
+        let first = at.get().next_multiple_of(PAGE_SIZE);
+        let last = end / PAGE_SIZE * PAGE_SIZE;
+        if first != at.get() || last != end {
+            tracing::debug!(
+                %at,
+                len,
+                whole_pages = last.saturating_sub(first) / PAGE_SIZE,
+                "a decommit covers part of a 64 KiB page; that page stays committed"
+            );
+        }
+        if last <= first {
+            return Ok(());
+        }
+        self.unmap(TitleAddress::new(first), last - first)
+    }
+
     /// Gives the title `out.len()` physical pages of new committed
     /// sections and writes their numbers to `out`; all or nothing.
     ///
