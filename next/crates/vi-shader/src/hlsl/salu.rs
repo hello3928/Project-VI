@@ -6,11 +6,11 @@
 //! reads it as data (a wave test).
 
 use super::Refusal;
-use super::emit::{Cx, OpOut};
+use super::emit::{Cx, OpOut, Reader};
 use super::text::hex;
-use crate::ir::{Op, OpRef, Reg};
+use crate::ir::{Op, OpRef, Reg, ValueId};
 use crate::isa::{Fields, Instruction, Operand};
-use crate::structure::LaneOpKind;
+use crate::structure::{Atom, LaneOpKind};
 
 /// How an op sets SCC from its result `r` and sources.
 #[derive(Clone, Copy)]
@@ -524,6 +524,18 @@ fn wqm_quads(cx: &mut Cx<'_>, op: &Op, out: &mut OpOut) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Whether the SCC `v` of a mask operation is read as data: by an op or
+/// a phi, or by a branch that decides on it as a value ([`Atom::Scc`]). A
+/// branch on a mask test decides on the structuring stage's condition
+/// (the lane's own bit, a wave-wide test of its own, or, for a discard,
+/// nothing), which reads no SCC.
+fn read_as_data(cx: &Cx<'_>, v: ValueId) -> bool {
+    cx.readers_of(v)
+        .iter()
+        .any(|r| !matches!(r, Reader::Branch(_)))
+        || cx.atom_index.contains_key(&Atom::Scc(v))
+}
+
 /// A mask operation on derived masks: no data, only a wave test of its
 /// result where SCC is read, and the quads of an `s_wqm`.
 fn mask_op(cx: &mut Cx<'_>, at: OpRef, op: &Op) -> Result<Option<OpOut>, Refusal> {
@@ -568,8 +580,22 @@ fn mask_op(cx: &mut Cx<'_>, at: OpRef, op: &Op) -> Result<Option<OpOut>, Refusal
             }
         }
     }
-    let Some(scc) = cx.p.ir.write(op, Reg::SCC).filter(|&v| cx.is_read(v)) else {
-        return Ok(Some(out));
+    wave_test(cx, at, op, &mask_writes, &mut out)?;
+    Ok(Some(out))
+}
+
+/// The SCC of a mask operation, where it is read as data: whether some
+/// lane of its result (EXEC where it writes EXEC) is set.
+fn wave_test(
+    cx: &mut Cx<'_>,
+    at: OpRef,
+    op: &Op,
+    mask_writes: &[crate::ir::Use],
+    out: &mut OpOut,
+) -> Result<(), Refusal> {
+    let scc = cx.p.ir.write(op, Reg::SCC);
+    let Some(scc) = scc.filter(|&v| read_as_data(cx, v)) else {
+        return Ok(());
     };
     let result = mask_writes
         .iter()
@@ -584,5 +610,5 @@ fn mask_op(cx: &mut Cx<'_>, at: OpRef, op: &Op) -> Result<Option<OpOut>, Refusal
         .ok_or(Refusal::Inconsistent("a mask"))?;
     let any = super::lanes::wave_any(cx, at, bits, LaneOpKind::WaveTest)?;
     out.def(scc, format!("({any} ? 1u : 0u)"));
-    Ok(Some(out))
+    Ok(())
 }

@@ -607,6 +607,77 @@ fn a_loop_with_two_exit_blocks_matches_the_console_on_the_gpu() {
     );
 }
 
+/// Lanes leave a loop when the iteration count reaches `a & 7`, with v5
+/// that count; the loop runs while some lane is still in it (its own
+/// mask, `s_andn2 lanes, lanes, exec` after EXEC is narrowed to the
+/// lanes that leave) and at most six times, after which the lanes left
+/// in it get 63. The wave test of the lanes in the loop, which are
+/// outside EXEC there, only decides the exit.
+fn find_first_loop(wave64: bool) -> Vec<u32> {
+    let (mov, and, andn2, saveexec) = if wave64 {
+        (
+            op::S_MOV_B64,
+            op::S_AND_B64,
+            op::S_ANDN2_B64,
+            op::S_AND_SAVEEXEC_B64,
+        )
+    } else {
+        (op::S_MOV_B32, 0x0e, 0x14, op::S_AND_SAVEEXEC_B32)
+    };
+    let mut a = Asm::new();
+    a.w(asm::vop2(0x1b, 2, int(7), 2))
+        .w(asm::sop1(mov, 6, EXEC))
+        .w(asm::sop1(mov, 8, EXEC))
+        .w(asm::sop1(op::S_MOV_B32, 12, int(0)))
+        .label("loop")
+        .w(asm::vop1(op::V_MOV_B32, 5, 12))
+        .w(asm::vopc(op::V_CMP_EQ_U32, 12, 2))
+        .w(asm::sop1(saveexec, 10, VCC))
+        .w(asm::sop2(andn2, 8, 8, EXEC))
+        .branch(op::S_CBRANCH_SCC0, "end")
+        .w(asm::sop2(and, EXEC, 10, 8))
+        .w(asm::sop2(op::S_ADD_U32, 12, 12, int(1)))
+        .w(asm::sopc(op::S_CMP_EQ_U32, 12, int(6)))
+        .branch(op::S_CBRANCH_SCC0, "loop")
+        .w(asm::vop1(op::V_MOV_B32, 5, int(63)))
+        .label("end")
+        .w(asm::sop1(mov, EXEC, 6));
+    a.words()
+}
+
+#[test]
+fn a_loop_its_lanes_leave_by_their_own_mask_matches_the_console_on_the_gpu() {
+    let model: Model = |a, _, _, _| Some(if a & 7 < 6 { a & 7 } else { 63 });
+    let ins = || [ints(101), ints(102), ints(103)];
+    check(
+        "loop mask, wave32",
+        &find_first_loop(false),
+        WaveSize::Wave32,
+        &ins(),
+        model,
+        Options::default(),
+    );
+    check(
+        "loop mask, split wave64",
+        &find_first_loop(true),
+        WaveSize::Wave64,
+        &ins(),
+        model,
+        Options::default(),
+    );
+    let wide = Options {
+        host_wave: HostWave::Lanes64,
+        ..Options::default()
+    };
+    let p = compute(
+        lanes_program(&find_first_loop(true)),
+        WaveSize::Wave64,
+        64,
+        0,
+    );
+    compile(&ok(&p, wide));
+}
+
 /// A vertex program exporting the position and parameters to output
 /// rows `rows` (params 0, 1, ...), all from v1-v4.
 fn exporting_vertex_program(rows: &[u8]) -> NativeProgram {

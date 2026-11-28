@@ -1115,3 +1115,70 @@ fn an_unset_vgpr_that_lanes_only_keep_reads_as_zero() {
     let t = ok(&p, Options::default());
     compile(&t);
 }
+
+/// A wave32 pixel program that discards where `0.5 < v0` within a
+/// branch some lanes take (`v0 > v1`), then exports MRT0; `tail` goes
+/// at the end of the branch, before EXEC is set again at the join.
+fn discard_in_a_branch(tail: &[u32]) -> NativeProgram {
+    const V_CMPX_LT_F32: u32 = 0x11;
+    const S_AND_B32: u32 = 0x0e;
+    const S_ANDN2_B32: u32 = 0x14;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 18, EXEC))
+        .w(asm::vopc(op::V_CMP_GT_F32, v(0), 1))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B32, 20, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "join")
+        .w(asm::sop1(op::S_MOV_B32, 22, EXEC))
+        .w(asm::vopc(V_CMPX_LT_F32, 240, 0))
+        .w(asm::sop2(S_ANDN2_B32, 18, 18, EXEC))
+        .branch(op::S_CBRANCH_SCC0, "kill")
+        .w(asm::sop2(S_AND_B32, EXEC, 22, 18))
+        .i(tail)
+        .label("join")
+        .w(asm::sop2(S_AND_B32, EXEC, 20, 18))
+        .w(asm::vop1(op::V_MOV_B32, 2, 242))
+        .w(asm::vop1(op::V_MOV_B32, 3, 242))
+        .w(asm::vop1(op::V_MOV_B32, 4, 242))
+        .w(asm::vop1(op::V_MOV_B32, 5, 242))
+        .i(&asm::exp_mrt0(2))
+        .end()
+        .label("kill")
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 18))
+        .end();
+    NativeProgram {
+        stage: HwStage::Ps,
+        wave: WaveSize::Wave32,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: Vec::new(),
+        resources: Vec::new(),
+        io: StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 2,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+    }
+}
+
+fn mrt0_pixel(p: &NativeProgram) -> Result<Translation, Refusal> {
+    let outputs = [signature("SV_Target", 0, 64, 3)];
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    translate(p, sigs, &Options::default())
+}
+
+#[test]
+fn a_discard_in_a_branch_some_lanes_skip_reads_no_wave_test() {
+    // The SCC of the live mask's update only decides the discard's exit,
+    // which no lane takes: no lane needs it as data.
+    let t = mrt0_pixel(&discard_in_a_branch(&[])).expect("translates");
+    assert!(t.source.contains("discard;"), "{}", t.source);
+    let body = t.source.split("void main").nth(1).unwrap_or_default();
+    assert!(!body.contains("WaveActiveAnyTrue"), "{}", t.source);
+    compile(&t);
+}
