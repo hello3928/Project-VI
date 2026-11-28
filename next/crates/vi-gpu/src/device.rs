@@ -1,0 +1,304 @@
+//! The host D3D12 device: which adapter, what it can do, and the
+//! device-removed data (DRED) that makes a removal say what was running.
+//!
+//! [`HostDevice::new`] takes the first hardware adapter that makes a
+//! feature level `12_0` device, or WARP when there is none (or when asked).
+//! Before it makes the device it turns on DRED's automatic breadcrumbs
+//! and page-fault reporting, which D3D12 applies to every device the
+//! process makes from then on; where DRED is unavailable the device is
+//! made without it and [`HostDevice::dred`] says so.
+//!
+//! [`Caps`] is what the rest of the crate designs around rather than
+//! discovers: the wave lane counts (32 on NVIDIA, 32 or 64 on AMD), whether
+//! the CPU can write video memory directly (`ReBAR`, as D3D12's GPU upload
+//! heaps), and how many view descriptors one shader-visible heap may hold
+//! (1,000,000 on NVIDIA, the floor every binding tier guarantees).
+//!
+//! Everything here owns its COM objects; dropping the device releases
+//! them. What this module does not do: make queues, lists or heaps
+//! (`crate::submit`, `crate::descriptor`).
+
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT, D3D12_DRED_ENABLEMENT_FORCED_ON, D3D12_FEATURE,
+    D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS1,
+    D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_D3D12_OPTIONS19,
+    D3D12_FEATURE_DATA_ARCHITECTURE1, D3D12_FEATURE_DATA_D3D12_OPTIONS,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS3,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS19, D3D12CreateDevice,
+    D3D12GetDebugInterface, ID3D12Device, ID3D12DeviceRemovedExtendedDataSettings,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
+    IDXGIAdapter1, IDXGIFactory4,
+};
+
+use crate::error::{GpuError, Result, hresult_bits};
+
+/// How many adapters are tried before WARP.
+const MAX_ADAPTERS: u32 = 16;
+
+/// The view descriptors every shader-visible heap may hold on every
+/// binding tier, and exactly what NVIDIA allows.
+pub const PORTABLE_VIEW_DESCRIPTORS: u32 = 1_000_000;
+
+/// Which adapter a device is made on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdapterChoice {
+    /// The first hardware adapter that makes a `12_0` device, else WARP.
+    Hardware,
+    /// WARP, the software rasterizer.
+    Warp,
+}
+
+/// What the device can do, as the crate designs around it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps {
+    /// The fewest lanes a wave has (32 on NVIDIA).
+    pub wave_lanes_min: u32,
+    /// The most lanes a wave has (64 on AMD in wave64 mode).
+    pub wave_lanes_max: u32,
+    /// Lanes across the whole GPU.
+    pub total_lanes: u32,
+    /// `D3D12_RESOURCE_BINDING_TIER` (1 to 3).
+    pub resource_binding_tier: i32,
+    /// Whether the CPU can map video memory (ReBAR): D3D12's GPU upload
+    /// heaps.
+    pub gpu_upload_heap: bool,
+    /// The most view descriptors one shader-visible heap may hold: what
+    /// the device reports (options 19), else [`PORTABLE_VIEW_DESCRIPTORS`].
+    pub max_view_descriptors: u32,
+    /// Whether direct lists can `WriteBufferImmediate`, which breadcrumbs
+    /// need.
+    pub write_buffer_immediate: bool,
+    /// Whether CPU and GPU share one memory (WARP, integrated GPUs).
+    pub uma: bool,
+}
+
+/// The host D3D12 device and what is known about it.
+#[derive(Debug)]
+pub struct HostDevice {
+    device: ID3D12Device,
+    caps: Caps,
+    name: String,
+    vendor_id: u32,
+    dedicated_video_memory: u64,
+    warp: bool,
+    dred: bool,
+}
+
+impl HostDevice {
+    /// A device on the adapter `choice` names, with DRED enabled where
+    /// the runtime has it.
+    ///
+    /// # Errors
+    /// [`GpuError::NoDevice`] when no adapter (WARP included) makes a `12_0`
+    /// device; [`GpuError::Call`] when DXGI cannot be reached.
+    pub fn new(choice: AdapterChoice) -> Result<Self> {
+        let dred = enable_dred();
+        // SAFETY: creates a DXGI factory; no preconditions.
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
+            .map_err(|e| GpuError::call("CreateDXGIFactory2", &e))?;
+        let (adapter, device, warp) = match choice {
+            AdapterChoice::Hardware => hardware_device(&factory).or_else(|_| warp_device(&factory)),
+            AdapterChoice::Warp => warp_device(&factory),
+        }?;
+        // SAFETY: reads the description of a live adapter.
+        let desc = unsafe { adapter.GetDesc1() }.map_err(|e| GpuError::call("GetDesc1", &e))?;
+        let caps = query_caps(&device);
+        let name = adapter_name(&desc);
+        tracing::info!(adapter = %name, warp, dred, ?caps, "host D3D12 device made");
+        Ok(Self {
+            device,
+            caps,
+            name,
+            vendor_id: desc.VendorId,
+            dedicated_video_memory: u64::try_from(desc.DedicatedVideoMemory).unwrap_or(u64::MAX),
+            warp,
+            dred,
+        })
+    }
+
+    /// The device.
+    #[must_use]
+    pub fn device(&self) -> &ID3D12Device {
+        &self.device
+    }
+
+    /// What it can do.
+    #[must_use]
+    pub fn caps(&self) -> Caps {
+        self.caps
+    }
+
+    /// The adapter's description.
+    #[must_use]
+    pub fn adapter_name(&self) -> &str {
+        &self.name
+    }
+
+    /// The adapter's PCI vendor id (0x10de NVIDIA, 0x1002 AMD, 0x1414
+    /// Microsoft for WARP).
+    #[must_use]
+    pub fn vendor_id(&self) -> u32 {
+        self.vendor_id
+    }
+
+    /// The adapter's own video memory in bytes (0 for WARP).
+    #[must_use]
+    pub fn dedicated_video_memory(&self) -> u64 {
+        self.dedicated_video_memory
+    }
+
+    /// Whether the device is WARP.
+    #[must_use]
+    pub fn is_warp(&self) -> bool {
+        self.warp
+    }
+
+    /// Whether DRED was enabled before the device was made.
+    #[must_use]
+    pub fn dred(&self) -> bool {
+        self.dred
+    }
+
+    /// Why the device was removed, as an HRESULT's bits, or `None` while
+    /// it works.
+    #[must_use]
+    pub fn removed_reason(&self) -> Option<u32> {
+        removed_reason(&self.device)
+    }
+}
+
+/// Why `device` was removed, or `None` while it works.
+pub(crate) fn removed_reason(device: &ID3D12Device) -> Option<u32> {
+    // SAFETY: reads the state of a live device.
+    let reason = unsafe { device.GetDeviceRemovedReason() };
+    reason.err().map(|e| hresult_bits(e.code()))
+}
+
+/// Turns on DRED's automatic breadcrumbs and page-fault reporting for
+/// devices made from now on; false where the runtime has no DRED.
+fn enable_dred() -> bool {
+    let mut settings: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+    // SAFETY: fills `settings` with the DRED settings interface, if the
+    // runtime has one.
+    if unsafe { D3D12GetDebugInterface(&raw mut settings) }.is_err() {
+        return false;
+    }
+    let Some(settings) = settings else {
+        return false;
+    };
+    // SAFETY: sets a process-wide option on a live settings interface.
+    unsafe { settings.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON) };
+    // SAFETY: as above.
+    unsafe { settings.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON) };
+    true
+}
+
+/// The first hardware adapter that makes a `12_0` device.
+fn hardware_device(factory: &IDXGIFactory4) -> Result<(IDXGIAdapter1, ID3D12Device, bool)> {
+    for index in 0..MAX_ADAPTERS {
+        // SAFETY: enumerates adapters of a live factory.
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        // SAFETY: reads the description of a live adapter.
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0.cast_unsigned() != 0 {
+            continue;
+        }
+        if let Ok(device) = device_on(&adapter) {
+            return Ok((adapter, device, false));
+        }
+    }
+    Err(GpuError::NoDevice)
+}
+
+/// A `12_0` device on WARP.
+fn warp_device(factory: &IDXGIFactory4) -> Result<(IDXGIAdapter1, ID3D12Device, bool)> {
+    // SAFETY: asks a live factory for the WARP adapter.
+    let adapter: IDXGIAdapter1 =
+        unsafe { factory.EnumWarpAdapter() }.map_err(|_| GpuError::NoDevice)?;
+    let device = device_on(&adapter)?;
+    Ok((adapter, device, true))
+}
+
+/// A `12_0` device on `adapter`.
+fn device_on(adapter: &IDXGIAdapter1) -> Result<ID3D12Device> {
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: creates a device on a live adapter into `device`.
+    unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &raw mut device) }
+        .map_err(|_| GpuError::NoDevice)?;
+    device.ok_or(GpuError::NoDevice)
+}
+
+/// The adapter's description string.
+fn adapter_name(desc: &DXGI_ADAPTER_DESC1) -> String {
+    let end = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    String::from_utf16_lossy(&desc.Description[..end])
+}
+
+/// Feature data `T` for `feature`, or `None` when the runtime or driver
+/// does not know the query.
+fn feature<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE) -> Option<T> {
+    let mut data = T::default();
+    let size = u32::try_from(size_of::<T>()).ok()?;
+    // SAFETY: fills `data`, of the size given, on a live device.
+    unsafe { device.CheckFeatureSupport(feature, (&raw mut data).cast(), size) }.ok()?;
+    Some(data)
+}
+
+/// What `device` reports; a query it does not know reads as the
+/// conservative answer.
+fn query_caps(device: &ID3D12Device) -> Caps {
+    let options: D3D12_FEATURE_DATA_D3D12_OPTIONS =
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS).unwrap_or_default();
+    let options1: D3D12_FEATURE_DATA_D3D12_OPTIONS1 =
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS1).unwrap_or_default();
+    let options3: D3D12_FEATURE_DATA_D3D12_OPTIONS3 =
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS3).unwrap_or_default();
+    let options16: D3D12_FEATURE_DATA_D3D12_OPTIONS16 =
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS16).unwrap_or_default();
+    let architecture: D3D12_FEATURE_DATA_ARCHITECTURE1 =
+        feature(device, D3D12_FEATURE_ARCHITECTURE1).unwrap_or_default();
+    let reported =
+        feature::<D3D12_FEATURE_DATA_D3D12_OPTIONS19>(device, D3D12_FEATURE_D3D12_OPTIONS19)
+            .map_or(0, |o| o.MaxViewDescriptorHeapSize);
+    Caps {
+        wave_lanes_min: options1.WaveLaneCountMin,
+        wave_lanes_max: options1.WaveLaneCountMax,
+        total_lanes: options1.TotalLaneCount,
+        resource_binding_tier: options.ResourceBindingTier.0,
+        gpu_upload_heap: options16.GPUUploadHeapSupported.as_bool(),
+        max_view_descriptors: view_descriptor_cap(reported),
+        write_buffer_immediate: options3.WriteBufferImmediateSupportFlags.0
+            & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT.0
+            != 0,
+        uma: architecture.UMA.as_bool(),
+    }
+}
+
+/// The view-heap cap from what options 19 reported (0: nothing): a
+/// report below the portable floor is not believed.
+fn view_descriptor_cap(reported: u32) -> u32 {
+    reported.max(PORTABLE_VIEW_DESCRIPTORS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_view_cap_never_drops_below_the_portable_floor() {
+        assert_eq!(view_descriptor_cap(0), PORTABLE_VIEW_DESCRIPTORS);
+        assert_eq!(view_descriptor_cap(500), PORTABLE_VIEW_DESCRIPTORS);
+        assert_eq!(view_descriptor_cap(2_000_000), 2_000_000);
+    }
+}

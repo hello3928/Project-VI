@@ -1,0 +1,320 @@
+//! Decoded console descriptors as host D3D12 descriptions: formats,
+//! component mappings, samplers, and buffer views of a host buffer.
+//!
+//! A sampler needs nothing but its words, so it converts whole here. A
+//! view also needs the host resource that holds its memory, which the
+//! caller resolves (`crate::descriptor::slots::ViewMaker`); this module
+//! gives the description for it.
+//!
+//! What is not exact, and what happens then:
+//! - Formats: the GFX10 numbers 1 to 77 (the unified formats buffers and
+//!   images share, numbered as LLVM's `UfmtGFX10` and the old runtime's
+//!   shader translator, `crates/pvi-shader`, have them) map to DXGI where
+//!   DXGI has the format. Image-only formats (sRGB, block-compressed,
+//!   depth) are not mapped yet: [`dxgi_format`] says `None` and the slot
+//!   gets a null view.
+//! - Half-border and mirror-once-to-border addressing have no D3D12 mode:
+//!   they become clamp and mirror once, the nearest behaviour.
+//! - A border colour from the console's border colour table reads as
+//!   transparent black until that table is implemented.
+//! - A sampler with a comparison function other than "never" is a
+//!   comparison sampler: GFX10 compares only in `sample_c`, which
+//!   translated shaders emit as `SampleCmp`, the one place D3D12 uses it.
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_NONE, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_COMPARISON_FUNC,
+    D3D12_FILTER, D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER, D3D12_TEXTURE_ADDRESS_MODE,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8_SINT, DXGI_FORMAT_R8_SNORM, DXGI_FORMAT_R8_UINT,
+    DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_SINT, DXGI_FORMAT_R8G8_SNORM, DXGI_FORMAT_R8G8_UINT,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_SINT, DXGI_FORMAT_R8G8B8A8_SNORM,
+    DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UINT,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16_FLOAT,
+    DXGI_FORMAT_R16_SINT, DXGI_FORMAT_R16_SNORM, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_UNORM,
+    DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_SINT, DXGI_FORMAT_R16G16_SNORM,
+    DXGI_FORMAT_R16G16_UINT, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_SINT, DXGI_FORMAT_R16G16B16A16_SNORM, DXGI_FORMAT_R16G16B16A16_UINT,
+    DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_SINT,
+    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_FLOAT,
+    DXGI_FORMAT_R32G32_SINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32_FLOAT,
+    DXGI_FORMAT_R32G32B32_SINT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_R32G32B32A32_SINT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_UNKNOWN,
+};
+
+use crate::descriptor::decode::{BufferView, Channel, Format, Sampler, Swizzle, Wrap};
+
+/// GFX10 unified format numbers and their DXGI formats, sorted by number.
+/// Scaled formats (integers read as floats) have no DXGI format.
+const FORMATS: [(u16, DXGI_FORMAT); 42] = [
+    (1, DXGI_FORMAT_R8_UNORM),
+    (2, DXGI_FORMAT_R8_SNORM),
+    (5, DXGI_FORMAT_R8_UINT),
+    (6, DXGI_FORMAT_R8_SINT),
+    (7, DXGI_FORMAT_R16_UNORM),
+    (8, DXGI_FORMAT_R16_SNORM),
+    (11, DXGI_FORMAT_R16_UINT),
+    (12, DXGI_FORMAT_R16_SINT),
+    (13, DXGI_FORMAT_R16_FLOAT),
+    (14, DXGI_FORMAT_R8G8_UNORM),
+    (15, DXGI_FORMAT_R8G8_SNORM),
+    (18, DXGI_FORMAT_R8G8_UINT),
+    (19, DXGI_FORMAT_R8G8_SINT),
+    (20, DXGI_FORMAT_R32_UINT),
+    (21, DXGI_FORMAT_R32_SINT),
+    (22, DXGI_FORMAT_R32_FLOAT),
+    (23, DXGI_FORMAT_R16G16_UNORM),
+    (24, DXGI_FORMAT_R16G16_SNORM),
+    (27, DXGI_FORMAT_R16G16_UINT),
+    (28, DXGI_FORMAT_R16G16_SINT),
+    (29, DXGI_FORMAT_R16G16_FLOAT),
+    // 10_11_11: 11, 11 and 10 bits from the lowest up.
+    (36, DXGI_FORMAT_R11G11B10_FLOAT),
+    // 2_10_10_10: 10, 10, 10 and 2 bits from the lowest up.
+    (50, DXGI_FORMAT_R10G10B10A2_UNORM),
+    (54, DXGI_FORMAT_R10G10B10A2_UINT),
+    (56, DXGI_FORMAT_R8G8B8A8_UNORM),
+    (57, DXGI_FORMAT_R8G8B8A8_SNORM),
+    (60, DXGI_FORMAT_R8G8B8A8_UINT),
+    (61, DXGI_FORMAT_R8G8B8A8_SINT),
+    (62, DXGI_FORMAT_R32G32_UINT),
+    (63, DXGI_FORMAT_R32G32_SINT),
+    (64, DXGI_FORMAT_R32G32_FLOAT),
+    (65, DXGI_FORMAT_R16G16B16A16_UNORM),
+    (66, DXGI_FORMAT_R16G16B16A16_SNORM),
+    (69, DXGI_FORMAT_R16G16B16A16_UINT),
+    (70, DXGI_FORMAT_R16G16B16A16_SINT),
+    (71, DXGI_FORMAT_R16G16B16A16_FLOAT),
+    (72, DXGI_FORMAT_R32G32B32_UINT),
+    (73, DXGI_FORMAT_R32G32B32_SINT),
+    (74, DXGI_FORMAT_R32G32B32_FLOAT),
+    (75, DXGI_FORMAT_R32G32B32A32_UINT),
+    (76, DXGI_FORMAT_R32G32B32A32_SINT),
+    (77, DXGI_FORMAT_R32G32B32A32_FLOAT),
+];
+
+/// The DXGI format of a GFX10 format number, if this crate maps it.
+#[must_use]
+pub fn dxgi_format(format: Format) -> Option<DXGI_FORMAT> {
+    FORMATS
+        .binary_search_by_key(&format.0, |&(n, _)| n)
+        .ok()
+        .map(|at| FORMATS[at].1)
+}
+
+/// D3D12's `Shader4ComponentMapping` for console destination selects.
+#[must_use]
+pub fn component_mapping(swizzle: Swizzle) -> u32 {
+    let select = |c: Channel| match c {
+        Channel::X => 0,
+        Channel::Y => 1,
+        Channel::Z => 2,
+        Channel::W => 3,
+        Channel::Zero => 4,
+        Channel::One => 5,
+    };
+    // D3D12_SHADER_COMPONENT_MAPPING_ALWAYS_SET_BIT_AVOIDING_ZEROMEM_MISTAKES.
+    let always = 1 << 12;
+    (0u32..)
+        .zip(swizzle.0)
+        .fold(always, |m, (at, c)| m | select(c) << (at * 3))
+}
+
+/// A shader resource view of `view` on a host buffer that holds the
+/// view's bytes from offset 0: raw (as 32-bit words) when its stride is
+/// 0, structured otherwise. `None` for an empty view or a structured view
+/// whose records exceed D3D12's 32-bit element count.
+#[must_use]
+pub fn buffer_srv_desc(view: &BufferView) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    if view.records == 0 {
+        return None;
+    }
+    let (format, elements, stride, flags) = if view.stride == 0 {
+        let words = view.records.div_ceil(4);
+        (
+            DXGI_FORMAT_R32_TYPELESS,
+            words,
+            0,
+            D3D12_BUFFER_SRV_FLAG_RAW,
+        )
+    } else {
+        let stride = view.stride;
+        (
+            DXGI_FORMAT_UNKNOWN,
+            view.records,
+            stride,
+            D3D12_BUFFER_SRV_FLAG_NONE,
+        )
+    };
+    Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: component_mapping(Swizzle::IDENTITY),
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: 0,
+                NumElements: elements,
+                StructureByteStride: stride,
+                Flags: flags,
+            },
+        },
+    })
+}
+
+/// The bytes a buffer view covers: records times stride, or records
+/// bytes when the stride is 0.
+#[must_use]
+pub fn buffer_bytes(view: &BufferView) -> u64 {
+    let stride = if view.stride == 0 { 1 } else { view.stride };
+    u64::from(view.records) * u64::from(stride)
+}
+
+/// The host sampler for a console sampler.
+#[must_use]
+pub fn sampler_desc(s: &Sampler) -> D3D12_SAMPLER_DESC {
+    let min_lod = f32::from(s.min_lod) / 256.0;
+    let max_lod = if s.mip_filter == 0 {
+        min_lod
+    } else {
+        f32::from(s.max_lod) / 256.0
+    };
+    D3D12_SAMPLER_DESC {
+        Filter: filter(s),
+        AddressU: address(s.wrap[0]),
+        AddressV: address(s.wrap[1]),
+        AddressW: address(s.wrap[2]),
+        MipLODBias: (f32::from(s.lod_bias) / 256.0).clamp(-16.0, 15.99),
+        MaxAnisotropy: 1 << s.max_aniso_log2.min(4),
+        ComparisonFunc: D3D12_COMPARISON_FUNC(i32::from(s.compare) + 1),
+        BorderColor: border(s.border_type),
+        MinLOD: min_lod,
+        MaxLOD: max_lod,
+    }
+}
+
+/// D3D12's filter encoding: `min << 4 | mag << 2 | mip`, the reduction in
+/// bits 7-8, and bit 6 for anisotropy.
+fn filter(s: &Sampler) -> D3D12_FILTER {
+    let reduction = match (s.compare, s.filter_mode) {
+        (1.., _) => 1,
+        (0, 1) => 2,
+        (0, 2) => 3,
+        _ => 0,
+    };
+    let anisotropic = s.mag_filter >= 2 || s.min_filter >= 2;
+    let basic = if anisotropic {
+        0x55
+    } else {
+        let linear = |f: u8| i32::from(f == 1);
+        linear(s.min_filter) << 4 | linear(s.mag_filter) << 2 | i32::from(s.mip_filter == 2)
+    };
+    D3D12_FILTER(basic | reduction << 7)
+}
+
+/// The nearest D3D12 addressing mode.
+fn address(wrap: Wrap) -> D3D12_TEXTURE_ADDRESS_MODE {
+    D3D12_TEXTURE_ADDRESS_MODE(match wrap {
+        Wrap::Repeat => 1,
+        Wrap::Mirror => 2,
+        Wrap::ClampToEdge | Wrap::ClampHalfBorder => 3,
+        Wrap::ClampToBorder => 4,
+        Wrap::MirrorOnceToEdge | Wrap::MirrorOnceHalfBorder | Wrap::MirrorOnceToBorder => 5,
+    })
+}
+
+/// The border colour of a border type.
+fn border(kind: u8) -> [f32; 4] {
+    match kind {
+        1 => [0.0, 0.0, 0.0, 1.0],
+        2 => [1.0, 1.0, 1.0, 1.0],
+        _ => [0.0; 4],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::descriptor::decode::Format;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FILTER_ANISOTROPIC, D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT,
+        D3D12_FILTER_MAXIMUM_MIN_MAG_MIP_LINEAR, D3D12_FILTER_MIN_MAG_MIP_POINT,
+    };
+
+    fn plain_sampler() -> Sampler {
+        crate::descriptor::decode::decode_sampler(&[0; 4])
+    }
+
+    #[test]
+    fn the_format_table_is_sorted_and_covers_the_common_formats() {
+        assert!(FORMATS.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(dxgi_format(Format(56)), Some(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert_eq!(
+            dxgi_format(Format(77)),
+            Some(DXGI_FORMAT_R32G32B32A32_FLOAT)
+        );
+        assert_eq!(dxgi_format(Format(3)), None, "scaled: no DXGI format");
+        assert_eq!(dxgi_format(Format(0)), None);
+        assert_eq!(dxgi_format(Format(200)), None);
+    }
+
+    #[test]
+    fn an_identity_swizzle_is_d3d12s_default_mapping() {
+        // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING.
+        assert_eq!(component_mapping(Swizzle::IDENTITY), 0x1688);
+        let bgra = Swizzle([Channel::Z, Channel::Y, Channel::X, Channel::One]);
+        assert_eq!(component_mapping(bgra), 2 | 1 << 3 | 5 << 9 | 1 << 12);
+    }
+
+    #[test]
+    fn filters_encode_as_d3d12_numbers_them() {
+        let mut s = plain_sampler();
+        assert_eq!(filter(&s), D3D12_FILTER_MIN_MAG_MIP_POINT);
+        (s.min_filter, s.mag_filter) = (3, 3);
+        assert_eq!(filter(&s), D3D12_FILTER_ANISOTROPIC);
+        (s.min_filter, s.mag_filter, s.compare) = (1, 1, 3);
+        assert_eq!(filter(&s), D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT);
+        (s.compare, s.filter_mode, s.mip_filter) = (0, 2, 2);
+        assert_eq!(filter(&s), D3D12_FILTER_MAXIMUM_MIN_MAG_MIP_LINEAR);
+    }
+
+    #[test]
+    fn lods_are_fixed_point_and_no_mip_filter_pins_the_top_level() {
+        let mut s = plain_sampler();
+        (s.min_lod, s.max_lod, s.lod_bias, s.mip_filter) = (0x180, 0xA00, -0x80, 2);
+        let d = sampler_desc(&s);
+        assert!((d.MinLOD - 1.5).abs() < f32::EPSILON);
+        assert!((d.MaxLOD - 10.0).abs() < f32::EPSILON);
+        assert!((d.MipLODBias + 0.5).abs() < f32::EPSILON);
+        s.mip_filter = 0;
+        let d = sampler_desc(&s);
+        assert!((d.MaxLOD - d.MinLOD).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn raw_and_structured_buffer_views_have_their_elements() {
+        let mut view = BufferView {
+            base: 0x1000,
+            stride: 0,
+            records: 10,
+            format: Format(0),
+            swizzle: Swizzle::IDENTITY,
+            swizzle_bits: 0,
+            index_stride: 0,
+            add_tid: false,
+            oob_select: 0,
+        };
+        let raw = buffer_srv_desc(&view).unwrap();
+        // SAFETY: a buffer view's union member.
+        assert_eq!(unsafe { raw.Anonymous.Buffer.NumElements }, 3);
+        assert_eq!(buffer_bytes(&view), 10);
+        view.stride = 16;
+        let structured = buffer_srv_desc(&view).unwrap();
+        // SAFETY: a buffer view's union member.
+        let stride = unsafe { structured.Anonymous.Buffer.StructureByteStride };
+        assert_eq!(stride, 16);
+        assert_eq!(buffer_bytes(&view), 160);
+        view.records = 0;
+        assert!(buffer_srv_desc(&view).is_none());
+    }
+}
