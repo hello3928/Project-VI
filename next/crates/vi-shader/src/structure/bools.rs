@@ -13,7 +13,7 @@ use crate::cfg::BlockId;
 use crate::ir::ValueId;
 
 /// The most nodes one program's diagrams may have.
-pub const MAX_NODES: usize = 1 << 20;
+pub const MAX_NODES: usize = 1 << 22;
 /// The most steps one operation may take.
 const MAX_STEPS: usize = 1 << 22;
 /// Cache entries kept before a cache is cleared.
