@@ -15,6 +15,7 @@
 //! the CPU.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
@@ -121,6 +122,10 @@ pub struct HostBuffer {
     /// The title memory's first byte, as an address.
     title: usize,
     bytes: usize,
+    /// The frame it was last copied in, plus one (0: never).
+    copied_frame: AtomicU64,
+    /// Where the next [`HostBuffer::sample_changes`] starts.
+    sampled: AtomicUsize,
 }
 
 // SAFETY: the resource is a free-threaded COM object; the two addresses
@@ -128,7 +133,7 @@ pub struct HostBuffer {
 // owner promised (the title memory), and copies through them are plain
 // byte copies a caller may make from any thread.
 unsafe impl Send for HostBuffer {}
-// SAFETY: as above; no method mutates the struct.
+// SAFETY: as above; the only fields methods change are atomics.
 unsafe impl Sync for HostBuffer {}
 
 impl HostBuffer {
@@ -168,6 +173,8 @@ impl HostBuffer {
             mapped: mapped.expose_provenance(),
             title,
             bytes: size,
+            copied_frame: AtomicU64::new(0),
+            sampled: AtomicUsize::new(0),
         })
     }
 
@@ -224,7 +231,49 @@ impl HostBuffer {
         unsafe { core::ptr::copy_nonoverlapping(from, to, end - start) };
         (end - start) as u64
     }
+
+    /// Notes a copy in during frame `frame`; whether it was copied in
+    /// already that frame.
+    pub(crate) fn note_copied(&self, frame: u64) -> bool {
+        let mark = frame.saturating_add(1);
+        self.copied_frame.swap(mark, Ordering::Relaxed) == mark
+    }
+
+    /// Compares up to `budget` bytes of the title's with what the host
+    /// buffer holds, from where the last sample ended (wrapping around), in
+    /// [`CHANGE_CHUNK`] runs: the bytes compared, and those in runs that
+    /// differ. Made before a copy in, it samples what the copy changes.
+    ///
+    /// # Safety
+    /// As [`HostBuffer::copy_in`].
+    #[must_use]
+    pub(crate) unsafe fn sample_changes(&self, budget: usize) -> (u64, u64) {
+        // `new` makes no buffer of 0 bytes.
+        let start = self.sampled.load(Ordering::Relaxed) % self.bytes;
+        let len = budget
+            .next_multiple_of(CHANGE_CHUNK)
+            .min(self.bytes - start);
+        self.sampled
+            .store((start + len) % self.bytes, Ordering::Relaxed);
+        let from: *const u8 = core::ptr::with_exposed_provenance(self.title + start);
+        let to: *const u8 = core::ptr::with_exposed_provenance(self.mapped + start);
+        // SAFETY: `start + len <= bytes`, alive as for `copy_in`.
+        let title = unsafe { core::slice::from_raw_parts(from, len) };
+        // SAFETY: as above, in the mapping, which is only read here.
+        let host = unsafe { core::slice::from_raw_parts(to, len) };
+        let changed = title
+            .chunks(CHANGE_CHUNK)
+            .zip(host.chunks(CHANGE_CHUNK))
+            .filter(|(a, b)| a != b)
+            .map(|(a, _)| a.len() as u64)
+            .sum();
+        (len as u64, changed)
+    }
 }
+
+/// The run of bytes [`HostBuffer::sample_changes`] compares at once: the
+/// page the system tracks writes by.
+pub(crate) const CHANGE_CHUNK: usize = 4 << 10;
 
 impl Drop for HostBuffer {
     fn drop(&mut self) {
@@ -277,3 +326,7 @@ fn make(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource> {
         hresult: 0,
     })
 }
+
+#[cfg(test)]
+#[path = "buffer_tests.rs"]
+mod tests;
