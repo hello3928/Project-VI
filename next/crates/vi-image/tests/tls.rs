@@ -1,0 +1,107 @@
+//! Static TLS of the synthetic image: its loads are redirected to a slot of
+//! our own, each attached thread has its own block, and the callbacks hear
+//! attach and detach.
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test code: a failed step is a failed test"
+)]
+
+mod common;
+
+use common::*;
+use vi_image::pe::PeImage;
+use vi_image::{ImageError, MappedImage, TlsAttach};
+
+fn bound(base: u64) -> MappedImage {
+    let bytes = synthetic_image(base);
+    let mut image = MappedImage::map(&PeImage::parse(&bytes).unwrap(), "synthetic.exe").unwrap();
+    image
+        .bind_imports(&HostFunctions, vi_image::report_and_return_zero)
+        .unwrap();
+    image
+}
+
+#[test]
+fn the_tls_load_is_patched_and_the_index_set_to_zero() {
+    let image = bound(base_for(0));
+    let report = image.tls_report().unwrap();
+    assert_eq!(report.patched_loads, 1);
+    assert_eq!(report.block_size, 32);
+    assert_eq!(report.callbacks, 1);
+    assert_eq!(read_u32(&image, DATA + TLS_INDEX), 0);
+    let call = read_u32(&image, TEXT + F_TLS_ADD).to_le_bytes();
+    assert_eq!(call[0], 0xE8, "the load became a call");
+}
+
+#[test]
+fn each_thread_has_its_own_block_and_callbacks_hear_every_change() {
+    let image = bound(base_for(1));
+    let add = function1(&image, text(F_TLS_ADD));
+    let reason = || read_u32(&image, DATA + CALLBACK_REASON);
+    let count = || read_u32(&image, DATA + CALLBACK_COUNT);
+    // SAFETY: imports are bound, and the callback only writes `.data`.
+    let main = unsafe { image.attach_thread(TlsAttach::Process) }.unwrap();
+    assert_eq!((reason(), count()), (1, 1), "DLL_PROCESS_ATTACH");
+    assert_eq!(add(0), TLS_VALUES[1]);
+    assert_eq!(add(5), TLS_VALUES[1] + 5);
+    let block = main.block().unwrap();
+    assert_eq!(
+        block as usize % 16,
+        0,
+        "the directory asks for 16-byte alignment"
+    );
+    // SAFETY: the block is this thread's, 32 bytes long.
+    let bytes = unsafe { std::slice::from_raw_parts(block, 32) };
+    assert_eq!(&bytes[..4], &TLS_VALUES[0].to_le_bytes());
+    assert!(bytes[16..].iter().all(|&b| b == 0), "zero fill");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // SAFETY: as above.
+            let thread = unsafe { image.attach_thread(TlsAttach::Thread) }.unwrap();
+            assert_eq!((reason(), count()), (2, 2), "DLL_THREAD_ATTACH");
+            assert_eq!(add(0), TLS_VALUES[1], "a fresh copy of the template");
+            drop(thread);
+            assert_eq!((reason(), count()), (3, 3), "DLL_THREAD_DETACH");
+        });
+    });
+    assert_eq!(
+        add(0),
+        TLS_VALUES[1] + 5,
+        "the first thread's block is untouched"
+    );
+    drop(main);
+    assert_eq!((reason(), count()), (0, 4), "DLL_PROCESS_DETACH");
+}
+
+#[test]
+fn a_thread_attaches_once_and_the_host_tls_is_untouched() {
+    thread_local!(static HOST: std::cell::Cell<u32> = const { std::cell::Cell::new(17) });
+    let image = bound(base_for(2));
+    // SAFETY: as in the test above.
+    let first = unsafe { image.attach_thread(TlsAttach::Process) }.unwrap();
+    // SAFETY: as above.
+    let again = unsafe { image.attach_thread(TlsAttach::Thread) };
+    assert!(matches!(again, Err(ImageError::AlreadyAttached)));
+    function1(&image, text(F_TLS_ADD))(1);
+    assert_eq!(HOST.with(std::cell::Cell::get), 17);
+    drop(first);
+    // SAFETY: as above.
+    let reattached = unsafe { image.attach_thread(TlsAttach::Process) }.unwrap();
+    assert_eq!(function1(&image, text(F_TLS_ADD))(0), TLS_VALUES[1]);
+    drop(reattached);
+}
+
+#[test]
+fn two_images_have_separate_slots() {
+    let a = bound(base_for(3));
+    let b = bound(base_for(4));
+    assert_ne!(a.tls_report().unwrap().slot, b.tls_report().unwrap().slot);
+    // SAFETY: as above.
+    let ta = unsafe { a.attach_thread(TlsAttach::Process) }.unwrap();
+    // SAFETY: as above.
+    let tb = unsafe { b.attach_thread(TlsAttach::Process) }.unwrap();
+    function1(&a, text(F_TLS_ADD))(10);
+    assert_eq!(function1(&b, text(F_TLS_ADD))(0), TLS_VALUES[1]);
+    drop((ta, tb));
+}
