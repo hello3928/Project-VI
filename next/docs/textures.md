@@ -37,12 +37,11 @@ So nothing on screen depends on texture data yet; the streamed textures of the m
 5. **GPU writes are not copied back** to title memory, so a CPU read of a render target (a screenshot, a readback the title does by hand) sees stale bytes.
 6. **Aliasing.** Resources placed over the same memory each get their own host texture; a GPU write through one is not seen through the other. A frame graph with transient heaps aliases this way.
 7. **View formats.** The view's own format is not used: an sRGB view of a UNORM texture samples without the sRGB decode, and a typeless reinterpretation is not made.
-8. **The GPU pass covers only memory a title buffer has opened** (placed textures beside buffers in a heap). Opening a heap for a texture alone is held back by the leak below; committed textures are detiled on the CPU.
+8. **The GPU pass covers only memory a title buffer has opened** (placed textures beside buffers in a heap). Opening a heap for a texture alone is not done yet; committed textures are detiled on the CPU. It no longer leaks: title memory freed while a heap is open on it waits for the heap to close (`section.rs`, `SectionHeaps::free_when_closed`).
 9. **Per-upload allocations.** Each upload makes a committed buffer (staging or rows) and CPU-hashes the whole texture; both belong in a pool and a worker (coding standard rule 3, architecture "Threads").
 
 ## Wrong
 
-- **Title memory freed while a D3D12 heap is open on it is not given back.** In the `vi-gpu` tests, a committed buffer's `vi-memory` section is still alive after the title releases the buffer and the device retires its home; a texture whose heap was closed before the free gives its section back. Each released title buffer is released while its home (and heap) is kept for the GPU, so each one keeps its section and its commit; the 4,096-section ceiling ends a long enough run. The fix belongs to resource lifetime: keep a resource's allocation with its entombed home, so `XMemFree` runs after the heap is closed (`xbox/resource.rs`, `xbox/resources.rs`).
 - **Depth with UAV.** 312 of the title's depth textures ask for depth and unordered access together, which D3D12 refuses; the host drops UAV, so a UAV view of one fails. (Resource descriptions; noted for that work.)
 
 ## `BCPack` tables

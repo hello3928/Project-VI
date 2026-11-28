@@ -165,6 +165,75 @@ fn placed_resources_keep_their_heap_and_alias() {
     assert_eq!(live_objects(), before);
 }
 
+/// The console memory sections alive and their bytes (all committed).
+fn console_sections() -> (usize, u64) {
+    let stats = vi_hle::runtime().memory().stats().console;
+    (stats.sections, stats.section_bytes)
+}
+
+#[test]
+fn buffers_released_under_open_heaps_give_their_sections_and_commit_back() {
+    const BUFFERS: usize = 64;
+    let _serial = serial();
+    let Some(device) = device() else {
+        return;
+    };
+    let owner = DeviceRef::new(device);
+    let gpu = owner.gpu();
+    gpu.retire();
+    let (sections, heaps) = (console_sections(), gpu.sections().counts());
+    let buffers: Vec<This> = (0..BUFFERS)
+        .map(|_| committed_buffer(device, 256))
+        .collect();
+    assert!(
+        console_sections().0 > sections.0,
+        "the buffers made sections"
+    );
+    assert!(
+        gpu.sections().counts().heaps > heaps.heaps,
+        "and opened heaps"
+    );
+    for buffer in buffers {
+        release(buffer, 1);
+    }
+    assert!(
+        console_sections().0 > sections.0,
+        "kept while their homes are kept for the GPU"
+    );
+    gpu.retire();
+    assert_eq!(gpu.sections().counts(), heaps, "every heap closed");
+    assert_eq!(console_sections(), sections, "every section given back");
+    drop(owner);
+    release(device, 1);
+}
+
+/// A heap's memory, under buffers placed in it whose homes are kept for
+/// the GPU, is given back once they are let go of.
+#[test]
+fn a_heap_released_under_its_open_host_heap_gives_its_section_back() {
+    let _serial = serial();
+    let Some(device) = device() else {
+        return;
+    };
+    let owner = DeviceRef::new(device);
+    let gpu = owner.gpu();
+    gpu.retire();
+    let sections = console_sections();
+    let heap = heap_of_two_pages(device);
+    let (made, buffer) = place(device, heap, 0);
+    assert_eq!(made, S_OK);
+    release(heap, 1);
+    release(buffer, 1);
+    gpu.retire();
+    assert_eq!(
+        console_sections(),
+        sections,
+        "the heap's section given back"
+    );
+    drop(owner);
+    release(device, 1);
+}
+
 /// Title texture descriptions a PC's D3D12 refuses as they are, which the
 /// console makes: format, resource flags (console bits included),
 /// samples. Full-screen 2560 x 1440, as the title makes its targets.

@@ -547,9 +547,9 @@ impl Gpu {
     /// once more for the upload and released at once after; its placed
     /// buffer, which keeps the heap and the memory, and the buffer of rows
     /// are kept until the list has run. A section is not opened for a
-    /// texture alone: memory freed while a heap is open on it is not
-    /// given back (`docs/textures.md`), and a texture's home outlives the
-    /// title's free of its memory.
+    /// texture alone yet (`docs/textures.md`); title memory freed under an
+    /// open heap waits for it ([`Gpu::free_title_memory`]), so one could
+    /// be.
     ///
     /// # Errors
     /// What the pass's upload fails with.
@@ -595,6 +595,15 @@ impl Gpu {
     #[cfg(test)]
     pub(crate) fn detiled_on_gpu(&self) -> u64 {
         self.detiles.load(Ordering::Relaxed)
+    }
+
+    /// Frees title memory `memory` of a released resource or heap once no
+    /// heap is open on it (`SectionHeaps::free_when_closed`): a released
+    /// buffer's home keeps its mapping's heap open for the GPU after the
+    /// title lets go of it.
+    pub(crate) fn free_title_memory(&self, memory: crate::xbox::hle::TitleAllocation) {
+        let (at, bytes) = (memory.address(), memory.bytes());
+        self.sections.free_when_closed(at, bytes, Box::new(memory));
     }
 
     /// One title buffer less uses `buffer`'s mapping; the last one unmaps
