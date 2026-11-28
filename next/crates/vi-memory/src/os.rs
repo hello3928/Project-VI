@@ -388,3 +388,35 @@ pub(crate) fn wait_event(event: HANDLE, ms: u32) -> Result<bool> {
         _ => Err(MemoryError::last_os("WaitForSingleObject")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: usize = 64 << 10;
+
+    /// Why each physical page a title maps is a view of its own
+    /// (`crate::console`): Windows joins placeholders, never views, and a
+    /// view is never replaced in place, so pages mapped side by side as
+    /// views become one view (or show another page) only by going back
+    /// to placeholders first, and they show nothing in between.
+    #[test]
+    fn views_side_by_side_are_never_joined_or_replaced_in_place() {
+        let section = create_section(2 * PAGE as u64, true).unwrap();
+        let at = reserve_placeholder(None, 2 * PAGE).unwrap();
+        split_placeholder(at, PAGE).unwrap();
+        map_view(section, at, 0, PAGE).unwrap();
+        map_view(section, at + PAGE, PAGE as u64, PAGE).unwrap();
+        assert!(coalesce_placeholders(at, 2 * PAGE).is_err(), "views");
+        assert!(map_view(section, at, PAGE as u64, PAGE).is_err(), "a view");
+        assert!(accessible(at, true) && accessible(at + PAGE, true));
+        unmap_view(at, true).unwrap();
+        assert!(!accessible(at, false), "a placeholder shows nothing");
+        unmap_view(at + PAGE, true).unwrap();
+        coalesce_placeholders(at, 2 * PAGE).unwrap();
+        map_view(section, at, 0, 2 * PAGE).unwrap();
+        assert!(accessible(at + PAGE, true), "one view of both pages");
+        unmap_view(at, false).unwrap();
+        close_handle(section);
+    }
+}
