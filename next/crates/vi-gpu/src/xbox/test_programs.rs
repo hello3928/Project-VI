@@ -6,10 +6,11 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use crate::binding::interface::empty;
+use crate::binding::interface::{TextureDim, empty};
 use crate::binding::{
     HostConstant, Interface, ProgramStage, UserData, UserSource, ViewKind, ViewUse,
 };
+use crate::descriptor::{SamplerWords, Wrap, decode_sampler, encode_sampler};
 use crate::shader::{Refusal, ShaderCode, ShaderTranslator, Translated};
 
 /// A compute program that binds by the contract: writes a constant
@@ -22,6 +23,50 @@ pub(crate) const FULL_SCREEN: &[u8] = b"a vertex program that covers the target"
 
 /// A pixel program writing the colour in its first user-data dword.
 pub(crate) const FLAT_COLOUR: &[u8] = b"a pixel program of one colour";
+
+/// A compute program sampling the texture of view 0 of its table with
+/// each of its [`FIXED_SAMPLERS`], from the fixed-sampler table, at
+/// [`FIXED_SAMPLES`]; it stores each texel's RGBA8 bytes as a word through
+/// the raw view 1.
+pub(crate) const FIXED_SAMPLER_PROGRAM: &[u8] = b"a compute program of fixed samplers";
+
+/// A compute program writing a typed view: element `i` of view 2 of its
+/// table is `(y, x, w / 2, 1)` of element `i` of view 0, both typed and
+/// so both unordered access views; four threads.
+pub(crate) const TYPED_WRITE_PROGRAM: &[u8] = b"a compute program writing a typed view";
+
+/// A compute program reading a typed view: the bits of `y` of element `i`
+/// of view 0 go to word `i` of the raw view 1; four threads.
+pub(crate) const TYPED_READ_PROGRAM: &[u8] = b"a compute program reading a typed view";
+
+/// The texture [`FIXED_SAMPLER_PROGRAM`] samples is this wide and high.
+pub(crate) const SAMPLED_SIZE: (u32, u32) = (64, 32);
+
+/// The texel each sample of [`FIXED_SAMPLER_PROGRAM`] reads, by the
+/// addressing of its sampler: the HLSL's coordinates step past the edge.
+pub(crate) const FIXED_SAMPLES: [(u32, u32); 6] =
+    [(5, 3), (63, 3), (58, 3), (10, 7), (0, 0), (20, 9)];
+
+/// The addressing (U, V) of each of the program's fixed samplers, point
+/// sampled.
+const FIXED_WRAPS: [(Wrap, Wrap); 6] = [
+    (Wrap::Repeat, Wrap::Repeat),
+    (Wrap::ClampToEdge, Wrap::ClampToEdge),
+    (Wrap::Mirror, Wrap::ClampToEdge),
+    (Wrap::ClampToEdge, Wrap::Repeat),
+    (Wrap::ClampToEdge, Wrap::ClampToEdge),
+    (Wrap::Repeat, Wrap::Repeat),
+];
+
+/// The console words of [`FIXED_SAMPLER_PROGRAM`]'s fixed samplers, in
+/// table order: point sampled, with [`FIXED_WRAPS`].
+pub(crate) fn fixed_sampler_words() -> [SamplerWords; 6] {
+    FIXED_WRAPS.map(|(u, v)| {
+        let mut sampler = decode_sampler(&[0; 4]);
+        sampler.wrap = [u, v, Wrap::Repeat];
+        encode_sampler(&sampler).expect("a plain sampler encodes")
+    })
+}
 
 const BIND_HLSL: &str = r"
 cbuffer UserData : register(b0) { uint4 u[8]; };
@@ -52,6 +97,53 @@ cbuffer UserData : register(b0) { uint4 u[8]; };
 float4 main() : SV_Target {
     uint c = u[0].x;
     return float4(c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff, c >> 24) / 255.0;
+}
+";
+
+const FIXED_SAMPLER_HLSL: &str = r"
+cbuffer UserData : register(b0) { uint4 u[8]; };
+StructuredBuffer<uint> ViewSlots : register(t0, space1);
+StructuredBuffer<uint> FixedSamplers : register(t4, space1);
+static const float2 UV[6] = {
+    float2(1.0 + 5.5 / 64.0, 3.5 / 32.0),
+    float2(1.0 + 5.5 / 64.0, 3.5 / 32.0),
+    float2(1.0 + 5.5 / 64.0, 3.5 / 32.0),
+    float2(10.5 / 64.0, 1.0 + 7.5 / 32.0),
+    float2(-0.5, -0.5),
+    float2(20.5 / 64.0, 9.5 / 32.0),
+};
+[numthreads(1, 1, 1)]
+void main() {
+    Texture2D<float4> tex = ResourceDescriptorHeap[ViewSlots[u[0].x]];
+    RWByteAddressBuffer result = ResourceDescriptorHeap[ViewSlots[u[0].x + 1]];
+    [unroll] for (uint k = 0; k < 6; k++) {
+        SamplerState s = SamplerDescriptorHeap[FixedSamplers[k]];
+        uint4 c = uint4(round(tex.SampleLevel(s, UV[k], 0) * 255.0));
+        result.Store(k * 4, c.x | c.y << 8 | c.z << 16 | c.w << 24);
+    }
+}
+";
+
+const TYPED_WRITE_HLSL: &str = r"
+cbuffer UserData : register(b0) { uint4 u[8]; };
+StructuredBuffer<uint> ViewSlots : register(t0, space1);
+[numthreads(4, 1, 1)]
+void main(uint i : SV_DispatchThreadID) {
+    RWBuffer<float4> src = ResourceDescriptorHeap[ViewSlots[u[0].x]];
+    RWBuffer<float4> dst = ResourceDescriptorHeap[ViewSlots[u[0].x + 2]];
+    float4 v = src[i];
+    dst[i] = float4(v.y, v.x, v.w * 0.5, 1.0);
+}
+";
+
+const TYPED_READ_HLSL: &str = r"
+cbuffer UserData : register(b0) { uint4 u[8]; };
+StructuredBuffer<uint> ViewSlots : register(t0, space1);
+[numthreads(4, 1, 1)]
+void main(uint i : SV_DispatchThreadID) {
+    Buffer<float4> src = ResourceDescriptorHeap[ViewSlots[u[0].x]];
+    RWByteAddressBuffer result = ResourceDescriptorHeap[ViewSlots[u[0].x + 1]];
+    result.Store(i * 4, asuint(src[i].y));
 }
 ";
 
@@ -136,6 +228,41 @@ fn bind_interface() -> Interface {
     interface
 }
 
+/// A compute interface whose user-data dword 0 is the base of view table
+/// 0, reading `views` (kind, index, written) from it.
+fn table_interface(hash: u64, views: &[(ViewKind, u32, bool)]) -> Interface {
+    let mut interface = empty(ProgramStage::Compute, hash);
+    interface.threads = [4, 1, 1];
+    interface.user_data = vec![data(
+        0,
+        UserSource::TableBase {
+            parameter: 0,
+            samplers: false,
+        },
+    )];
+    interface.views = views
+        .iter()
+        .map(|&(kind, index, writes)| ViewUse {
+            table_dword: 0,
+            index: Some(index),
+            kind,
+            writes,
+        })
+        .collect();
+    interface.view_slots = true;
+    interface
+}
+
+/// What [`FIXED_SAMPLER_PROGRAM`] declares: more fixed samplers than the
+/// host constants hold, all in its fixed-sampler table.
+fn fixed_sampler_interface() -> Interface {
+    let texture = ViewKind::Texture(TextureDim::D2);
+    let mut interface = table_interface(4, &[(texture, 0, false), (ViewKind::Raw, 1, true)]);
+    interface.threads = [1, 1, 1];
+    interface.fixed_samplers = fixed_sampler_words().to_vec();
+    interface
+}
+
 /// What [`FLAT_COLOUR`] declares: root constants 0's first dword.
 fn colour_interface() -> Interface {
     let mut interface = empty(ProgramStage::Pixel, 3);
@@ -177,6 +304,28 @@ fn programs() -> Option<Vec<(&'static [u8], Translated)>> {
             made(VERTEX_HLSL, "vs_6_6", empty(ProgramStage::Vertex, 2))?,
         ),
         (FLAT_COLOUR, made(PIXEL_HLSL, "ps_6_6", colour_interface())?),
+        (
+            FIXED_SAMPLER_PROGRAM,
+            made(FIXED_SAMPLER_HLSL, "cs_6_6", fixed_sampler_interface())?,
+        ),
+        (
+            TYPED_WRITE_PROGRAM,
+            made(
+                TYPED_WRITE_HLSL,
+                "cs_6_6",
+                // In a program that writes a typed view, every typed view
+                // is written, as the translator marks them.
+                table_interface(5, &[(ViewKind::Typed, 0, true), (ViewKind::Typed, 2, true)]),
+            )?,
+        ),
+        (
+            TYPED_READ_PROGRAM,
+            made(
+                TYPED_READ_HLSL,
+                "cs_6_6",
+                table_interface(6, &[(ViewKind::Typed, 0, false), (ViewKind::Raw, 1, true)]),
+            )?,
+        ),
     ])
 }
 

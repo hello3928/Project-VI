@@ -32,7 +32,12 @@ type Signal = extern "system" fn(This, This, u64) -> Hresult;
 
 /// The pipeline of [`BIND_PROGRAM`] on `device`.
 fn pipeline(device: This) -> This {
-    let desc = ComputeHead::new(Bytecode::of(BIND_PROGRAM));
+    compute_pipeline(device, BIND_PROGRAM)
+}
+
+/// A compute pipeline of the test program `program` on `device`.
+pub(super) fn compute_pipeline(device: This, program: &'static [u8]) -> This {
+    let desc = ComputeHead::new(Bytecode::of(program));
     let mut out = core::ptr::null_mut();
     let create = method::<CreateCompute>(device, 0x58);
     assert_eq!(
@@ -48,7 +53,7 @@ fn pipeline(device: This) -> This {
 }
 
 /// A shader-visible view heap of 16 descriptors on `device`, and its start.
-fn view_heap(device: This) -> (This, u64) {
+pub(super) fn view_heap(device: This) -> (This, u64) {
     let desc = [0u32, 16, 1, 0];
     let mut heap = core::ptr::null_mut();
     let create = method::<CreateHeap>(device, 0x70);
@@ -63,7 +68,7 @@ fn view_heap(device: This) -> (This, u64) {
 }
 
 /// Waits, at most ten seconds, until the pipeline at `this` is ready.
-fn ready(this: This) {
+pub(super) fn ready(this: This) {
     let deadline = Instant::now() + Duration::from_secs(10);
     // SAFETY: a live pipeline of the test's.
     while unsafe { crate::xbox::pipeline::request(this) }.is_err() {

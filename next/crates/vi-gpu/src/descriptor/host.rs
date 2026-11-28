@@ -105,6 +105,100 @@ pub fn dxgi_format(format: Format) -> Option<DXGI_FORMAT> {
         .map(|at| FORMATS[at].1)
 }
 
+/// Every GFX10 format number this crate maps, with its DXGI format.
+pub fn mapped_formats() -> impl Iterator<Item = (Format, DXGI_FORMAT)> {
+    FORMATS.iter().map(|&(n, f)| (Format(n), f))
+}
+
+/// The bytes of one element of a mapped GFX10 format, and its channels.
+#[must_use]
+pub fn format_shape(format: Format) -> Option<(u32, usize)> {
+    dxgi_format(format)?;
+    Some(match format.0 {
+        1..=6 => (1, 1),
+        7..=13 => (2, 1),
+        14..=19 => (2, 2),
+        20..=22 => (4, 1),
+        23..=29 => (4, 2),
+        36 => (4, 3),
+        50..=61 => (4, 4),
+        62..=64 => (8, 2),
+        65..=71 => (8, 4),
+        72..=74 => (12, 3),
+        _ => (16, 4),
+    })
+}
+
+/// Whether `swizzle` reads a format of `channels` channels as it is: each
+/// of its channels from itself, each missing one as itself or the value a
+/// load gives it anyway (0, and 1 for alpha). An unordered access view
+/// has no component mapping, so only such views can be written.
+#[must_use]
+pub fn plain_swizzle(swizzle: Swizzle, channels: usize) -> bool {
+    let own = [Channel::X, Channel::Y, Channel::Z, Channel::W];
+    let missing = [Channel::Zero, Channel::Zero, Channel::Zero, Channel::One];
+    (0..4).all(|at| {
+        let c = swizzle.0[at];
+        c == own[at] || (at >= channels && c == missing[at])
+    })
+}
+
+/// The elements of a typed view of `view` whose elements are `element`
+/// bytes: records of that size when the stride is 0 (records count
+/// bytes), else the records, whose stride must be the element's size.
+/// `None` for an empty view or another stride.
+#[must_use]
+pub fn typed_elements(view: &BufferView, element: u32) -> Option<u32> {
+    let elements = match view.stride {
+        0 => view.records / element.max(1),
+        s if s == element => view.records,
+        _ => return None,
+    };
+    (elements > 0).then_some(elements)
+}
+
+/// A typed shader resource view of `elements` elements of `format` from
+/// element 0, read through `swizzle`.
+#[must_use]
+pub fn typed_srv_desc(
+    format: DXGI_FORMAT,
+    elements: u32,
+    swizzle: Swizzle,
+) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: component_mapping(swizzle),
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: 0,
+                NumElements: elements,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+            },
+        },
+    }
+}
+
+/// A typed unordered access view of `elements` elements of `format` from
+/// element 0.
+#[must_use]
+pub fn typed_uav_desc(format: DXGI_FORMAT, elements: u32) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: elements,
+                StructureByteStride: 0,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+            },
+        },
+    }
+}
+
 /// D3D12's `Shader4ComponentMapping` for console destination selects.
 #[must_use]
 pub fn component_mapping(swizzle: Swizzle) -> u32 {
@@ -318,6 +412,63 @@ mod tests {
         s.mip_filter = 0;
         let d = sampler_desc(&s);
         assert!((d.MaxLOD - d.MinLOD).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn every_mapped_format_has_a_shape_of_its_dxgi_formats_size() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_FLOAT;
+        for (number, _) in mapped_formats() {
+            let (bytes, channels) = format_shape(number).unwrap();
+            assert!(bytes.is_power_of_two() || bytes == 12, "{number:?}");
+            assert!((1..=4).contains(&channels));
+        }
+        assert_eq!(format_shape(Format(29)), Some((4, 2)));
+        assert_eq!(dxgi_format(Format(29)), Some(DXGI_FORMAT_R16G16_FLOAT));
+        assert_eq!(format_shape(Format(77)), Some((16, 4)));
+        assert_eq!(format_shape(Format(3)), None, "a scaled format");
+    }
+
+    #[test]
+    fn a_written_typed_view_needs_a_swizzle_that_reads_it_as_it_is() {
+        use Channel::{One, W, X, Y, Z, Zero};
+        assert!(plain_swizzle(Swizzle::IDENTITY, 4));
+        assert!(plain_swizzle(Swizzle([X, Zero, Zero, One]), 1));
+        assert!(plain_swizzle(Swizzle([X, Y, Z, W]), 2));
+        assert!(!plain_swizzle(Swizzle([X, Zero, Zero, One]), 4));
+        assert!(!plain_swizzle(Swizzle([Z, Y, X, W]), 4), "a channel order");
+        assert!(!plain_swizzle(Swizzle([X, One, Zero, One]), 1));
+    }
+
+    #[test]
+    fn typed_views_count_elements_of_their_format() {
+        let mut view = BufferView {
+            base: 0x1000,
+            stride: 0,
+            records: 64,
+            format: Format(77),
+            swizzle: Swizzle::IDENTITY,
+            swizzle_bits: 0,
+            index_stride: 0,
+            add_tid: false,
+            oob_select: 3,
+        };
+        assert_eq!(typed_elements(&view, 16), Some(4), "bytes, when unstrided");
+        view.stride = 16;
+        view.records = 5;
+        assert_eq!(typed_elements(&view, 16), Some(5), "records of the element");
+        view.stride = 32;
+        assert_eq!(
+            typed_elements(&view, 16),
+            None,
+            "a stride no typed view has"
+        );
+        view.stride = 0;
+        view.records = 8;
+        assert_eq!(typed_elements(&view, 16), None, "empty");
+        let uav = typed_uav_desc(DXGI_FORMAT_R32G32B32A32_FLOAT, 4);
+        // SAFETY: the union holds a buffer view.
+        assert_eq!(unsafe { uav.Anonymous.Buffer.NumElements }, 4);
+        assert_eq!(uav.Format, DXGI_FORMAT_R32G32B32A32_FLOAT);
     }
 
     #[test]

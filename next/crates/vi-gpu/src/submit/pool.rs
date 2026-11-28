@@ -17,7 +17,10 @@
 //! the highest epoch whose every recording has completed on the GPU or
 //! been discarded, so a stamp at or below it is no longer read by any
 //! list, on any queue. This is what lets descriptor slots and released
-//! resources be reused without knowing which queue will run a list.
+//! resources be reused without knowing which queue will run a list. One
+//! recording held open for long holds that epoch down for everything
+//! stamped after it, so memory each recording takes for itself asks for
+//! the epochs still held instead ([`CommandPool::held_epochs`]).
 //!
 //! **Threads.** Title threads record at once, so the pool is shared by
 //! reference and takes no lock: a list is claimed by an atomic exchange,
@@ -209,6 +212,24 @@ impl CommandPool {
             .map(|s| s.epoch.load(Ordering::SeqCst))
             .min();
         oldest.map_or(latest, |e| e.saturating_sub(1).min(latest))
+    }
+
+    /// The epochs of the recordings that may still be read, written into
+    /// `out`: being recorded, or submitted and not yet complete (a list
+    /// whose submission could not be tracked is not counted, as in
+    /// [`CommandPool::retired_epoch`]). A stamp of an epoch not among
+    /// them, and no higher than [`CommandPool::epoch`], is read by no
+    /// list.
+    pub fn held_epochs<'a>(&self, out: &'a mut [u64; MAX_COMMAND_LISTS as usize]) -> &'a [u64] {
+        let mut n = 0;
+        for shared in self.entries().map(|e| &e.shared) {
+            let held = shared.busy.load(Ordering::SeqCst) || shared.pending.load(Ordering::SeqCst);
+            if held && shared.retire_at.load(Ordering::SeqCst) != u64::MAX && n < out.len() {
+                out[n] = shared.epoch.load(Ordering::SeqCst);
+                n += 1;
+            }
+        }
+        &out[..n]
     }
 
     /// A list to record into, reset, whose last submission has completed.
