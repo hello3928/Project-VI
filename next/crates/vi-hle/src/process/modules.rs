@@ -512,23 +512,40 @@ pub(crate) unsafe extern "system" fn free_library(module: HMODULE) -> BOOL {
 /// The title code that called the export running this, as `module+rva`
 /// (the first return address in a title image), for logs.
 pub(crate) fn caller() -> String {
-    const FRAMES: u32 = 16;
+    title_frames(1)
+}
+
+/// As [`caller`], with the title frames above it too (up to three, the
+/// nearest first): a call through a stub shared by many callers names
+/// them.
+pub(crate) fn callers() -> String {
+    title_frames(3)
+}
+
+/// The first `count` return addresses in title images, as `module+rva`,
+/// joined by ` < `.
+fn title_frames(count: usize) -> String {
+    const FRAMES: u32 = 24;
     let mut frames = [std::ptr::null_mut(); FRAMES as usize];
     // SAFETY: our writable array of `FRAMES` entries.
     let captured =
         unsafe { RtlCaptureStackBackTrace(0, FRAMES, frames.as_mut_ptr(), std::ptr::null_mut()) };
     let images = runtime().title_images();
     let captured = frames.get(..usize::from(captured)).unwrap_or(&[]);
-    for &frame in captured {
-        let address = frame as usize;
-        if let Some(image) = images
-            .as_ref()
-            .and_then(|images| images.containing(address))
-        {
-            return format!("{}+{:#x}", image.name(), address - image.base());
-        }
+    let named: Vec<String> = captured
+        .iter()
+        .filter_map(|&frame| {
+            let address = frame as usize;
+            let image = images.as_ref()?.containing(address)?;
+            Some(format!("{}+{:#x}", image.name(), address - image.base()))
+        })
+        .take(count)
+        .collect();
+    if named.is_empty() {
+        String::from("(not title code)")
+    } else {
+        named.join(" < ")
     }
-    String::from("(not title code)")
 }
 
 /// Whether `path` names `file` (case ignored).

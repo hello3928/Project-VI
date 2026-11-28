@@ -1,0 +1,282 @@
+//! The runtime areas, called through their objects' slots as title code
+//! calls them.
+
+use std::ffi::c_void;
+
+use windows_sys::core::GUID;
+
+use super::async_call::AsyncBlock;
+use super::object::{AreaObject, This, method};
+use super::{display, gdk, local_storage, network, package, query_api_impl, task_api, user};
+use crate::com::{E_ABORT, E_FAIL, E_NOT_SUFFICIENT_BUFFER, E_NOTIMPL, HRESULT, S_OK};
+
+/// The object `QueryApiImpl` serves for the pair.
+fn query(provider: u128, interface: u128) -> &'static AreaObject {
+    let (provider, interface) = (GUID::from_u128(provider), GUID::from_u128(interface));
+    let mut out: *mut c_void = std::ptr::null_mut();
+    // SAFETY: our GUIDs and a local.
+    let hr = unsafe { query_api_impl(&raw const provider, &raw const interface, &raw mut out) };
+    assert_eq!(hr, S_OK);
+    // SAFETY: the address of one of our static objects.
+    unsafe { &*out.cast::<AreaObject>() }
+}
+
+/// Slot `offset` of `object`, typed `F`.
+fn slot<F: Copy>(object: &AreaObject, offset: usize) -> F {
+    // SAFETY: the tests name slots the tables have, with their signatures.
+    unsafe { method::<F>(object, offset) }
+}
+
+type Begin = extern "system" fn(This, *mut AsyncBlock) -> HRESULT;
+type Status = extern "system" fn(This, *mut AsyncBlock, u8) -> HRESULT;
+
+/// The status of `block`'s call, waited for.
+fn wait(block: &mut AsyncBlock) -> HRESULT {
+    let tasks = query(task_api::PROVIDER, task_api::PROVIDER);
+    slot::<Status>(tasks, 0x18)(tasks, block, 1)
+}
+
+#[test]
+fn the_task_queue_area_runs_callbacks_through_its_slots() {
+    type Create = extern "system" fn(This, u32, u32, *mut usize) -> HRESULT;
+    type Submit = extern "system" fn(
+        This,
+        usize,
+        u32,
+        *mut c_void,
+        Option<super::queue::Callback>,
+    ) -> HRESULT;
+    type Dispatch = extern "system" fn(This, usize, u32, u32) -> u8;
+    type Close = extern "system" fn(This, usize);
+    type Missing = extern "system" fn(This) -> HRESULT;
+    let area = query(task_api::PROVIDER, task_api::PROVIDER);
+    let mut queue = 0;
+    assert_eq!(slot::<Create>(area, 0x60)(area, 0, 0, &raw mut queue), S_OK);
+    let probe = super::queue::tests::Probe::default();
+    let submit = slot::<Submit>(area, 0x90);
+    assert_eq!(
+        submit(
+            area,
+            queue,
+            0,
+            probe.context(),
+            Some(super::queue::tests::record)
+        ),
+        S_OK
+    );
+    assert_eq!(slot::<Dispatch>(area, 0x80)(area, queue, 0, 0), 1);
+    assert_eq!(probe.ran(), 1);
+    slot::<Close>(area, 0x88)(area, queue);
+    assert!(gdk().tasks().queues().get(queue).is_err());
+    assert_eq!(slot::<Missing>(area, 0x40)(area), E_NOTIMPL);
+}
+
+#[test]
+fn the_local_user_is_added_signed_in_and_named() {
+    type Add = extern "system" fn(This, u32, *mut AsyncBlock) -> HRESULT;
+    type AddResult = extern "system" fn(This, *mut AsyncBlock, *mut usize) -> HRESULT;
+    type GetId = extern "system" fn(This, usize, *mut u64) -> HRESULT;
+    type Gamertag = extern "system" fn(This, usize, u32, usize, *mut u8, *mut usize) -> HRESULT;
+    type Find = extern "system" fn(This, u64, *mut usize) -> HRESULT;
+    // Grand Theft Auto VI asks with the provider's id as the interface.
+    let area = query(user::PROVIDER, user::PROVIDER);
+    let mut block = AsyncBlock::on(0);
+    assert_eq!(slot::<Add>(area, 0x38)(area, 1, &raw mut block), S_OK);
+    assert_eq!(wait(&mut block), S_OK);
+    let mut handle = 0;
+    assert_eq!(
+        slot::<AddResult>(area, 0x40)(area, &raw mut block, &raw mut handle),
+        S_OK
+    );
+    assert_ne!(handle, 0);
+    assert!(!gdk().tasks().is_filed(&raw mut block));
+    let mut xuid = 0;
+    assert_eq!(slot::<GetId>(area, 0x58)(area, handle, &raw mut xuid), S_OK);
+    assert_eq!(xuid, user::XUID);
+    let mut found = 0;
+    assert_eq!(
+        slot::<Find>(area, 0x60)(area, user::XUID, &raw mut found),
+        S_OK
+    );
+    assert_eq!(found, handle);
+    assert_eq!(
+        slot::<Find>(area, 0x60)(area, 5, &raw mut found),
+        user::USER_NOT_FOUND
+    );
+    let gamertag = query(user::PROVIDER, user::GAMERTAG_IID);
+    let (mut name, mut used) = ([0xFF_u8; 16], 0);
+    let get = slot::<Gamertag>(gamertag, 0x18);
+    assert_eq!(
+        get(gamertag, handle, 0, 16, name.as_mut_ptr(), &raw mut used),
+        S_OK
+    );
+    assert_eq!(&name[..used], b"Player\0");
+    assert_eq!(
+        get(gamertag, handle, 2, 16, name.as_mut_ptr(), &raw mut used),
+        S_OK
+    );
+    assert_eq!(&name[..used], b"\0", "no modern suffix");
+    let short = get(gamertag, handle, 0, 2, name.as_mut_ptr(), &raw mut used);
+    assert_eq!(short, E_NOT_SUFFICIENT_BUFFER);
+}
+
+#[test]
+fn privileges_are_granted_and_tokens_fail_offline() {
+    type Check = extern "system" fn(This, usize, u32, u32, *mut u8, *mut u32) -> HRESULT;
+    type Age = extern "system" fn(This, usize, *mut u32) -> HRESULT;
+    type Token = extern "system" fn(
+        This,
+        usize,
+        u32,
+        *const u8,
+        *const u8,
+        usize,
+        *const c_void,
+        usize,
+        *const c_void,
+        *mut AsyncBlock,
+    ) -> HRESULT;
+    let area = query(user::PROVIDER, user::IID);
+    let (mut has, mut reason) = (0_u8, 9_u32);
+    assert_eq!(
+        slot::<Check>(area, 0xa0)(area, 1, 0, 254, &raw mut has, &raw mut reason),
+        S_OK
+    );
+    assert_eq!((has, reason), (1, 0));
+    let mut age = 0;
+    assert_eq!(slot::<Age>(area, 0x98)(area, 1, &raw mut age), S_OK);
+    assert_eq!(age, 3, "adult");
+    let mut block = AsyncBlock::on(0);
+    let (none, text) = (std::ptr::null(), std::ptr::null());
+    let url = c"https://example.invalid/".as_ptr().cast();
+    let hr = slot::<Token>(area, 0xb8)(area, 1, 0, text, url, 0, none, 0, none, &raw mut block);
+    assert_eq!(hr, S_OK);
+    assert_eq!(wait(&mut block), user::FAILED_TO_GET_TOKEN);
+    assert!(!gdk().tasks().is_filed(&raw mut block));
+}
+
+#[test]
+fn networking_is_initialised_and_reaches_nothing() {
+    type Hint = extern "system" fn(This, *mut network::ConnectivityHint) -> HRESULT;
+    type PortResult = extern "system" fn(This, *mut AsyncBlock, *mut u16) -> HRESULT;
+    type Url = extern "system" fn(This, *const u8, *mut AsyncBlock) -> HRESULT;
+    let area = query(network::PROVIDER, network::IID_2026);
+    let mut hint = network::ConnectivityHint {
+        initialized: 0,
+        ..network::OFFLINE
+    };
+    assert_eq!(slot::<Hint>(area, 0x78)(area, &raw mut hint), S_OK);
+    assert_eq!(hint, network::OFFLINE);
+    assert_eq!(size_of::<network::ConnectivityHint>(), 16);
+    let mut block = AsyncBlock::on(0);
+    assert_eq!(slot::<Begin>(area, 0x20)(area, &raw mut block), S_OK);
+    assert_eq!(wait(&mut block), S_OK);
+    let mut port = 0;
+    assert_eq!(
+        slot::<PortResult>(area, 0x28)(area, &raw mut block, &raw mut port),
+        S_OK
+    );
+    assert_eq!(port, network::UDP_PORT);
+    let mut block = AsyncBlock::on(0);
+    let url = c"https://example.invalid/".as_ptr().cast();
+    assert_eq!(slot::<Url>(area, 0x40)(area, url, &raw mut block), S_OK);
+    assert_eq!(wait(&mut block), network::UNREACHABLE);
+    assert!(!gdk().tasks().is_filed(&raw mut block));
+}
+
+#[test]
+fn the_package_is_ours_complete_and_alone() {
+    type Identifier = extern "system" fn(This, usize, *mut u8) -> HRESULT;
+    type Availability = extern "system" fn(This, *const u8, u32, usize, *mut u32) -> HRESULT;
+    type Mount = extern "system" fn(This, *const u8, *mut AsyncBlock) -> HRESULT;
+    let area = query(package::PROVIDER, package::IID_2026);
+    let mut id = [0_u8; 33];
+    assert_eq!(
+        slot::<Identifier>(area, 0x18)(area, id.len(), id.as_mut_ptr()),
+        S_OK
+    );
+    let len = id.iter().position(|&b| b == 0).unwrap();
+    assert_eq!(&id[..len], package::identifier().as_bytes());
+    assert_eq!(len, 8);
+    let mut ready = 9;
+    let find = slot::<Availability>(area, 0x60);
+    assert_eq!(find(area, id.as_ptr(), 0, 0, &raw mut ready), S_OK);
+    assert_eq!(ready, 0);
+    let other = c"FFFFFFFF".as_ptr().cast();
+    if package::identifier() != "FFFFFFFF" {
+        assert_eq!(find(area, other, 0, 0, &raw mut ready), package::NO_PACKAGE);
+    }
+    let mut block = AsyncBlock::on(0);
+    assert_eq!(
+        slot::<Mount>(area, 0x128)(area, other, &raw mut block),
+        S_OK
+    );
+    assert_eq!(wait(&mut block), package::NO_PACKAGE);
+}
+
+#[test]
+fn the_package_size_counts_every_file_below_the_folder() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("a.bin"), [0_u8; 100]).unwrap();
+    std::fs::create_dir(folder.path().join("sub")).unwrap();
+    std::fs::write(folder.path().join("sub").join("b.bin"), [0_u8; 23]).unwrap();
+    assert_eq!(package::folder_bytes(folder.path()), 123);
+}
+
+#[test]
+fn storage_space_is_the_quota_less_what_is_used_within_the_disk() {
+    let space = local_storage::space(1000, 100, u64::MAX);
+    assert_eq!(
+        (
+            space.used,
+            space.total_free,
+            space.available_free,
+            space.total
+        ),
+        (100, 900, 900, 1000)
+    );
+    let tight = local_storage::space(1000, 100, 50);
+    assert_eq!(tight.available_free, 50);
+    assert_eq!(local_storage::space(10, 20, 0).total_free, 0);
+}
+
+#[test]
+fn storage_paths_are_a_drive_root_once_mounted() {
+    type Size = extern "system" fn(This, *mut usize) -> HRESULT;
+    type Get = extern "system" fn(This, usize, *mut u8, *mut usize) -> HRESULT;
+    type Prompt = extern "system" fn(This, u64, *mut AsyncBlock) -> HRESULT;
+    let area = query(local_storage::PROVIDER, local_storage::IID_2026);
+    let Some(letter) = crate::runtime::runtime().drives().storage_drive() else {
+        // No drive mounted in this process: the path calls fail.
+        let mut size = 0;
+        assert_eq!(
+            slot::<Size>(area, 0x18)(area, &raw mut size),
+            super::NOT_SUPPORTED
+        );
+        let mut block = AsyncBlock::on(0);
+        assert_eq!(slot::<Prompt>(area, 0x30)(area, 1, &raw mut block), S_OK);
+        assert_eq!(wait(&mut block), E_ABORT);
+        return;
+    };
+    let mut size = 0;
+    assert_eq!(slot::<Size>(area, 0x18)(area, &raw mut size), S_OK);
+    assert_eq!(size, 4);
+    let (mut path, mut used) = ([0_u8; 4], 0);
+    assert_eq!(
+        slot::<Get>(area, 0x20)(area, 3, path.as_mut_ptr(), &raw mut used),
+        E_FAIL
+    );
+    assert_eq!(
+        slot::<Get>(area, 0x20)(area, 4, path.as_mut_ptr(), &raw mut used),
+        S_OK
+    );
+    assert_eq!(char::from(path[0]), letter);
+}
+
+#[test]
+fn hdr_stays_off() {
+    type Hdr = extern "system" fn(This, u32, *mut c_void) -> u32;
+    let area = query(display::HDR_PROVIDER, display::HDR_IID);
+    let hdr = slot::<Hdr>(area, 0x20)(area, 0, std::ptr::null_mut());
+    assert_eq!(hdr, display::HDR_DISABLED);
+}

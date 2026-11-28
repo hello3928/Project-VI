@@ -203,6 +203,7 @@ fn tear_down(rt: &Runtime, images: Arc<TitleImages>, crash: &CrashReporter) -> b
         return false;
     }
     rt.memory().clear_allocation_hook_table();
+    rt.gdk().release();
     let Some(images) = Arc::into_inner(images) else {
         println!("teardown       the images are still referenced: they stay mapped");
         return false;
@@ -240,6 +241,16 @@ fn log_counts(rt: &Runtime, crash: &CrashReporter) {
     let handles = rt.stats();
     let memory = rt.memory().stats();
     let (reports, unreported) = crash.counts();
+    let gdk = rt.gdk().stats();
+    println!(
+        "gdk            {} task queues, {} callbacks waiting ({} delayed), {} async calls, \
+         {} async work scheduled",
+        gdk.queues,
+        gdk.pending_callbacks,
+        gdk.delayed_callbacks,
+        gdk.async_calls,
+        gdk.scheduled_work,
+    );
     println!(
         "counts         {} title handles open (peak {}), {} heap blocks ({} bytes), \
          {} at-exit functions, {reports} crash reports ({unreported} more not written)",
