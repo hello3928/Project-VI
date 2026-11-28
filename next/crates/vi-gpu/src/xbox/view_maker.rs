@@ -245,15 +245,26 @@ impl TitleViews<'_> {
         let (key, offset) = self.gpu.resources().at_address(view.base)?;
         let texture = self.gpu.resources().texture(key).filter(|_| offset == 0)?;
         if self.access.writes() {
-            if texture.desc().Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-                return None;
+            let mut uav = image_views::uav(view, &texture);
+            // A depth texture's views write its twin (`crate::texture::twin`).
+            let (twin, made) = texture.twin(device);
+            if made {
+                self.gpu.texture_counts().twin_made();
             }
-            let uav = image_views::uav(view, &texture);
-            // SAFETY: a view of a live host texture made to allow it, in
-            // its shape, into a claimed slot of the cache's live heap.
+            let written = if let Some(twin) = twin {
+                uav.Format = twin.format();
+                twin.resource()
+            } else if texture.desc().Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
+                texture.resource()
+            } else {
+                return None;
+            };
+            // SAFETY: a view of a live host texture (or its twin) made to
+            // allow it, in its shape, into a claimed slot of the cache's
+            // live heap.
             unsafe {
                 device.CreateUnorderedAccessView(
-                    texture.resource(),
+                    written,
                     None::<&ID3D12Resource>,
                     Some(&raw const uav),
                     dest,

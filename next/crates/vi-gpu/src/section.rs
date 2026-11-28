@@ -18,12 +18,18 @@
 //! the title frees and maps again is opened afresh. No lock is held while
 //! D3D12 opens a heap or places a buffer.
 //!
+//! Memory freed while a heap is open on it is not given back: its
+//! section stays, with its commit. So title memory a heap may be open on
+//! is freed through [`SectionHeaps::free_when_closed`]: the free waits on
+//! the heap, and runs once the last reference to it is let go of, after
+//! the heap is closed.
+//!
 //! What this does not do: open memory that is not committed (reserved
 //! sections, or a buffer that spans two mappings), or a mapping larger
 //! than a heap may be ([`MAX_SECTION_HEAP_BYTES`]). Those buffers get a
 //! copied home (`crate::buffer`).
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -44,16 +50,38 @@ pub const MAX_SECTION_HEAP_BYTES: u64 = (4 << 30) - (64 << 10);
 /// 4,096 sections).
 pub const MAX_SECTION_HEAPS: usize = 4_096;
 
+/// The most heaps kept track of while they may be open: those open, and
+/// those forgotten but still held for the GPU.
+pub const MAX_ALIVE_HEAPS: usize = 2 * MAX_SECTION_HEAPS;
+
+/// The most frees of title memory one mapping holds back.
+pub const MAX_HELD_FREES: usize = 65_536;
+
+/// What a mapping holds back until its heap is closed: frees of title
+/// memory in it ([`SectionHeaps::free_when_closed`]), each a value whose
+/// drop frees.
+#[derive(Default)]
+struct HeldFrees(Mutex<Vec<Box<dyn Send>>>);
+
+impl core::fmt::Debug for HeldFrees {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let held = self.0.lock().unwrap_or_else(PoisonError::into_inner).len();
+        f.debug_tuple("HeldFrees").field(&held).finish()
+    }
+}
+
 /// A mapping of title memory opened as a heap, and the buffer over all of
 /// it.
 #[derive(Debug)]
 pub struct SectionBuffer {
-    // The buffer is released before the heap it is placed in.
+    // The buffer is released before the heap it is placed in, and the
+    // heap before the memory under it is freed.
     buffer: ID3D12Resource,
     heap: ID3D12Heap,
     base: u64,
     bytes: u64,
     gpu: u64,
+    held: HeldFrees,
 }
 
 // SAFETY: free-threaded COM objects and plain numbers.
@@ -113,6 +141,9 @@ struct Open {
 pub struct SectionHeaps {
     device: ID3D12Device3,
     open: Mutex<Vec<Option<Open>>>,
+    /// Every heap made that may still be open: those the table forgot
+    /// stay open while lists or released buffers' homes hold them.
+    alive: Mutex<Vec<Weak<SectionBuffer>>>,
 }
 
 /// How many mappings are open and their bytes together.
@@ -140,7 +171,57 @@ impl SectionHeaps {
         Ok(Self {
             device,
             open: Mutex::new(open),
+            alive: Mutex::new(Vec::with_capacity(MAX_ALIVE_HEAPS)),
         })
+    }
+
+    /// Frees title memory `at..at + len` by dropping `free` once no heap
+    /// is open on it: at once when none is, else when the last reference
+    /// to the heap is let go of (the heap is closed first). Memory freed
+    /// under an open heap is not given back to the system (the section
+    /// stays, with its commit), so every free of memory a heap may be
+    /// open on comes here.
+    pub fn free_when_closed(&self, at: u64, len: u64, free: Box<dyn Send>) {
+        let holder = {
+            let mut alive = self.alive.lock().unwrap_or_else(PoisonError::into_inner);
+            alive.retain(|w| w.strong_count() > 0);
+            alive
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|b| b.offset_of(at, len).is_some())
+        };
+        let Some(holder) = holder else {
+            drop(free);
+            return;
+        };
+        let mut held = holder.held.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.len() >= MAX_HELD_FREES {
+            drop(held);
+            tracing::warn!(
+                at,
+                "too many frees held back by one heap; title memory freed under it"
+            );
+            drop(free);
+            return;
+        }
+        held.push(free);
+        drop(held);
+        // The last reference may be this one: the heap closes, then the
+        // memory is freed, here with no lock held.
+        drop(holder);
+    }
+
+    /// Notes heap `made` as alive, for [`SectionHeaps::free_when_closed`].
+    fn note_alive(&self, made: &Arc<SectionBuffer>) {
+        let mut alive = self.alive.lock().unwrap_or_else(PoisonError::into_inner);
+        if alive.len() >= MAX_ALIVE_HEAPS {
+            alive.retain(|w| w.strong_count() > 0);
+        }
+        if alive.len() < MAX_ALIVE_HEAPS {
+            alive.push(Arc::downgrade(made));
+        } else {
+            tracing::warn!("too many heaps alive; memory under one may be freed while it is open");
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Option<Open>>> {
@@ -179,6 +260,8 @@ impl SectionHeaps {
             buffer: Arc::clone(&made),
             users: 1,
         });
+        drop(open);
+        self.note_alive(&made);
         Ok((made, true))
     }
 
@@ -300,6 +383,7 @@ impl SectionHeaps {
             base,
             bytes,
             gpu,
+            held: HeldFrees::default(),
         })
     }
 }

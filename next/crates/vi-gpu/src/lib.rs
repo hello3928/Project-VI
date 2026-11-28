@@ -15,7 +15,8 @@
 //!   the copied home where a section cannot be opened.
 //! - [`texture`]: host textures, detiled from title memory and again when
 //!   it changes: by [`detile`], the GPU pass, where the memory is a
-//!   section open for a title buffer, else on the CPU.
+//!   section open for a title buffer, else on the CPU; [`widen`] the
+//!   texels of the ones the host holds in a wider format.
 //! - [`shader`]: the translator seam pipelines are built through, and
 //!   [`hlsl_translator`] the translator runners install (`vi_shader` and
 //!   DXC); and
@@ -50,12 +51,15 @@ pub mod section;
 pub mod shader;
 pub mod submit;
 pub mod texture;
+pub mod widen;
 mod window;
 pub mod xbox;
 
 pub use breadcrumbs::{CommandKind, ListProgress, Marker, ShaderHashes};
 pub use debug_layer::{DebugCounts, DebugOptions};
-pub use device::{AdapterChoice, Caps, HostDevice, PORTABLE_VIEW_DESCRIPTORS};
+pub use device::{
+    AdapterChoice, Caps, DXGI_FORMATS, HostDevice, PORTABLE_VIEW_DESCRIPTORS, TextureFormats,
+};
 pub use error::{GpuError, Result};
 pub use hlsl_translator::HlslTranslator;
 pub use submit::{CommandPool, DeviceLostReport, Queue, Recording, Ticket};

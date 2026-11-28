@@ -29,12 +29,15 @@ use crate::section::SectionBuffer;
 
 impl HostTexture {
     /// Whether the GPU pass can detile it: an addressable layout under
-    /// 4 GiB.
+    /// 4 GiB, in the title's own texel format (the pass does not widen
+    /// texels, `crate::widen`).
     #[must_use]
     pub fn detiles_on_gpu(&self) -> bool {
-        self.layout
-            .as_ref()
-            .is_some_and(|l| l.is_addressable() && u32::try_from(l.size()).is_ok())
+        self.widening.is_none()
+            && self
+                .layout
+                .as_ref()
+                .is_some_and(|l| l.is_addressable() && u32::try_from(l.size()).is_ok())
     }
 
     /// Records its upload into `list` by the GPU pass `detiler`, reading

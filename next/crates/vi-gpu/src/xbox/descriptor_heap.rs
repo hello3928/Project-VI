@@ -158,6 +158,9 @@ impl Drop for DescriptorHeapBody {
         {
             tracing::warn!(%error, "a descriptor heap was not in the cache");
         }
+        if let Some(memory) = self.memory.take() {
+            gpu.free_title_memory(memory);
+        }
     }
 }
 

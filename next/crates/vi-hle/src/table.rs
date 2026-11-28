@@ -300,6 +300,12 @@ pub(crate) const EXPORTS: &[Export] = &[
         files::io::cancel_io_ex as *const (),
     ),
     ours(Kernel, "CloseHandle", Sync, sync::close_handle as *const ()),
+    ours(
+        Kernel,
+        "CoCreateInstance",
+        Audio,
+        crate::audio::endpoint::co_create_instance as *const (),
+    ),
     ours(Kernel, "CopyFileW", Files, files::copy_file_w as *const ()),
     ours(
         Kernel,

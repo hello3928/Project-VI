@@ -52,6 +52,7 @@ use crate::xbox::pipeline::Shaders;
 use crate::xbox::pipeline_build::Builder;
 use crate::xbox::resources::{Home, MAX_RESOURCES, ResourceKey, Resources};
 use crate::xbox::targets::TargetHeaps;
+use crate::xbox::textures::{TextureCounts, TextureTally};
 
 /// Host view slots: well above what a frame references, and a sixteenth
 /// of NVIDIA's cap.
@@ -100,6 +101,8 @@ pub struct GpuDiagnostics {
     pub page_views: (usize, usize),
     /// Staging buffers kept for the GPU.
     pub staging: usize,
+    /// What became of title textures' host textures so far.
+    pub textures: TextureTally,
     /// User-data ring blocks held by recordings, and the ring's blocks.
     pub ring_blocks: (usize, usize),
 }
@@ -185,6 +188,8 @@ pub(crate) struct Gpu {
     no_buffer: RateLimited,
     /// A title buffer got a copied home.
     copied: RateLimited,
+    /// What became of title textures' host textures.
+    texture_counts: TextureCounts,
     /// `PVI_CAPTURE`'s worker (`crate::xbox::capture`).
     capture: Option<capture::Worker>,
     /// The GPU detiling pass, compiled at its first use (`None`: it
@@ -257,7 +262,7 @@ impl Gpu {
             views: Mutex::new(views),
             samplers: Mutex::new(samplers),
             host_heaps,
-            builder: Builder::new(host.device(), &roots)?,
+            builder: Builder::new(host.device(), host.caps().textures, &roots)?,
             roots,
             ring: UserDataRing::new(host.device())?,
             pages: PageViews::new(host.device())?,
@@ -285,6 +290,7 @@ impl Gpu {
             copied: RateLimited::new(
                 "a title buffer is not in memory that opens as a heap; it is copied in",
             ),
+            texture_counts: TextureCounts::default(),
             capture: capture::Worker::from_env(),
             detiler: OnceLock::new(),
             detiles: AtomicU64::new(0),
@@ -299,6 +305,11 @@ impl Gpu {
     /// The host device.
     pub(crate) fn device(&self) -> &ID3D12Device {
         &self.device
+    }
+
+    /// What became of title textures' host textures.
+    pub(crate) fn texture_counts(&self) -> &TextureCounts {
+        &self.texture_counts
     }
 
     /// What the host device can do.
@@ -536,9 +547,9 @@ impl Gpu {
     /// once more for the upload and released at once after; its placed
     /// buffer, which keeps the heap and the memory, and the buffer of rows
     /// are kept until the list has run. A section is not opened for a
-    /// texture alone: memory freed while a heap is open on it is not
-    /// given back (`docs/textures.md`), and a texture's home outlives the
-    /// title's free of its memory.
+    /// texture alone yet (`docs/textures.md`); title memory freed under an
+    /// open heap waits for it ([`Gpu::free_title_memory`]), so one could
+    /// be.
     ///
     /// # Errors
     /// What the pass's upload fails with.
@@ -584,6 +595,15 @@ impl Gpu {
     #[cfg(test)]
     pub(crate) fn detiled_on_gpu(&self) -> u64 {
         self.detiles.load(Ordering::Relaxed)
+    }
+
+    /// Frees title memory `memory` of a released resource or heap once no
+    /// heap is open on it (`SectionHeaps::free_when_closed`): a released
+    /// buffer's home keeps its mapping's heap open for the GPU after the
+    /// title lets go of it.
+    pub(crate) fn free_title_memory(&self, memory: crate::xbox::hle::TitleAllocation) {
+        let (at, bytes) = (memory.address(), memory.bytes());
+        self.sections.free_when_closed(at, bytes, Box::new(memory));
     }
 
     /// One title buffer less uses `buffer`'s mapping; the last one unmaps
@@ -725,6 +745,7 @@ impl Gpu {
             dying_tables,
             page_views: self.pages.counts(),
             staging: self.kept_count(),
+            textures: self.texture_counts.tally(),
             ring_blocks: self.ring.counts(self.pool()),
             lists: self.pool().counts(),
             resources,

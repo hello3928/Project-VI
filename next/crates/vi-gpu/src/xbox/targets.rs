@@ -15,8 +15,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_RENDER_TARGET_VIEW_DESC, ID3D12DescriptorHeap,
-    ID3D12Device,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_RENDER_TARGET_VIEW_DESC,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    ID3D12DescriptorHeap, ID3D12Device,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
@@ -116,9 +117,20 @@ pub(crate) fn resolve(gpu: &Gpu, handle: u64) -> Option<Target> {
     // uses the view.
     let key = unsafe { resource::resource(this) }.key();
     let texture = gpu.resources().texture(key)?;
+    let depth = record.tag == DEPTH_TAG;
+    let allowed = if depth {
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+    } else {
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+    };
+    // A host texture made without the use (`crate::xbox::textures`)
+    // takes no such view.
+    if texture.desc().Flags.0 & allowed.0 == 0 {
+        return None;
+    }
     Some(Target {
         texture,
-        depth: record.tag == DEPTH_TAG,
+        depth,
         desc: (record.described != 0).then_some(record.desc),
     })
 }
@@ -159,7 +171,8 @@ pub(crate) fn write(gpu: &Gpu, target: &Target) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         // of plain data, as the title wrote them.
         let mut desc: D3D12_RENDER_TARGET_VIEW_DESC = unsafe { core::mem::transmute(words) };
         let format = u32::try_from(desc.Format.0).unwrap_or(0);
-        desc.Format = DXGI_FORMAT(formats::host_format(format).cast_signed());
+        let host = formats::target_format(format, &gpu.caps().textures);
+        desc.Format = DXGI_FORMAT(host.cast_signed());
         desc
     });
     let pointer = desc.as_ref().map(|d| &raw const *d);

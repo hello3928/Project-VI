@@ -76,7 +76,7 @@ fn texture(device: &ID3D12Device, pixels: &[u8]) -> HostTexture {
         mode: SwizzleMode::Linear,
     };
     let at = pixels.as_ptr().expose_provenance() as u64;
-    HostTexture::new(device, &desc, at, pixels.len() as u64, Some(surface)).unwrap()
+    HostTexture::new(device, &desc, at, pixels.len() as u64, Some(surface), None).unwrap()
 }
 
 #[test]

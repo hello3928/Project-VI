@@ -165,6 +165,163 @@ fn placed_resources_keep_their_heap_and_alias() {
     assert_eq!(live_objects(), before);
 }
 
+/// The console memory sections alive and their bytes (all committed).
+fn console_sections() -> (usize, u64) {
+    let stats = vi_hle::runtime().memory().stats().console;
+    (stats.sections, stats.section_bytes)
+}
+
+#[test]
+fn buffers_released_under_open_heaps_give_their_sections_and_commit_back() {
+    const BUFFERS: usize = 64;
+    let _serial = serial();
+    let Some(device) = device() else {
+        return;
+    };
+    let owner = DeviceRef::new(device);
+    let gpu = owner.gpu();
+    gpu.retire();
+    let (sections, heaps) = (console_sections(), gpu.sections().counts());
+    let buffers: Vec<This> = (0..BUFFERS)
+        .map(|_| committed_buffer(device, 256))
+        .collect();
+    assert!(
+        console_sections().0 > sections.0,
+        "the buffers made sections"
+    );
+    assert!(
+        gpu.sections().counts().heaps > heaps.heaps,
+        "and opened heaps"
+    );
+    for buffer in buffers {
+        release(buffer, 1);
+    }
+    assert!(
+        console_sections().0 > sections.0,
+        "kept while their homes are kept for the GPU"
+    );
+    gpu.retire();
+    assert_eq!(gpu.sections().counts(), heaps, "every heap closed");
+    assert_eq!(console_sections(), sections, "every section given back");
+    drop(owner);
+    release(device, 1);
+}
+
+/// A heap's memory, under buffers placed in it whose homes are kept for
+/// the GPU, is given back once they are let go of.
+#[test]
+fn a_heap_released_under_its_open_host_heap_gives_its_section_back() {
+    let _serial = serial();
+    let Some(device) = device() else {
+        return;
+    };
+    let owner = DeviceRef::new(device);
+    let gpu = owner.gpu();
+    gpu.retire();
+    let sections = console_sections();
+    let heap = heap_of_two_pages(device);
+    let (made, buffer) = place(device, heap, 0);
+    assert_eq!(made, S_OK);
+    release(heap, 1);
+    release(buffer, 1);
+    gpu.retire();
+    assert_eq!(
+        console_sections(),
+        sections,
+        "the heap's section given back"
+    );
+    drop(owner);
+    release(device, 1);
+}
+
+/// Title texture descriptions a PC's D3D12 refuses as they are, which the
+/// console makes: format, resource flags (console bits included),
+/// samples. Full-screen 2560 x 1440, as the title makes its targets.
+const REFUSED_AS_THEY_ARE: [(u32, u32, u32); 8] = [
+    // B5G5R5A1 rendered to and written: no typed unordered access to it
+    // on an RTX 3060. Console flag bits 20 and 21.
+    (86, 0x30_0005, 1),
+    // B4G4R4A4 rendered to: not a render target format there. Console
+    // flag bits 22 and 23.
+    (115, 0xC0_0001, 1),
+    // B5G6R5 written.
+    (85, 0x4, 1),
+    // The console's 10-bit float colour, sampled, rendered to, written.
+    (116, 0, 1),
+    (116, 0x1, 1),
+    (117, 0x5, 1),
+    // A multisampled texture written: D3D12 has no unordered access to
+    // multisampled textures.
+    (28, 0x5, 4),
+    // sRGB written: no host format writes sRGB.
+    (29, 0x4, 1),
+];
+
+#[test]
+fn every_texture_the_console_makes_gets_a_host_texture() {
+    let _serial = serial();
+    let before = live_objects();
+    let Some(device) = device() else {
+        return;
+    };
+    let owner = DeviceRef::new(device);
+    let gpu = owner.gpu();
+    let counts = gpu.texture_counts().tally();
+    let create = method::<CreateCommitted>(device, 0xd8);
+    let heap = HeapProperties {
+        kind: 1,
+        ..HeapProperties::default()
+    };
+    for (format, flags, samples) in REFUSED_AS_THEY_ARE {
+        let desc = ResourceDesc {
+            dimension: TEXTURE_3D - 1,
+            width: 2560,
+            height: 1440,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_count: samples,
+            flags,
+            ..ResourceDesc::default()
+        };
+        let mut out = core::ptr::null_mut();
+        let made = create(
+            device,
+            &raw const heap,
+            0,
+            &raw const desc,
+            0,
+            core::ptr::null(),
+            &iid::<ID3D12Resource>(),
+            &raw mut out,
+        );
+        assert_eq!(made, S_OK, "format {format} flags {flags:#x}");
+        // SAFETY: a live resource of ours.
+        let key = unsafe { resource(out) }.key();
+        let host = gpu.resources().texture(key);
+        let host = host.unwrap_or_else(|| panic!("format {format} flags {flags:#x}: no host"));
+        let target = flags & 0x5 != 0;
+        let (expected, _) =
+            crate::xbox::formats::texture_format(format, false, target, &gpu.caps().textures);
+        assert_eq!(
+            host.desc().Format.0,
+            expected.cast_signed(),
+            "format {format}"
+        );
+        drop(host);
+        release(out, 1);
+    }
+    let after = gpu.texture_counts().tally();
+    assert_eq!(after.refused, counts.refused, "none refused");
+    let made = (after.exact + after.wider + after.fewer_uses)
+        - (counts.exact + counts.wider + counts.fewer_uses);
+    assert_eq!(made, REFUSED_AS_THEY_ARE.len() as u64);
+    gpu.retire();
+    drop(owner);
+    release(device, 1);
+    assert_eq!(live_objects(), before);
+}
+
 #[test]
 fn allocation_info_places_resources_one_after_another() {
     let mut info = AllocationInfo::default();
