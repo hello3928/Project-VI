@@ -1,8 +1,8 @@
 use super::*;
 use crate::{ElementBytes, ElementTexels, SurfaceDesc};
 
-/// The modes with an address equation.
-const ADDRESSED: [SwizzleMode; 7] = [
+/// The modes with an address equation: all but `4KB_R_X`.
+const ADDRESSED: [SwizzleMode; 15] = [
     SwizzleMode::Linear,
     SwizzleMode::Sw256bS,
     SwizzleMode::Sw256bD,
@@ -10,6 +10,14 @@ const ADDRESSED: [SwizzleMode; 7] = [
     SwizzleMode::Sw4kbD,
     SwizzleMode::Sw64kbS,
     SwizzleMode::Sw64kbD,
+    SwizzleMode::Sw64kbST,
+    SwizzleMode::Sw64kbDT,
+    SwizzleMode::Sw4kbSX,
+    SwizzleMode::Sw4kbDX,
+    SwizzleMode::Sw64kbZX,
+    SwizzleMode::Sw64kbSX,
+    SwizzleMode::Sw64kbDX,
+    SwizzleMode::Sw64kbRX,
 ];
 
 /// Synthetic surfaces for one mode and element size: odd extents, mip
@@ -209,16 +217,22 @@ fn short_buffers_and_missing_subresources_are_refused() {
 }
 
 #[test]
-fn xor_and_multisampled_layouts_are_not_copied() {
-    let d = SurfaceDesc::texture_2d(64, 64, 1, ElementBytes::B4, SwizzleMode::Sw64kbDX);
-    let l = Layout::new(&d).unwrap();
-    let tiled = vec![0; usize::try_from(l.size()).unwrap()];
-    let mut out = vec![0; 64 * 64 * 4];
-    let sub = Subresource { mip: 0, slice: 0 };
-    let pitch = l.tight_pitch(0).unwrap();
-    assert_eq!(
-        l.detile_subresource(&tiled, sub, &mut out, pitch),
-        Err(AccessError::Unaddressable(SwizzleMode::Sw64kbDX))
-    );
-    assert!(l.detile_surface(&tiled, &mut out).is_err());
+fn layouts_without_an_equation_are_not_copied() {
+    let d = SurfaceDesc::texture_2d(64, 64, 1, ElementBytes::B4, SwizzleMode::Sw4kbRX);
+    let msaa = SurfaceDesc {
+        samples: crate::Samples::X4,
+        ..SurfaceDesc::texture_2d(64, 64, 1, ElementBytes::B4, SwizzleMode::Sw64kbDX)
+    };
+    for d in [d, msaa] {
+        let l = Layout::new(&d).unwrap();
+        let tiled = vec![0; usize::try_from(l.size()).unwrap()];
+        let mut out = vec![0; 64 * 64 * 4];
+        let sub = Subresource { mip: 0, slice: 0 };
+        let pitch = l.tight_pitch(0).unwrap();
+        assert_eq!(
+            l.detile_subresource(&tiled, sub, &mut out, pitch),
+            Err(AccessError::Unaddressable(d.mode))
+        );
+        assert!(l.detile_surface(&tiled, &mut out).is_err());
+    }
 }

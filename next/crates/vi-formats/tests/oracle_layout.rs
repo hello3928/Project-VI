@@ -122,11 +122,11 @@ fn same_layout(new: &Layout, old: &old::Layout, raw: &Raw) {
     assert_eq!(new.slices(), old.slices, "slices {what}");
     assert_eq!(new.slice_size(), old.slice_size, "slice size {what}");
     assert_eq!(new.first_tail_mip(), old.first_tail_mip, "tail {what}");
-    assert_eq!(
-        new.is_addressable(),
-        old.addressable(),
-        "addressable {what}"
-    );
+    // The old runtime addresses no XOR mode; this crate addresses those
+    // too, and everything the old one does.
+    let more = new.desc().mode.is_xor() && new.desc().samples == Samples::X1;
+    let expected = old.addressable() || (more && new.desc().mode != SwizzleMode::Sw4kbRX);
+    assert_eq!(new.is_addressable(), expected, "addressable {what}");
     assert_eq!(new.mips().len(), old.mips.len(), "mips {what}");
     for (i, (n, o)) in new.mips().iter().zip(&old.mips).enumerate() {
         let n_fields = (
@@ -224,7 +224,7 @@ fn layouts_addresses_and_detiling_match_the_old_crate() {
         };
         same_layout(&new, &old, &raw);
         compared += 1;
-        if new.is_addressable() && elements(&new) < 60_000 && new.size() < (8 << 20) {
+        if old.addressable() && elements(&new) < 60_000 && new.size() < (8 << 20) {
             same_addresses(&new, &old, &raw);
             same_detile(&new, &old, &mut rng);
             addressed += 1;
@@ -267,7 +267,7 @@ fn every_mode_and_element_size_matches_the_old_crate() {
                         continue;
                     };
                     same_layout(&new, &old, &raw);
-                    if new.is_addressable() && elements(&new) < 400_000 {
+                    if old.addressable() && elements(&new) < 400_000 {
                         same_addresses(&new, &old, &raw);
                     }
                 }

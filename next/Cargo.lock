@@ -618,6 +618,7 @@ dependencies = [
  "pvi-formats",
  "tempfile",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

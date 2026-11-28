@@ -5,8 +5,8 @@
 use super::*;
 use crate::{ElementBytes, ElementTexels, SurfaceDesc};
 
-/// The modes with an address equation.
-const ADDRESSED: [SwizzleMode; 7] = [
+/// The modes with an address equation: all but `4KB_R_X`.
+const ADDRESSED: [SwizzleMode; 15] = [
     SwizzleMode::Linear,
     SwizzleMode::Sw256bS,
     SwizzleMode::Sw256bD,
@@ -14,6 +14,14 @@ const ADDRESSED: [SwizzleMode; 7] = [
     SwizzleMode::Sw4kbD,
     SwizzleMode::Sw64kbS,
     SwizzleMode::Sw64kbD,
+    SwizzleMode::Sw64kbST,
+    SwizzleMode::Sw64kbDT,
+    SwizzleMode::Sw4kbSX,
+    SwizzleMode::Sw4kbDX,
+    SwizzleMode::Sw64kbZX,
+    SwizzleMode::Sw64kbSX,
+    SwizzleMode::Sw64kbDX,
+    SwizzleMode::Sw64kbRX,
 ];
 
 const ELEMENTS: [ElementBytes; 5] = [
@@ -144,10 +152,40 @@ fn the_model_detiles_what_our_tiler_tiled() {
     }
 }
 
+/// Series S's patterns, a surface's pipe and bank XOR and an array
+/// slice's own bits reach the program as the CPU reference has them.
+#[test]
+fn the_model_follows_the_configuration_and_the_pipe_bank_xor() {
+    for mode in [
+        SwizzleMode::Sw64kbRX,
+        SwizzleMode::Sw64kbZX,
+        SwizzleMode::Sw4kbDX,
+    ] {
+        for element in ELEMENTS {
+            let desc = SurfaceDesc {
+                depth_or_array: 5,
+                ..SurfaceDesc::texture_2d(300, 70, 4, element, mode)
+            };
+            let l = Layout::for_config(&desc, crate::AddrConfig::SERIES_S)
+                .unwrap()
+                .with_pipe_bank_xor(0x5a);
+            assert_ne!(l.pipe_bank_xor(), 0);
+            for sub in subresources(&l) {
+                let c = l.detile_constants(sub, 0, pitch_of(&l, sub)).unwrap();
+                let m = *l.mip(sub.mip).unwrap();
+                for (x, y) in [(0, 0), (m.width - 1, 0), (m.width / 2, m.height - 1)] {
+                    let reference = l.element_offset(sub.mip, x, y, sub.slice).unwrap();
+                    assert_eq!(u64::from(c.source(x, y, 0)), reference, "{desc:?} {sub:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn the_pass_refuses_what_it_cannot_address() {
-    let xor = SurfaceDesc::texture_2d(64, 64, 1, ElementBytes::B4, SwizzleMode::Sw64kbRX);
-    let l = Layout::new(&xor).unwrap();
+    let none = SurfaceDesc::texture_2d(64, 64, 1, ElementBytes::B4, SwizzleMode::Sw4kbRX);
+    let l = Layout::new(&none).unwrap();
     let sub = Subresource { mip: 0, slice: 0 };
     let pitch = LinearPitch {
         row: 256,
