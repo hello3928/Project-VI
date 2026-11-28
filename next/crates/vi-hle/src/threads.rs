@@ -49,7 +49,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, HANDLE};
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_PARAMETER, ERROR_SHUTDOWN_IN_PROGRESS, FILETIME, HANDLE,
+};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateThread, ExitThread, GetActiveProcessorCount, GetCurrentThreadId,
@@ -554,6 +556,26 @@ pub(crate) fn end_calling_thread(rt: &Runtime, code: u32) -> ! {
         .unregister(unsafe { GetCurrentThreadId() });
     // SAFETY: ends the calling thread, as the title asked.
     unsafe { ExitThread(code) }
+}
+
+/// The exit code of a title thread that the runtime's shutdown ended in a
+/// wait: `ERROR_SHUTDOWN_IN_PROGRESS`.
+pub const SHUT_DOWN_EXIT_CODE: u32 = ERROR_SHUTDOWN_IN_PROGRESS;
+
+/// Ends the calling thread with [`SHUT_DOWN_EXIT_CODE`] if `rt` is shutting
+/// down and the thread is one of the title's ([`LiveThreads`]); returns
+/// otherwise. A wait the shutdown ends calls it: on the console a title
+/// that is ended runs none of its code again, so its threads never see
+/// such a wait return.
+pub(crate) fn end_if_shutting_down(rt: &Runtime) {
+    if !rt.is_shutting_down() {
+        return;
+    }
+    // SAFETY: no arguments.
+    let id = unsafe { GetCurrentThreadId() };
+    if rt.live_threads().contains(id) {
+        end_calling_thread(rt, SHUT_DOWN_EXIT_CODE);
+    }
 }
 
 /// `ResumeThread`.

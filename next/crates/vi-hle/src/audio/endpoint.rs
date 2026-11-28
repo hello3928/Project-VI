@@ -481,6 +481,12 @@ pub(crate) unsafe extern "system" fn co_create_instance(
         let class = unsafe { crate::com::read_in(class) };
         // SAFETY: the title's interface id, or null.
         let iid = unsafe { crate::com::read_in(iid) };
+        tracing::debug!(
+            class = %class.map_or_else(String::new, |class| class.to_string()),
+            iid = %iid.map_or_else(String::new, |iid| iid.to_string()),
+            hr,
+            "CoCreateInstance"
+        );
         if class == Some(CLSID_MM_DEVICE_ENUMERATOR) && iid == Some(IID_IMM_DEVICE_ENUMERATOR) {
             // SAFETY: on success `out` holds a new enumerator.
             unsafe { patch_out(hr, out, Interface::Enumerator) };

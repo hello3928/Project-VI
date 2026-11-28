@@ -144,6 +144,12 @@ impl LiveThreads {
         }
     }
 
+    /// Whether thread `id` is registered.
+    #[must_use]
+    pub fn contains(&self, id: u32) -> bool {
+        self.lock().iter().any(|entry| entry.id == id)
+    }
+
     /// The ids of the threads registered now.
     #[must_use]
     pub fn ids(&self) -> Vec<u32> {

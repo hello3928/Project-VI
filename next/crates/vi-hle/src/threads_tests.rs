@@ -1,12 +1,13 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, INFINITE};
+use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, CreateEventW, INFINITE};
 
 use super::*;
-use crate::boundary::TRUE;
-use crate::sync::{close, wait};
+use crate::boundary::{TRUE, last_error};
+use crate::objects::ObjectKind;
+use crate::sync::{close, wait, wait_export};
 
 /// Counts the threads it ran and adds 100 to their exit codes.
 #[derive(Debug, Default)]
@@ -306,4 +307,82 @@ fn a_thread_ended_from_outside_is_reaped_and_keeps_the_title_until_then() {
     assert_eq!(close(&rt, thread), TRUE);
     rt.clear_title().unwrap();
     assert_eq!(Arc::strong_count(&setup), 1);
+}
+
+/// A manual-reset event in `rt`'s table, not set.
+fn title_event(rt: &Runtime) -> HANDLE {
+    // SAFETY: no pointers.
+    let host = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    assert!(!host.is_null());
+    rt.adopt_created(ObjectKind::Event, host)
+}
+
+/// What a [`waits_forever`] thread waits on and reports.
+struct Waiter<'a> {
+    rt: &'a Runtime,
+    event: HANDLE,
+    returned: AtomicUsize,
+}
+
+/// A title start routine that waits for its [`Waiter`]'s event with no
+/// timeout and counts the waits that returned.
+unsafe extern "system" fn waits_forever(parameter: *mut c_void) -> u32 {
+    // SAFETY: the test passes its waiter, which outlives the thread.
+    let waiter = unsafe { &*parameter.cast_const().cast::<Waiter<'_>>() };
+    let result = wait_export(waiter.rt, &[waiter.event], false, INFINITE, false);
+    waiter.returned.fetch_add(1, Ordering::SeqCst);
+    result
+}
+
+#[test]
+fn a_title_thread_waiting_at_shutdown_ends_in_its_wait() {
+    let rt = Runtime::with_handle_capacity(4);
+    let setup = Arc::new(Counting::default());
+    rt.set_title_threads(Arc::clone(&setup) as Arc<dyn TitleThreads>)
+        .unwrap();
+    let event = title_event(&rt);
+    let waiter = Waiter {
+        rt: &rt,
+        event,
+        returned: AtomicUsize::new(0),
+    };
+    let mut waiting = request(0, 0);
+    waiting.routine = Some(waits_forever);
+    waiting.parameter = std::ptr::from_ref(&waiter).cast();
+    // SAFETY: our start routine; the waiter outlives the thread.
+    let thread = unsafe { spawn(&rt, &waiting) }.unwrap();
+    let raw = rt.host_ref(thread, THREADS).unwrap().raw();
+    std::thread::sleep(Duration::from_millis(50));
+    rt.shut_down();
+    assert_eq!(host_exit_code(raw), SHUT_DOWN_EXIT_CODE);
+    assert_eq!(
+        waiter.returned.load(Ordering::SeqCst),
+        0,
+        "no title code runs after the wait"
+    );
+    assert_eq!(rt.live_threads().wait_for_none(Duration::from_secs(5)), 0);
+    assert_eq!(close(&rt, thread), TRUE);
+    assert_eq!(close(&rt, event), TRUE);
+    rt.clear_title().unwrap();
+    assert_eq!(Arc::strong_count(&setup), 1);
+}
+
+#[test]
+fn a_thread_of_ours_waiting_at_shutdown_gets_the_failure() {
+    let rt = Arc::new(Runtime::with_handle_capacity(2));
+    let event = title_event(&rt) as usize;
+    let waiter = {
+        let rt = Arc::clone(&rt);
+        std::thread::spawn(move || {
+            let result = wait_export(&rt, &[event as HANDLE], false, INFINITE, false);
+            (result, last_error())
+        })
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    rt.shut_down();
+    assert_eq!(
+        waiter.join().unwrap(),
+        (WAIT_FAILED, ERROR_SHUTDOWN_IN_PROGRESS)
+    );
+    assert_eq!(close(&rt, event as HANDLE), TRUE);
 }

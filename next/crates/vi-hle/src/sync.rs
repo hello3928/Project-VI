@@ -17,9 +17,14 @@
 //! host handles, and waits on title and host handles (a title's file, a
 //! host completion port) mix freely. A wait is cut into slices of at most
 //! [`WAIT_SLICE_MS`]: between slices it checks the runtime's shutdown
-//! signal, so no title thread waits past [`Runtime::shut_down`] (it gets
-//! `WAIT_FAILED` with `ERROR_SHUTDOWN_IN_PROGRESS`). A slice that times out
-//! consumes nothing, so slicing changes no result. `DuplicateHandle` of a
+//! signal, so no thread waits past [`Runtime::shut_down`]. A title thread
+//! whose wait the shutdown ends ends there, as every thread of a title
+//! that is ended does on the console, and runs none of its code again
+//! (`crate::threads::end_if_shutting_down`): a wait that failed instead
+//! would send it down error paths the title never expects to take (an
+//! assertion on the result, a job taken from an empty queue). Any other
+//! thread gets `WAIT_FAILED` with `ERROR_SHUTDOWN_IN_PROGRESS`. A slice
+//! that times out consumes nothing, so slicing changes no result. `DuplicateHandle` of a
 //! title handle within the process is a second title handle to the same
 //! object, which stays open until both are closed. The user-mode
 //! primitives work on the title's memory exactly as the host's do, so
@@ -375,8 +380,9 @@ pub(crate) unsafe extern "system" fn signal_object_and_wait(
 ) -> WAIT_EVENT {
     guard("SignalObjectAndWait", WAIT_FAILED, || {
         let signalled = Kinds::of(&[ObjectKind::Event, ObjectKind::Semaphore, ObjectKind::Mutex]);
-        let result = signal_and_wait(runtime(), signal, signalled, object, ms, alertable != FALSE);
-        result.unwrap_or_else(|error| fail(error.win32(), WAIT_FAILED))
+        let rt = runtime();
+        let result = signal_and_wait(rt, signal, signalled, object, ms, alertable != FALSE);
+        wait_result(rt, result)
     })
 }
 
@@ -412,9 +418,27 @@ unsafe fn wait_many_export(
     )
 }
 
-/// [`wait`], with an error as `WAIT_FAILED` and the last error.
-fn wait_export(rt: &Runtime, handles: &[HANDLE], all: bool, ms: u32, alertable: bool) -> u32 {
-    wait(rt, handles, all, ms, alertable).unwrap_or_else(|error| fail(error.win32(), WAIT_FAILED))
+/// [`wait`], with an error as `WAIT_FAILED` and the last error; a title
+/// thread whose wait the shutdown ended does not return.
+pub(crate) fn wait_export(
+    rt: &Runtime,
+    handles: &[HANDLE],
+    all: bool,
+    ms: u32,
+    alertable: bool,
+) -> u32 {
+    wait_result(rt, wait(rt, handles, all, ms, alertable))
+}
+
+/// A wait's result for the title: an error is `WAIT_FAILED` and the last
+/// error, and a title thread whose wait the shutdown ended ends instead.
+fn wait_result(rt: &Runtime, result: Result<u32, HleError>) -> u32 {
+    result.unwrap_or_else(|error| {
+        if matches!(error, HleError::ShuttingDown) {
+            crate::threads::end_if_shutting_down(rt);
+        }
+        fail(error.win32(), WAIT_FAILED)
+    })
 }
 
 /// Waits for any or all of `handles` (title or host handles), for at most

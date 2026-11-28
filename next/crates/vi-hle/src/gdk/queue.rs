@@ -611,13 +611,15 @@ impl Queues {
         } else {
             Duration::from_millis(u64::from(timeout_ms))
         };
-        match port.wait_task(timeout, &ended) {
-            Some(task) => {
-                task.run(false);
-                true
-            }
-            None => false,
+        if let Some(task) = port.wait_task(timeout, &ended) {
+            task.run(false);
+            return true;
         }
+        // Nothing of ours is held once the queue is: a title thread may end
+        // here.
+        drop(queue);
+        crate::threads::end_if_shutting_down(rt);
+        false
     }
 
     /// `XTaskQueueTerminate`: cancels what the queue holds, refuses new
