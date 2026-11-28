@@ -9,12 +9,16 @@
 //!   addresses is aliasing.
 //! - [`PageTable`]: title address to (section, offset) per 64 KiB page,
 //!   flat, for the GPU side.
+//! - [`console`]: the console's memory model on sections: reservations,
+//!   committed memory, physical pages and their mappings, as `xmem.dll`
+//!   gives them to the title.
 //! - [`gpu`]: a section opened as a D3D12 heap, buffers placed in it, and
 //!   timed copies (milestone M2's spike; `SPIKE.md` has its results).
 //!
 //! What this crate does not do: decide which title allocations become
 //! sections (`vi-hle`), or translate GPU commands (`vi-gpu`).
 
+pub mod console;
 mod error;
 pub mod gpu;
 mod os;
@@ -26,5 +30,5 @@ mod units;
 pub use error::{MemoryError, Result};
 pub use page_table::{MAX_TABLE_PAGES, PageEntry, PageTable};
 pub use section::{Backing, MAX_SECTION_BYTES, Section};
-pub use space::{MAX_REGIONS, MAX_SPACE_BYTES, TitleSpace};
+pub use space::{MAX_REGIONS, MAX_SPACE_BYTES, TitleSpace, View};
 pub use units::{PAGE_SIZE, PageIndex, SectionId, SectionOffset, TitleAddress};

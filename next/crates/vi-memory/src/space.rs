@@ -57,6 +57,19 @@ impl Region {
     }
 }
 
+/// One view in a title space: where it is and what it shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    /// Its first address.
+    pub at: TitleAddress,
+    /// Its length in bytes.
+    pub len: u64,
+    /// The section it shows.
+    pub section: SectionId,
+    /// Where in the section it starts.
+    pub offset: SectionOffset,
+}
+
 /// A reserved range of title address space and the views mapped in it.
 #[derive(Debug)]
 pub struct TitleSpace {
@@ -82,30 +95,90 @@ impl TitleSpace {
             }
             None => None,
         };
-        let mut regions = Vec::with_capacity(MAX_REGIONS);
         let got = os::reserve_placeholder(want, to_usize(len, "title space length")?)?;
+        let space = Self::adopt(got, len)?;
+        debug_assert!(
+            at.is_none_or(|a| a == space.base),
+            "a placeholder is reserved where asked or not at all"
+        );
+        Ok(space)
+    }
+
+    /// Reserves `len` bytes as one placeholder lying wholly in `[lowest,
+    /// highest)`, where the system finds room.
+    ///
+    /// # Errors
+    /// Alignment and size errors for the bounds and `len` (at most
+    /// [`MAX_SPACE_BYTES`]); [`MemoryError::Os`] when the system finds no
+    /// room there.
+    pub fn reserve_within(lowest: TitleAddress, highest: TitleAddress, len: u64) -> Result<Self> {
+        check_size(len, MAX_SPACE_BYTES, "title space length")?;
+        check_aligned(lowest.get(), "lowest title space address")?;
+        check_aligned(highest.get(), "highest title space address")?;
+        let room = highest.get().saturating_sub(lowest.get());
+        if room < len {
+            return Err(MemoryError::OutOfRange {
+                what: "the bounds asked for",
+                start: lowest.get(),
+                len,
+            });
+        }
+        let got = os::reserve_placeholder_within(
+            to_usize(lowest.get(), "lowest title space address")?,
+            to_usize(highest.get() - 1, "highest title space address")?,
+            to_usize(len, "title space length")?,
+        )?;
+        Self::adopt(got, len)
+    }
+
+    /// The space over the placeholder of `len` bytes just reserved at
+    /// `got`; on an error the placeholder is released.
+    fn adopt(got: usize, len: u64) -> Result<Self> {
         let base = TitleAddress::new(u64::try_from(got).unwrap_or(u64::MAX));
+        let pages = PageTable::new(base, len).inspect_err(|_| {
+            log_drop_failure(os::release_placeholder(got), "placeholder");
+        })?;
+        let mut regions = Vec::with_capacity(MAX_REGIONS);
         regions.push(Region {
             start: base.get(),
             len,
             content: Content::Placeholder,
         });
-        // The placeholder is owned by `space` from here, so a failure
-        // below still releases it.
-        let space = Self {
+        tracing::debug!(%base, len, "title space reserved");
+        Ok(Self {
             base,
             len,
             regions,
-            pages: PageTable::new(base, len).inspect_err(|_| {
-                log_drop_failure(os::release_placeholder(got), "placeholder");
-            })?,
-        };
-        debug_assert!(
-            at.is_none_or(|a| a == base),
-            "a placeholder is reserved where asked or not at all"
-        );
-        tracing::debug!(%base, len, "title space reserved");
-        Ok(space)
+            pages,
+        })
+    }
+
+    /// Whether `[at, at + len)` lies in the space.
+    #[must_use]
+    pub fn contains(&self, at: TitleAddress, len: u64) -> bool {
+        self.check_inside(at.get(), len).is_ok()
+    }
+
+    /// The first view overlapping `[at, at + len)`, if any.
+    #[must_use]
+    pub fn first_view_in(&self, at: TitleAddress, len: u64) -> Option<View> {
+        if len == 0 || !self.contains(at, len) {
+            return None;
+        }
+        let end = at.get() + len;
+        let first = self.region_of(at.get());
+        self.regions[first..]
+            .iter()
+            .take_while(|r| r.start < end)
+            .find_map(|r| match r.content {
+                Content::Placeholder => None,
+                Content::View { section, offset } => Some(View {
+                    at: TitleAddress::new(r.start),
+                    len: r.len,
+                    section,
+                    offset,
+                }),
+            })
     }
 
     /// The first address of the space.

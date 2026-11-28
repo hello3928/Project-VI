@@ -77,6 +77,56 @@ pub enum MemoryError {
     /// Every section identifier has been used.
     #[error("section identifiers are exhausted")]
     SectionIdsExhausted,
+    /// Fewer physical pages are left under the ceiling than were asked for.
+    #[error("{asked} physical pages asked for, {free} left under the ceiling")]
+    PagesExhausted {
+        /// Pages asked for.
+        asked: u64,
+        /// Pages left.
+        free: u64,
+    },
+    /// A physical page number that names no allocated page.
+    #[error("physical page {page:#x} is not allocated")]
+    UnknownPage {
+        /// The number given.
+        page: u64,
+    },
+    /// The section table of console memory is at its ceiling.
+    #[error("console memory holds {ceiling} sections already")]
+    SectionsFull {
+        /// [`crate::console::MAX_SECTIONS`].
+        ceiling: usize,
+    },
+    /// The reservation table of an arena is at its ceiling.
+    #[error("an arena holds {ceiling} reservations already")]
+    ReservationsFull {
+        /// [`crate::console::MAX_RESERVATIONS`].
+        ceiling: usize,
+    },
+    /// No free range of an arena is large enough.
+    #[error("no free range of {len:#x} bytes aligned to {alignment:#x}")]
+    NoRoom {
+        /// The length asked for.
+        len: u64,
+        /// The alignment asked for.
+        alignment: u64,
+    },
+    /// A range is not inside one reservation of console memory.
+    #[error("{at}+{len:#x} is not inside one reservation")]
+    NotReserved {
+        /// Its start.
+        at: TitleAddress,
+        /// Its length.
+        len: u64,
+    },
+    /// A reservation was asked for where another one is.
+    #[error("{at}+{len:#x} overlaps a reservation")]
+    Overlaps {
+        /// Its start.
+        at: TitleAddress,
+        /// Its length.
+        len: u64,
+    },
     /// No adapter could create a D3D12 device at feature level `12_0`.
     #[error("no D3D12 device at feature level 12_0")]
     NoDevice,

@@ -104,7 +104,7 @@ A heap opened from a pagefile-backed committed section and then released leaves 
 - **WARP:** in-process the commit also stays charged on WARP, but in-process numbers are not conclusive: an ordinary `CreateHeap` heap also stays charged until later, which looks like D3D12 deferring destruction. Only the across-exit numbers above prove the leak.
 - **This session:** the spike runs added up to about 70 GB of commit that stayed charged (47 GB of commit free at the start, 5 GB at the end), with no process holding it.
 
-`examples/leak_probe.rs` compares the ways D3D12 opens existing memory, at 64 MiB each. In-process, `OpenExistingHeapFromAddress` on a section view (one view of a section, so aliasing still works) left no commit charged, while both file-mapping cases did. Whether it holds across process exit was not measured: by then the machine had almost no commit left, and other processes moved system commit by hundreds of MiB between samples. That is the first thing to measure after a restart.
+`examples/leak_probe.rs` compares the ways D3D12 opens existing memory, at 64 MiB each. In-process, `OpenExistingHeapFromAddress` on a section view (one view of a section, so aliasing still works) left no commit charged, while both file-mapping cases did. Whether it holds across process exit was not measured: by then the machine had almost no commit left, and other processes moved system commit by hundreds of MiB between samples. That is the first thing to measure after a restart: `examples/leak_probe_address.rs` does it, with a 1 GiB section opened from its view's address in a child process and system commit sampled before and after the child exits (`cargo run --release -p vi-memory --example leak_probe_address`).
 
 ## What this changes in the architecture
 
