@@ -638,6 +638,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "vi-core",
+ "vi-formats",
  "vi-image",
  "vi-memory",
  "windows-sys",

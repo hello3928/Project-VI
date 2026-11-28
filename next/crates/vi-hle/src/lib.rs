@@ -15,26 +15,37 @@
 //!   each title thread's TLS.
 //! * [`files`]: virtual drives, file handles, the C runtime's file calls.
 //! * [`memory`]: console memory (`xmem.dll`) on `vi-memory`'s sections.
+//! * [`audio`]: the audio hardware (`acphal`, `xapu`, `chad`).
+//! * [`input`]: `GameInput`, over `XInput` pads and the keyboard.
+//! * [`net`]: Winsock and `WinHTTP`, offline.
+//! * [`storage`]: `DirectStorage` (`xcrdapi`).
+//! * [`xg`]: the texture layout library (`xg_xs`).
 //!
 //! Objects the title holds handles to live in a bounded, generation-checked
 //! table ([`handles`]) owned by the process's [`Runtime`], its only global.
 //! Every export runs behind a panic guard ([`boundary`]): nothing unwinds
 //! into title code.
 
+pub mod audio;
 mod binding;
 mod boundary;
+mod com;
 pub mod error;
 pub mod files;
 pub mod handles;
 mod host;
+pub mod input;
 pub mod memory;
+pub mod net;
 pub mod objects;
 pub mod registry;
 pub mod runtime;
+pub mod storage;
 pub mod sync;
 mod table;
 pub mod threads;
 pub mod time;
+pub mod xg;
 
 pub use binding::HleResolver;
 pub use error::HleError;

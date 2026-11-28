@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 vi-core.workspace = true
+vi-formats.workspace = true
 vi-image.workspace = true
 vi-memory.workspace = true
 thiserror.workspace = true

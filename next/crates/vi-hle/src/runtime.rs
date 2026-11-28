@@ -12,12 +12,16 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use vi_core::RateLimited;
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 
+use crate::audio::AudioHw;
 use crate::error::HleError;
 use crate::files::crt::Crt;
 use crate::files::drives::DriveMap;
 use crate::handles::{HandleTable, MAX_TITLE_HANDLES, TitleHandle};
+use crate::input::InputHub;
 use crate::memory::TitleMemory;
+use crate::net::Network;
 use crate::objects::{KernelObject, Kinds, ObjectKind};
+use crate::storage::Storage;
 use crate::threads::{CoreMap, TitleThreads};
 
 /// Called with a title buffer's address and length before the host writes
@@ -56,6 +60,10 @@ pub struct Runtime {
     cores: CoreMap,
     crt: OnceLock<Option<Crt>>,
     memory: TitleMemory,
+    audio: OnceLock<Arc<AudioHw>>,
+    input: OnceLock<Arc<InputHub>>,
+    net: OnceLock<Network>,
+    storage: OnceLock<Arc<Storage>>,
 }
 
 /// The process's runtime, made on first use with no drives mounted.
@@ -90,6 +98,10 @@ impl Runtime {
             cores: CoreMap::for_host(),
             crt: OnceLock::new(),
             memory: TitleMemory::default(),
+            audio: OnceLock::new(),
+            input: OnceLock::new(),
+            net: OnceLock::new(),
+            storage: OnceLock::new(),
         }
     }
 
@@ -160,6 +172,27 @@ impl Runtime {
     #[must_use]
     pub const fn cores(&self) -> &CoreMap {
         &self.cores
+    }
+
+    /// The audio hardware ([`crate::audio`]), made on first use.
+    pub fn audio(&self) -> &Arc<AudioHw> {
+        self.audio.get_or_init(|| Arc::new(AudioHw::new()))
+    }
+
+    /// The `GameInput` hub ([`crate::input`]), made on first use; polling the
+    /// host's devices starts with it.
+    pub fn input(&self) -> &Arc<InputHub> {
+        self.input.get_or_init(InputHub::start)
+    }
+
+    /// The offline network ([`crate::net`]), made on first use.
+    pub fn net(&self) -> &Network {
+        self.net.get_or_init(Network::new)
+    }
+
+    /// `DirectStorage` ([`crate::storage`]), made on first use.
+    pub fn storage(&self) -> &Arc<Storage> {
+        self.storage.get_or_init(|| Arc::new(Storage::new()))
     }
 
     /// The handle table's counters.
