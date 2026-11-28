@@ -107,11 +107,28 @@ fn two_images_have_separate_slots() {
 }
 
 #[test]
+fn a_detached_thread_still_reads_its_block_until_it_ends() {
+    let image = bound(base_for(6));
+    let add = function1(&image, text(F_TLS_ADD));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // SAFETY: as above.
+            let thread = unsafe { image.attach_thread(TlsAttach::Thread) }.unwrap();
+            assert_eq!(add(3), TLS_VALUES[1] + 3);
+            drop(thread);
+            // What runs as a thread ends (FLS callbacks) reads it after.
+            assert_eq!(add(0), TLS_VALUES[1] + 3);
+        });
+    });
+    assert_eq!(image.tls_threads(), 1);
+}
+
+#[test]
 fn a_thread_that_ends_without_detaching_leaves_its_block_to_the_image() {
     let image = bound(base_for(5));
     assert_eq!(image.tls_threads(), 0);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let ended = scope.spawn(|| {
             // SAFETY: as above.
             let guard = unsafe { image.attach_thread(TlsAttach::Thread) }.unwrap();
             assert_eq!(image.tls_threads(), 1);
@@ -122,13 +139,23 @@ fn a_thread_that_ends_without_detaching_leaves_its_block_to_the_image() {
             )]
             std::mem::forget(guard);
         });
+        // Joining the handle waits for the thread itself to end.
+        ended.join().unwrap();
     });
     assert_eq!(image.tls_threads(), 1, "the image still holds the block");
     // SAFETY: as above.
     let main = unsafe { image.attach_thread(TlsAttach::Process) }.unwrap();
-    assert_eq!(image.tls_threads(), 2);
+    assert_eq!(
+        image.tls_threads(),
+        1,
+        "the next attach frees the ended thread's"
+    );
     drop(main);
-    assert_eq!(image.tls_threads(), 1);
-    // Dropping the image frees the ended thread's block with it.
+    assert_eq!(
+        image.tls_threads(),
+        1,
+        "a detached thread keeps its block until it ends"
+    );
+    // Dropping the image frees the rest with it.
     drop(image);
 }

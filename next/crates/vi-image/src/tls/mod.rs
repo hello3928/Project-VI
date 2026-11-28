@@ -32,12 +32,12 @@
 //! title code: that allocates the block from the template (taken after
 //! relocation), sets the slot and runs the TLS callbacks with
 //! `DLL_PROCESS_ATTACH` or `DLL_THREAD_ATTACH`. Dropping the returned
-//! [`ThreadTls`] runs them with the matching detach reason and frees the
-//! block. The blocks belong to the image, not to the guards: a thread that
-//! ends without dropping its guard (in `ExitThread`, or ended from outside)
-//! leaves its block in the image's table, where the next thread with its id
-//! or the image's drop frees it, so no block outlives its image. At most
-//! [`MAX_TLS_THREADS`] threads hold a block of one image at once.
+//! [`ThreadTls`] runs them with the matching detach reason. The blocks
+//! belong to the image, not to the guards (`blocks`): a block stays until
+//! its thread has ended, since code that runs as a thread ends (FLS
+//! callbacks) still reads it, and no block outlives its image, however its
+//! thread ended. At most [`MAX_TLS_THREADS`] threads hold a block of one
+//! image at once.
 //! A thread that runs title code without attaching faults on its
 //! first TLS access (a null block), which the crash reporter names.
 //!
@@ -47,17 +47,18 @@
 //! `patch`); code that computes the TEB offset at run time, or reads the
 //! TLS array of another thread, is not covered.
 
+mod blocks;
 mod patch;
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
 use crate::ImageError;
 use crate::os::{AlignedBlock, PAGE_SIZE, Protection, Region, TlsSlot};
 use crate::pe::{PeImage, TlsDirectory, reader::widen};
+use blocks::Blocks;
 use patch::{THUNK_COUNT, THUNK_SIZE, TlsLoad};
 
 /// `DLL_PROCESS_DETACH`.
@@ -118,8 +119,8 @@ pub(crate) struct StaticTls {
     image_base: usize,
     callbacks: Vec<usize>,
     report: TlsReport,
-    /// Each attached thread's block, by thread id.
-    blocks: Mutex<Vec<(u32, AlignedBlock)>>,
+    /// Each thread's block.
+    blocks: Blocks,
 }
 
 impl StaticTls {
@@ -171,7 +172,7 @@ impl StaticTls {
             image_base: base,
             callbacks,
             report,
-            blocks: Mutex::new(Vec::new()),
+            blocks: Blocks::default(),
         })
     }
 
@@ -179,41 +180,19 @@ impl StaticTls {
         self.report
     }
 
-    /// Threads that hold a block now, including any that ended without
-    /// detaching.
+    /// Threads that hold a block now, including any that ended and are not
+    /// freed yet.
     pub(crate) fn blocks(&self) -> usize {
-        self.lock_blocks().len()
+        self.blocks.len()
     }
 
-    fn lock_blocks(&self) -> MutexGuard<'_, Vec<(u32, AlignedBlock)>> {
-        // Every change is one push or one removal, so a panic elsewhere
-        // leaves the table consistent.
-        self.blocks.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// A fresh block for thread `thread`, from the template; a block left
-    /// by an ended thread of the same id is freed first.
-    fn new_block(&self, thread: u32) -> Result<*mut u8, ImageError> {
+    /// A fresh block from the template.
+    fn new_block(&self) -> Result<AlignedBlock, ImageError> {
         let mut block = AlignedBlock::zeroed(self.block_size, self.alignment)?;
         if let Some(head) = block.bytes_mut().get_mut(..self.template.len()) {
             head.copy_from_slice(&self.template);
         }
-        let address = block.as_ptr();
-        let mut blocks = self.lock_blocks();
-        blocks.retain(|(owner, _)| *owner != thread);
-        if blocks.len() == MAX_TLS_THREADS {
-            return Err(ImageError::TooMany {
-                what: "threads attached to one image's TLS",
-                max: MAX_TLS_THREADS,
-            });
-        }
-        blocks.push((thread, block));
-        Ok(address)
-    }
-
-    /// Frees thread `thread`'s block.
-    fn free_block(&self, thread: u32) {
-        self.lock_blocks().retain(|(owner, _)| *owner != thread);
+        Ok(block)
     }
 
     /// Gives the calling thread its block and runs the callbacks.
@@ -222,14 +201,14 @@ impl StaticTls {
     /// Runs title code: the image's imports are bound, and it stays mapped
     /// while the returned guard lives.
     pub(crate) unsafe fn attach(&self, attach: TlsAttach) -> Result<ThreadTls<'_>, ImageError> {
-        if !self.slot.get().is_null() {
+        if self.blocks.is_attached() {
             return Err(ImageError::AlreadyAttached);
         }
         // SAFETY: no arguments.
         let thread = unsafe { GetCurrentThreadId() };
-        let block = self.new_block(thread)?;
+        let block = self.blocks.attach(self.new_block()?)?;
         if let Err(error) = self.slot.set(block.cast::<c_void>()) {
-            self.free_block(thread);
+            self.blocks.forget(thread);
             return Err(error);
         }
         let (on_attach, _) = attach.reasons();
@@ -310,8 +289,8 @@ fn patch_loads(image: &mut Region, pe: &PeImage<'_>, thunks: usize) -> Result<us
 }
 
 /// A thread's attachment to an image's static TLS. Dropping it runs the
-/// TLS callbacks with the detach reason and frees the thread's block. It
-/// stays on the thread that made it.
+/// TLS callbacks with the detach reason; the thread's block stays until
+/// the thread has ended. It stays on the thread that made it.
 #[derive(Debug)]
 #[must_use = "dropping it detaches the thread at once"]
 pub struct ThreadTls<'a> {
@@ -349,9 +328,8 @@ impl Drop for ThreadTls<'_> {
         // SAFETY: `attach` established that title code may run, and the
         // borrow keeps the image mapped.
         unsafe { tls.run_callbacks(on_detach) };
-        let cleared = tls.slot.set(std::ptr::null());
-        debug_assert!(cleared.is_ok(), "clearing an owned TLS slot");
-        tls.free_block(self.thread);
+        // The slot keeps the block for what runs as the thread ends.
+        tls.blocks.detach(self.thread);
     }
 }
 
