@@ -2,8 +2,8 @@
 //! binds every import (milestone M1). It runs no title code yet.
 //!
 //! An import goes, in order, to our implementation or an allowed host
-//! function (`vi_hle::HleResolver`), then to an export of a DLL the title
-//! ships beside its executable. A DLL counts as the title's when a file of
+//! function (`vi_hle::HleResolver`), to our D3D12.X (`vi_gpu::xbox`), then
+//! to an export of a DLL the title ships beside its executable. A DLL counts as the title's when a file of
 //! its name is in the executable's folder and `vi-hle` serves none of the
 //! imports naming it. What nobody provides gets a reporting stub.
 
@@ -54,7 +54,18 @@ impl Resolver for TitleDlls<'_> {
     }
 }
 
-/// `vi-hle` first, then the title's DLLs.
+/// Our D3D12.X exports (`d3d12_xs.dll`), by name.
+fn gpu_export(dll: &str, symbol: &ImportSymbol) -> Resolution {
+    let ImportSymbol::Name { name, .. } = symbol else {
+        return Resolution::Unresolved;
+    };
+    vi_gpu::xbox::lookup(dll, name).map_or(Resolution::Unresolved, |export| Resolution::Found {
+        address: export.address(),
+        provider: Provider::Hle,
+    })
+}
+
+/// `vi-hle` first, then `vi-gpu`'s D3D12.X, then the title's DLLs.
 struct Chain<'a> {
     hle: HleResolver,
     title: TitleDlls<'a>,
@@ -62,7 +73,11 @@ struct Chain<'a> {
 
 impl Resolver for Chain<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
-        match self.hle.resolve(dll, symbol) {
+        let resolution = match self.hle.resolve(dll, symbol) {
+            Resolution::Unresolved => gpu_export(dll, symbol),
+            found @ Resolution::Found { .. } => found,
+        };
+        match resolution {
             Resolution::Unresolved => self.title.resolve(dll, symbol),
             found @ Resolution::Found { .. } => found,
         }

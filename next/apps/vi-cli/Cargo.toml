@@ -15,6 +15,7 @@ path = "src/main.rs"
 vi-core.workspace = true
 vi-image.workspace = true
 vi-hle.workspace = true
+vi-gpu.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 
