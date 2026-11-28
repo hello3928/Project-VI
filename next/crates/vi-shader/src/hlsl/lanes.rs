@@ -11,7 +11,8 @@
 //! (a ballot's other dword, a lane read across halves, the first active
 //! lane where the other half may hold it, a wave test) goes through
 //! group-shared memory ([`share`]) where every thread of the group gets
-//! there together; elsewhere it is refused or, with
+//! there together, or gets there once the lane branches around the op
+//! are closed; elsewhere it is refused or, with
 //! [`super::Options::approximate_halves`], reads as if the other half were
 //! inactive. A `v_readfirstlane_b32` of a waterfall loop reads the lane's
 //! own value (the loop then runs once), and one of a value that is the
@@ -39,7 +40,7 @@ pub(super) fn cross(cx: &Cx<'_>, kind: LaneOpKind) -> Result<(), Refusal> {
 
 /// Whether wave-wide values of a split wave go through group-shared
 /// memory ([`share`]): a split wave the translation may not approximate.
-fn exchanges(cx: &Cx<'_>) -> bool {
+pub(super) fn exchanges(cx: &Cx<'_>) -> bool {
     cx.halves == Halves::Split && !cx.p.options.approximate_halves
 }
 
@@ -47,18 +48,116 @@ fn exchanges(cx: &Cx<'_>) -> bool {
 /// through group-shared memory between the host waves a console wave
 /// runs as (`vi_share`): the name of the `uint2` of the console wave's
 /// `active` lanes; `vi_wx[vi_wave_base() + n]` is then lane `n`'s value.
-/// It waits for the whole group twice, so the op must be one every thread
-/// of the group reaches together ([`group_reaches`]); else `kind` is
-/// refused.
+/// It waits for the whole group, so every thread of the group must run
+/// it together: in place where they all reach the op together
+/// ([`group_reaches`]), else after closing the arms around it up to one
+/// they all reach together ([`split_point`]), where the threads outside
+/// those arms take part with no lane; else `kind` is refused.
 fn share(cx: &mut Cx<'_>, value: &str, active: &str, kind: LaneOpKind) -> Result<String, Refusal> {
-    if !group_reaches(cx) {
+    if group_reaches(cx) {
+        cx.wave_share = true;
+        let m = cx.out.temp();
+        cx.out
+            .line(&format!("uint2 {m} = vi_share({value}, {active});"))?;
+        return Ok(m);
+    }
+    let from = split_point(cx).ok_or(Refusal::CrossHalf(kind))?;
+    cx.wave_share = true;
+    cx.split_shares += 1;
+    cx.out.line(&format!("vi_sv = {value};"))?;
+    cx.out.line(&format!("vi_sg = {active};"))?;
+    let arms = cx.out.split(from)?;
+    let m = cx.out.temp();
+    cx.out
+        .line(&format!("uint2 {m} = vi_share(vi_sv, vi_sg);"))?;
+    cx.out.line("vi_sg = false;")?;
+    cx.out.rejoin(arms)?;
+    Ok(m)
+}
+
+/// [`share`] for a lane read (`v_readlane_b32`), which reads lanes
+/// whatever their EXEC: every lane's `value`, the source register's
+/// value `source` (`None` for a constant). Split only where `source` is
+/// defined where the arms around the op are closed, so that a lane
+/// outside them holds it too, in its own register.
+fn share_lanes(cx: &mut Cx<'_>, value: &str, source: Option<ValueId>) -> Result<String, Refusal> {
+    let kind = LaneOpKind::ReadLane;
+    if group_reaches(cx) {
+        return share(cx, value, "true", kind);
+    }
+    let from = split_point(cx).ok_or(Refusal::CrossHalf(kind))?;
+    let at = cx
+        .out
+        .scopes()
+        .get(from)
+        .and_then(|s| s.as_ref().map(|a| a.block))
+        .ok_or(Refusal::Inconsistent("a split without an arm"))?;
+    if source.is_some_and(|v| !defined_by(cx, v, at)) {
         return Err(Refusal::CrossHalf(kind));
     }
     cx.wave_share = true;
+    let arms = cx.out.split(from)?;
     let m = cx.out.temp();
     cx.out
-        .line(&format!("uint2 {m} = vi_share({value}, {active});"))?;
+        .line(&format!("uint2 {m} = vi_share({value}, true);"))?;
+    cx.out.rejoin(arms)?;
     Ok(m)
+}
+
+/// Whether value `v` is defined by the end of block `b` on every path
+/// to it: on entry, or in a block that dominates `b`.
+fn defined_by(cx: &Cx<'_>, v: ValueId, b: BlockId) -> bool {
+    match cx.p.ir.value(v).map(|i| i.def) {
+        Some(crate::ir::Def::Entry) => true,
+        Some(crate::ir::Def::Op(at)) => cx.p.cfg.dominates(at.block, b),
+        Some(crate::ir::Def::Phi { block, .. }) => cx.p.cfg.dominates(block, b),
+        None => false,
+    }
+}
+
+/// The first of the open blocks an exchange closes so that every thread
+/// of the group runs it together: the innermost arm entered from a block
+/// they all reach together, with only arms inside it, outside any loop
+/// the group's threads leave at different iterations.
+fn split_point(cx: &Cx<'_>) -> Option<usize> {
+    if !loops_alike(cx) {
+        return None;
+    }
+    let outer: Vec<Option<Bool>> = cx
+        .out
+        .scopes()
+        .iter()
+        .map(|s| s.as_ref().map(|a| a.outer))
+        .collect();
+    for (i, s) in outer.iter().enumerate().rev() {
+        if group_alike(cx, (*s)?) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Whether every loop around the op being lowered runs as many
+/// iterations in every thread of the group: lanes leave it together, and
+/// its exits are decided alike in every thread.
+fn loops_alike(cx: &Cx<'_>) -> bool {
+    let b = cx.block;
+    let st = cx.p.structured;
+    st.loops()
+        .iter()
+        .filter(|l| l.blocks.binary_search(&b).is_ok())
+        .all(|l| {
+            !l.divergent_exit
+                && l.blocks.iter().all(|&x| {
+                    let leaves = cx.p.cfg.block(x).is_some_and(|c| {
+                        c.succs.iter().any(|s| l.blocks.binary_search(s).is_err())
+                    });
+                    match st.blocks().get(x.index()).map(|lb| lb.exit) {
+                        Some(LaneExit::Branch { when, .. }) if leaves => group_alike(cx, when),
+                        _ => true,
+                    }
+                })
+        })
 }
 
 /// The current op's EXEC as a `bool` expression.
@@ -71,15 +170,10 @@ fn guard_expr(cx: &mut Cx<'_>) -> Result<String, Refusal> {
 
 /// Whether every thread of the group runs the op being lowered together:
 /// its block is reached on conditions that are the same in every thread,
-/// and no loop around it lets lanes leave at different iterations.
+/// and every loop around it runs as many iterations in every thread
+/// ([`loops_alike`]).
 fn group_reaches(cx: &Cx<'_>) -> bool {
-    let b = cx.block;
-    let divergent_loop =
-        cx.p.structured
-            .loops()
-            .iter()
-            .any(|l| l.divergent_exit && l.blocks.binary_search(&b).is_ok());
-    !divergent_loop && group_alike(cx, cx.reach())
+    loops_alike(cx) && group_alike(cx, cx.reach())
 }
 
 /// Whether `b` tests only atoms over values the same in every thread of
@@ -447,18 +541,19 @@ fn read_lane_op(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
     let Some(dst) = sgpr_dst(cx, x)? else {
         return Ok(out);
     };
-    let s = cx.operand(
-        x.op,
-        x.fields.src[0].ok_or(Refusal::Inconsistent("v_readlane source"))?,
-        0,
-    )?;
+    let o = x.fields.src[0].ok_or(Refusal::Inconsistent("v_readlane source"))?;
+    let s = cx.operand(x.op, o, 0)?;
     let lane = cx.operand(
         x.op,
         x.fields.src[1].ok_or(Refusal::Inconsistent("v_readlane lane"))?,
         0,
     )?;
     if exchanges(cx) {
-        let _ = share(cx, &s, "true", LaneOpKind::ReadLane)?;
+        let source = match op_reg(o, 0) {
+            Some(_) => Some(src_value(cx, x, 0)?),
+            None => None,
+        };
+        let _ = share_lanes(cx, &s, source)?;
         out.def(dst, format!("vi_wx[vi_wave_base() + ({lane} & 63u)]"));
         return Ok(out);
     }
