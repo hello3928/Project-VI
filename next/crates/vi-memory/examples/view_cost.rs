@@ -7,12 +7,16 @@
 //! Every page view shows a page of one small section, so the probe
 //! commits a few MiB however many views it maps: what it measures is the
 //! views themselves (the system's view descriptors, the placeholder
-//! splits and joins, and the title space's tables).
+//! splits and joins, and the title space's tables). The console probe
+//! does the same through console memory: physical pages mapped in one
+//! call, replaced one at a time, and unmapped in one call, as the title
+//! does (it commits the 256 MiB of pages it maps).
 
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 
+use vi_memory::console::{ConsoleMemory, Limits, PageNumber, Placement};
 use vi_memory::{Backing, PAGE_SIZE, Section, SectionOffset, TitleAddress, TitleSpace};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -30,6 +34,8 @@ const SPACE_PAGES: u64 = 60_000;
 const RUNS: usize = 3;
 /// Single remaps timed with the spaces full.
 const REMAPS: u64 = 4_096;
+/// Physical pages the console probe maps.
+const CONSOLE_PAGES: usize = 4_096;
 
 /// The system's paged and nonpaged kernel pools, in KiB.
 fn pools() -> (u64, u64) {
@@ -148,6 +154,52 @@ fn many_views(section: &Section, count: u64) -> Res<()> {
     Ok(())
 }
 
+/// Per page, through console memory: mapping `CONSOLE_PAGES` physical
+/// pages in one call, replacing each in turn by a spare page, and
+/// unmapping them all in one call.
+fn console_pages() -> Res<()> {
+    let limits = Limits {
+        high_bytes: 1 << 30,
+        low_bytes: 64 << 20,
+        physical_pages: CONSOLE_PAGES + 1,
+        views: 2 * CONSOLE_PAGES,
+    };
+    let mut memory = ConsoleMemory::new(limits)?;
+    let mut pages = vec![PageNumber::new(0); CONSOLE_PAGES];
+    memory.allocate_pages(&mut pages)?;
+    let mut spare = [PageNumber::new(0)];
+    memory.allocate_pages(&mut spare)?;
+    let count = u64::try_from(CONSOLE_PAGES)?;
+    let len = count * PAGE_SIZE;
+    let (mut maps, mut replaces, mut unmaps) = (vec![], vec![], vec![]);
+    for _ in 0..RUNS {
+        let at = memory.reserve(None, len, 0, Placement::Anywhere, 0)?;
+        let start = Instant::now();
+        memory.map_pages(at, &pages)?;
+        maps.push(per_page_ns(start.elapsed(), count));
+        let start = Instant::now();
+        for k in 0..count {
+            memory.map_pages(TitleAddress::new(at.get() + k * PAGE_SIZE), &spare)?;
+        }
+        replaces.push(per_page_ns(start.elapsed(), count));
+        memory.unmap(at, len)?;
+        memory.map_pages(at, &pages)?;
+        let start = Instant::now();
+        memory.unmap(at, len)?;
+        unmaps.push(per_page_ns(start.elapsed(), count));
+        memory.release(at)?;
+    }
+    println!(
+        "console memory, {CONSOLE_PAGES} physical pages: map {} ns/page, replace one {} ns, unmap {} ns/page",
+        median(maps),
+        median(replaces),
+        median(unmaps)
+    );
+    memory.free_pages(&pages)?;
+    memory.free_pages(&spare)?;
+    Ok(())
+}
+
 fn main() -> Res<()> {
     let section = Section::new(SECTION_PAGES * PAGE_SIZE, Backing::Committed)?;
     let big = Section::new(PAGES * PAGE_SIZE, Backing::Committed)?;
@@ -156,6 +208,7 @@ fn main() -> Res<()> {
         None => SPACES,
     };
     page_views(&section, &big)?;
+    console_pages()?;
     many_views(&section, count)?;
     Ok(())
 }
