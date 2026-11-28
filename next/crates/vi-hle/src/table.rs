@@ -11,6 +11,12 @@ use crate::registry::Group::{Crt, Kernel, Msvcp};
 use crate::registry::{Export, Ordinal};
 use crate::{files, sync, threads, time};
 
+use crate::audio::exports as audio;
+use crate::net::{winhttp, winsock};
+use crate::registry::Family::{Audio, Input, Network, Storage, Textures};
+use crate::registry::Group::{AcpHal, Chad, GameInput, WinHttp, Winsock, Xapu, Xcrdapi, Xg};
+use crate::{input, storage, xg};
+
 /// Our implementation `function` of `group!name`.
 const fn ours(
     group: crate::registry::Group,
@@ -23,6 +29,270 @@ const fn ours(
 
 /// Every export, sorted.
 pub(crate) const EXPORTS: &[Export] = &[
+    // acphal.dll
+    ours(
+        AcpHal,
+        "AcpHalAllocateShapeContexts",
+        Audio,
+        audio::acp_hal_allocate_shape_contexts as *const (),
+    ),
+    ours(
+        AcpHal,
+        "AcpHalCreate",
+        Audio,
+        audio::acp_hal_create as *const (),
+    ),
+    ours(
+        AcpHal,
+        "AcpHalReleaseShapeContexts",
+        Audio,
+        audio::acp_hal_release_shape_contexts as *const (),
+    ),
+    ours(AcpHal, "ApuAlloc", Audio, audio::apu_alloc as *const ()),
+    ours(
+        AcpHal,
+        "ApuCreateHeap",
+        Audio,
+        audio::apu_create_heap as *const (),
+    ),
+    ours(AcpHal, "ApuFree", Audio, audio::apu_free as *const ()),
+    ours(
+        AcpHal,
+        "ApuIsVirtualAddressValid",
+        Audio,
+        audio::apu_is_virtual_address_valid as *const (),
+    ),
+    ours(
+        AcpHal,
+        "ApuMapApuAddress",
+        Audio,
+        audio::apu_map_apu_address as *const (),
+    ),
+    ours(
+        AcpHal,
+        "ApuMapVirtualAddress",
+        Audio,
+        audio::apu_map_virtual_address as *const (),
+    ),
+    // chad.dll
+    ours(
+        Chad,
+        "XDspActivate",
+        Audio,
+        audio::xdsp_activate as *const (),
+    ),
+    ours(
+        Chad,
+        "XDspConnectWithMaximumStreamLimit",
+        Audio,
+        audio::xdsp_connect_with_maximum_stream_limit as *const (),
+    ),
+    ours(
+        Chad,
+        "XDspDeactivate",
+        Audio,
+        audio::xdsp_deactivate as *const (),
+    ),
+    ours(
+        Chad,
+        "XDspDisconnect",
+        Audio,
+        audio::xdsp_disconnect as *const (),
+    ),
+    ours(
+        Chad,
+        "XDspSubmitCommand",
+        Audio,
+        audio::xdsp_submit_command as *const (),
+    ),
+    // gameinput.dll
+    ours(
+        GameInput,
+        "GameInputCreate",
+        Input,
+        input::objects::game_input_create as *const (),
+    ),
+    // winhttp.dll
+    ours(
+        WinHttp,
+        "WinHttpAddRequestHeaders",
+        Network,
+        winhttp::win_http_add_request_headers as *const (),
+    ),
+    ours(
+        WinHttp,
+        "WinHttpCloseHandle",
+        Network,
+        winhttp::win_http_close_handle as *const (),
+    ),
+    ours(
+        WinHttp,
+        "WinHttpConnect",
+        Network,
+        winhttp::win_http_connect as *const (),
+    ),
+    Export::host(WinHttp, "WinHttpCrackUrl", Network),
+    ours(
+        WinHttp,
+        "WinHttpOpen",
+        Network,
+        winhttp::win_http_open as *const (),
+    ),
+    ours(
+        WinHttp,
+        "WinHttpOpenRequest",
+        Network,
+        winhttp::win_http_open_request as *const (),
+    ),
+    ours(
+        WinHttp,
+        "WinHttpQueryDataAvailable",
+        Network,
+        winhttp::win_http_query_data_available as *const (),
+    ),
+    ours(
+        WinHttp,
+        "WinHttpQueryHeaders",
+        Network,
+        winhttp::win_http_query_headers as *const (),
+    ),
+    ours(
+        WinHttp,
+        "WinHttpQueryOption",
+        Network,
+        winhttp::win_http_query_option as *const (),
+    ),
+    ours(
+        WinHttp,
+        "WinHttpReadData",
+        Network,
+        winhttp::win_http_read_data as *const (),
+    ),
+    ours(
+        WinHttp,
+        "WinHttpReceiveResponse",
+        Network,
+        winhttp::win_http_receive_response as *const (),
+    ),
+    ours(
+        WinHttp,
+        "WinHttpSendRequest",
+        Network,
+        winhttp::win_http_send_request as *const (),
+    ),
+    ours(
+        WinHttp,
+        "WinHttpSetOption",
+        Network,
+        winhttp::win_http_set_option as *const (),
+    ),
+    ours(
+        WinHttp,
+        "WinHttpSetStatusCallback",
+        Network,
+        winhttp::win_http_set_status_callback as *const (),
+    ),
+    ours(
+        WinHttp,
+        "WinHttpSetTimeouts",
+        Network,
+        winhttp::win_http_set_timeouts as *const (),
+    ),
+    ours(
+        WinHttp,
+        "WinHttpWriteData",
+        Network,
+        winhttp::win_http_write_data as *const (),
+    ),
+    // ws2_32.dll: what chooses where a socket goes is ours, the rest the
+    // host's (crate::net::winsock).
+    Export::host(Winsock, "WSAGetLastError", Network),
+    Export::host(Winsock, "WSAStartup", Network),
+    Export::host(Winsock, "__WSAFDIsSet", Network),
+    Export::host(Winsock, "accept", Network),
+    ours(Winsock, "bind", Network, winsock::bind as *const ()),
+    Export::host(Winsock, "closesocket", Network),
+    ours(Winsock, "connect", Network, winsock::connect as *const ()),
+    Export::host(Winsock, "freeaddrinfo", Network),
+    ours(
+        Winsock,
+        "getaddrinfo",
+        Network,
+        winsock::getaddrinfo as *const (),
+    ),
+    ours(
+        Winsock,
+        "gethostbyname",
+        Network,
+        winsock::gethostbyname as *const (),
+    ),
+    ours(
+        Winsock,
+        "gethostname",
+        Network,
+        winsock::gethostname as *const (),
+    ),
+    Export::host(Winsock, "getsockname", Network),
+    Export::host(Winsock, "getsockopt", Network),
+    Export::host(Winsock, "htons", Network),
+    Export::host(Winsock, "inet_addr", Network),
+    Export::host(Winsock, "ioctlsocket", Network),
+    Export::host(Winsock, "listen", Network),
+    Export::host(Winsock, "recv", Network),
+    Export::host(Winsock, "recvfrom", Network),
+    Export::host(Winsock, "select", Network),
+    Export::host(Winsock, "send", Network),
+    ours(Winsock, "sendto", Network, winsock::sendto as *const ()),
+    Export::host(Winsock, "setsockopt", Network),
+    Export::host(Winsock, "shutdown", Network),
+    Export::host(Winsock, "socket", Network),
+    // xapu.dll
+    ours(Xapu, "XApuConnect", Audio, audio::xapu_connect as *const ()),
+    ours(
+        Xapu,
+        "XApuDequeueResult",
+        Audio,
+        audio::xapu_dequeue_result as *const (),
+    ),
+    ours(
+        Xapu,
+        "XApuDisconnect",
+        Audio,
+        audio::xapu_disconnect as *const (),
+    ),
+    ours(
+        Xapu,
+        "XApuEnqueueCommand",
+        Audio,
+        audio::xapu_enqueue_command as *const (),
+    ),
+    ours(
+        Xapu,
+        "XApuGetResultCount",
+        Audio,
+        audio::xapu_get_result_count as *const (),
+    ),
+    // xcrdapi.dll
+    ours(
+        Xcrdapi,
+        "DStorageGetFactory",
+        Storage,
+        storage::objects::d_storage_get_factory as *const (),
+    ),
+    // xg_xs.dll
+    ours(
+        Xg,
+        "XGCreateTextureComputer",
+        Textures,
+        xg::xg_create_texture_computer as *const (),
+    ),
+    ours(
+        Xg,
+        "XGSuggestSwizzleMode",
+        Textures,
+        xg::xg_suggest_swizzle_mode as *const (),
+    ),
+    // The Windows groups.
     Export::host(Kernel, "AcquireSRWLockExclusive", Sync),
     Export::host(Kernel, "AcquireSRWLockShared", Sync),
     ours(Kernel, "CancelIo", Files, files::io::cancel_io as *const ()),
@@ -605,5 +875,128 @@ pub(crate) const EXPORTS: &[Export] = &[
     ),
 ];
 
-/// Exports by ordinal; none of ours is imported by ordinal yet.
-pub(crate) const ORDINALS: &[Ordinal] = &[];
+/// Exports by ordinal: `GameInputCreate` is ordinal 1, and Winsock's
+/// numbers are the fixed ones of Winsock 1.1 and 2
+/// ([`crate::net::winsock::ORDINALS`]).
+pub(crate) const ORDINALS: &[Ordinal] = &[
+    Ordinal {
+        group: GameInput,
+        ordinal: 1,
+        name: "GameInputCreate",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 1,
+        name: "accept",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 2,
+        name: "bind",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 3,
+        name: "closesocket",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 4,
+        name: "connect",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 6,
+        name: "getsockname",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 7,
+        name: "getsockopt",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 9,
+        name: "htons",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 10,
+        name: "ioctlsocket",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 11,
+        name: "inet_addr",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 13,
+        name: "listen",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 16,
+        name: "recv",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 17,
+        name: "recvfrom",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 18,
+        name: "select",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 19,
+        name: "send",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 20,
+        name: "sendto",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 21,
+        name: "setsockopt",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 22,
+        name: "shutdown",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 23,
+        name: "socket",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 52,
+        name: "gethostbyname",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 57,
+        name: "gethostname",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 111,
+        name: "WSAGetLastError",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 115,
+        name: "WSAStartup",
+    },
+    Ordinal {
+        group: Winsock,
+        ordinal: 151,
+        name: "__WSAFDIsSet",
+    },
+];

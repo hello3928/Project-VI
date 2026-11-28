@@ -34,6 +34,22 @@ pub const MAX_DLL_NAME: usize = 96;
 /// A set of DLL names that export one set of functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Group {
+    /// The console's audio hardware, `acphal.dll` ([`crate::audio`]).
+    AcpHal,
+    /// The console's audio DSP, `chad.dll` ([`crate::audio`]).
+    Chad,
+    /// The `GameInput` API, `gameinput.dll` ([`crate::input`]).
+    GameInput,
+    /// `WinHTTP`, `winhttp.dll`, offline ([`crate::net`]).
+    WinHttp,
+    /// Winsock, `ws2_32.dll`, offline ([`crate::net`]).
+    Winsock,
+    /// The console's audio decoder, `xapu.dll` ([`crate::audio`]).
+    Xapu,
+    /// The console's `DirectStorage`, `xcrdapi.dll` ([`crate::storage`]).
+    Xcrdapi,
+    /// The console's texture layout library, `xg_xs.dll` ([`crate::xg`]).
+    Xg,
     /// `kernel32.dll`, `kernelbase.dll` and every `api-ms-win-core-*` set.
     Kernel,
     /// The universal C runtime: `ucrtbase.dll` and `api-ms-win-crt-*`.
@@ -47,10 +63,18 @@ pub enum Group {
 
 /// DLL names, folded, and their groups; sorted by name.
 const DLL_NAMES: &[(&str, Group)] = &[
+    ("acphal", Group::AcpHal),
+    ("chad", Group::Chad),
+    ("gameinput", Group::GameInput),
     ("kernel32", Group::Kernel),
     ("kernelbase", Group::Kernel),
     ("msvcp140", Group::Msvcp),
     ("ucrtbase", Group::Crt),
+    ("winhttp", Group::WinHttp),
+    ("ws2_32", Group::Winsock),
+    ("xapu", Group::Xapu),
+    ("xcrdapi", Group::Xcrdapi),
+    ("xg_xs", Group::Xg),
     ("xmem", Group::Memory),
 ];
 
@@ -76,10 +100,19 @@ impl Group {
             .map(|&(_, group)| group)
     }
 
-    /// The host DLL that holds the host's own functions of this group.
+    /// The host DLL that holds the host's own functions of this group; for
+    /// a group only the console has, the console's DLL name.
     #[must_use]
     pub const fn host_dll(self) -> &'static str {
         match self {
+            Self::AcpHal => "acphal.dll",
+            Self::Chad => "chad.dll",
+            Self::GameInput => "gameinput.dll",
+            Self::WinHttp => "winhttp.dll",
+            Self::Winsock => "ws2_32.dll",
+            Self::Xapu => "xapu.dll",
+            Self::Xcrdapi => "xcrdapi.dll",
+            Self::Xg => "xg_xs.dll",
             Self::Kernel => "kernelbase.dll",
             Self::Crt => "ucrtbase.dll",
             Self::Msvcp => "msvcp140.dll",
@@ -120,6 +153,16 @@ pub enum Status {
 /// The module an export belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Family {
+    /// [`crate::audio`].
+    Audio,
+    /// [`crate::input`].
+    Input,
+    /// [`crate::net`].
+    Network,
+    /// [`crate::storage`].
+    Storage,
+    /// [`crate::xg`].
+    Textures,
     /// [`crate::time`].
     Time,
     /// [`crate::sync`].
