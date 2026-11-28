@@ -576,6 +576,37 @@ fn a_gather_writes_four_texels_whatever_channel_it_picks() {
 }
 
 #[test]
+fn sixteen_bit_addresses_unpack_and_residency_reads_as_resident() {
+    // image_sample v[4:8], v0, s[8:15], s[16:19] a16 tfe: (u, v) as two
+    // halves of v0, the residency code in v8; exp mrt0 v5-v8.
+    let mut sample = asm::mimg(op::IMAGE_SAMPLE, 4, 0, 8, 16);
+    sample[0] |= 1 << 16;
+    sample[1] |= 1 << 30;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20));
+    for s in 16..20 {
+        a.w(asm::sop1(op::S_MOV_B32, s, int(0)));
+    }
+    a.i(&sample).i(&asm::exp_mrt0(5)).end();
+    let t = table_pixel(a.words());
+    assert!(t.source.contains("f16tof32(x"), "{}", t.source);
+    compile(&t);
+    // image_load v[4:7], v0, s[8:15] a16: integer halves, sign extended.
+    let mut load = asm::mimg(0x00, 4, 0, 8, 16);
+    load[1] |= 1 << 30;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20))
+        .i(&load)
+        .i(&asm::exp_mrt0(4))
+        .end();
+    let t = table_pixel(a.words());
+    assert!(t.source.contains(" << 16) >> 16)"), "{}", t.source);
+    compile(&t);
+}
+
+#[test]
 fn fixed_samplers_past_the_host_constants_come_from_the_sampler_table() {
     // A texture from the table at user data 0, sampled at (v0, v1) with
     // six samplers the code fixes (s[16:19] = k, 0, 0, 0).
