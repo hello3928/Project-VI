@@ -12,7 +12,10 @@
 //!    made is made here, with no cache lock held. Raw buffer views are
 //!    unordered access views, read or written; typed buffer views are of
 //!    the descriptor's format, unordered access views in a program that
-//!    writes one (its interface marks them written). Views and samplers read at
+//!    writes one (its interface marks them written). A buffer a view shows
+//!    whose home is a copy (`crate::buffer`) is noted for the list, which
+//!    copies it in when it is submitted, as it does a vertex buffer's; a
+//!    texture is moved to the state the view needs. Views and samplers read at
 //!    computed indices are not made here: the program reads what the slot
 //!    table holds (zeros for a view no draw made), counted;
 //! 3. its user data is bound: root constants for compute, a root CBV in
@@ -40,7 +43,9 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12DescriptorHeap, ID3D12GraphicsCommandList,
 };
 
-use crate::binding::interface::{HostConstant, Interface, MAX_USER_DATA, ViewKind, host_stage};
+use crate::binding::interface::{
+    HostConstant, Interface, MAX_USER_DATA, UserSource, ViewKind, host_stage,
+};
 use crate::binding::user_data::{Heaps, RootArgs, assemble};
 use crate::binding::{HOST_CONSTANT_DWORDS, StageSet};
 use crate::descriptor::{
@@ -54,6 +59,7 @@ use crate::xbox::fixed_samplers::{fixed_sampler, fixed_table};
 use crate::xbox::gpu::Gpu;
 use crate::xbox::list_commands::DrawState;
 use crate::xbox::pipeline_build::Build;
+use crate::xbox::resources::ResourceKey;
 use crate::xbox::textures::TextureStates;
 use crate::xbox::view_maker::TitleViews;
 
@@ -120,6 +126,7 @@ pub(crate) fn bind(
         set_root_signature(gpu, list, set);
         draw.bound_set = Some(set);
     }
+    let mut copied = CopiedViews::default();
     for interface in build.interfaces() {
         let args = if set == StageSet::Compute {
             &draw.compute_args
@@ -130,8 +137,12 @@ pub(crate) fn bind(
             list,
             stamp: recording.stamp(),
             textures: &mut draw.textures,
+            copied: &mut copied,
         };
         let data = program_data(gpu, uses, interface, args, &heaps)?;
+        for key in copied.take() {
+            draw.touch(key);
+        }
         bind_user_data(gpu, recording, draw, set, interface, &data)?;
         bind_host_constants(gpu, list, set, interface, &heaps, values)?;
     }
@@ -179,20 +190,56 @@ fn set_root_signature(gpu: &Gpu, list: &ID3D12GraphicsCommandList, set: StageSet
 }
 
 /// Where a draw's views are used: its list, what the recording stamps
-/// what it uses with, and the states it put textures in.
+/// what it uses with, the states it put textures in, and the buffers with
+/// copied homes its views read (copied in when the list is submitted).
 struct Uses<'a> {
     list: &'a ID3D12GraphicsCommandList,
     stamp: Stamp,
     textures: &'a mut TextureStates,
+    copied: &'a mut CopiedViews,
+}
+
+/// The most buffers with copied homes one draw's views are noted for;
+/// past it the rest are not copied in for that draw (logged at `debug`).
+const MAX_COPIED_VIEWS: usize = 32;
+
+/// The buffers with copied homes one draw's views read, each once.
+#[derive(Debug, Default)]
+struct CopiedViews {
+    keys: [Option<ResourceKey>; MAX_COPIED_VIEWS],
+}
+
+impl CopiedViews {
+    /// Notes `key`, once.
+    fn note(&mut self, key: ResourceKey) {
+        if self.keys.contains(&Some(key)) {
+            return;
+        }
+        if let Some(free) = self.keys.iter_mut().find(|k| k.is_none()) {
+            *free = Some(key);
+        } else {
+            tracing::debug!("a draw reads more copied buffers than are noted");
+        }
+    }
+
+    /// The keys noted, forgotten.
+    fn take(&mut self) -> impl Iterator<Item = ResourceKey> + '_ {
+        self.keys.iter_mut().filter_map(Option::take)
+    }
 }
 
 impl Uses<'_> {
-    /// Moves the texture view `slot` shows, if it shows one, to the state
-    /// `access` needs.
-    fn texture(&mut self, gpu: &Gpu, slot: HostSlot, access: Access) {
+    /// Notes the buffer view `slot` shows, if its buffer's home is a copy,
+    /// or moves the texture it shows to the state `access` needs.
+    fn resource(&mut self, gpu: &Gpu, slot: HostSlot, access: Access) {
         let Some(id) = gpu.cache(CacheKind::Views).slot_resource(slot) else {
             return;
         };
+        let copied = gpu.resources().copied_buffer(id);
+        if let Some(key) = copied {
+            self.copied.note(key);
+            return;
+        }
         let Some(texture) = gpu.resources().texture_by_id(id) else {
             return;
         };
@@ -225,6 +272,9 @@ fn program_data(
         gpu.note_unresolved(missed.unset + missed.outside);
     }
     let base = |dword: u8| data.get(usize::from(dword)).copied().unwrap_or(0);
+    if interface.page_table {
+        note_addressed(gpu, interface, &base, uses.copied);
+    }
     let mut computed = 0;
     for view in &interface.views {
         let heap = heaps.views.as_ref().ok_or(Unbound::NoHeap("view"))?;
@@ -235,7 +285,7 @@ fn program_data(
         let index = base(view.table_dword).wrapping_add(at);
         let access = view_access(view.kind, view.writes);
         match reference_view(gpu, heap, index, access, uses.stamp) {
-            Ok(slot) => uses.texture(gpu, slot, access),
+            Ok(slot) => uses.resource(gpu, slot, access),
             Err(error) => gpu.note_unmade(&error),
         }
     }
@@ -254,6 +304,41 @@ fn program_data(
         gpu.note_computed(computed);
     }
     Ok(data)
+}
+
+/// Notes the title buffers with copied homes that `interface`'s root
+/// descriptor addresses (its user data, read by `base`) point into: a
+/// program reads them through the page table, which maps their copies
+/// (`crate::xbox::page_views`), so the list copies them in.
+fn note_addressed(
+    gpu: &Gpu,
+    interface: &Interface,
+    base: &dyn Fn(u8) -> u32,
+    copied: &mut CopiedViews,
+) {
+    for low in &interface.user_data {
+        let UserSource::Address {
+            parameter,
+            high: false,
+        } = low.source
+        else {
+            continue;
+        };
+        let high = interface.user_data.iter().find(|h| {
+            h.source
+                == UserSource::Address {
+                    parameter,
+                    high: true,
+                }
+        });
+        // A title GPU address has 48 bits.
+        let high = high.map_or(0, |h| u64::from(base(h.dword) & 0xFFFF));
+        let at = u64::from(base(low.dword)) | (high << 32);
+        let found = gpu.resources().at_address(at);
+        if let Some(key) = found.and_then(|(key, _)| gpu.resources().copied_buffer(key.id)) {
+            copied.note(key);
+        }
+    }
 }
 
 /// The host view a program reads a view of `kind` through, written when

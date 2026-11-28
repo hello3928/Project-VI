@@ -1,7 +1,12 @@
 //! The page table's views: each mapping of title memory opened as a heap
 //! (`crate::section`) gets raw views of itself in fixed slots of the
 //! device's view cache, and its pages in the page table
-//! (`crate::binding::page_table`), for as long as it is open.
+//! (`crate::binding::page_table`), for as long as it is open. So does a
+//! title buffer with a copied home (`crate::buffer`) that starts on a
+//! page, for as long as it lives: a program that reads its memory through
+//! the page table reads the copy, which the lists that read it copy in
+//! when they are submitted. One that starts inside a page is not mapped
+//! (a page's view would begin before the buffer).
 //!
 //! When a mapping is forgotten its pages are unmapped at once and its
 //! slots are kept for the lists in flight then, until each has passed the
@@ -68,9 +73,15 @@ impl PageViews {
 
     /// Views and maps the newly opened `buffer`.
     pub(crate) fn opened(&self, gpu: &Gpu, buffer: &SectionBuffer) {
-        let count = usize::try_from(buffer.bytes().div_ceil(VIEW_WINDOW_BYTES)).unwrap_or(0);
+        self.map(gpu, buffer.resource(), buffer.base(), buffer.bytes());
+    }
+
+    /// Views and maps `resource`, which holds the title memory at `base`,
+    /// `bytes` long, from its first byte.
+    pub(crate) fn map(&self, gpu: &Gpu, resource: &ID3D12Resource, base: u64, bytes: u64) {
+        let count = usize::try_from(bytes.div_ceil(VIEW_WINDOW_BYTES)).unwrap_or(0);
         let mut views = Views {
-            base: buffer.base(),
+            base,
             slots: [None; MAX_VIEWS_PER_MAPPING],
         };
         {
@@ -80,20 +91,16 @@ impl PageViews {
             }
         }
         if count > MAX_VIEWS_PER_MAPPING || views.slots[..count].iter().any(Option::is_none) {
-            tracing::warn!(
-                base = buffer.base(),
-                "no room to view title memory; not mapped"
-            );
+            tracing::warn!(base, "no room to view title memory; not mapped");
             free(gpu, &views);
             return;
         }
         let mut slots = [HostSlot::from_index(0); MAX_VIEWS_PER_MAPPING];
         for (i, slot) in views.slots[..count].iter().flatten().enumerate() {
-            write_view(gpu, buffer.resource(), buffer.bytes(), i, *slot);
+            write_view(gpu, resource, bytes, i, *slot);
             slots[i] = *slot;
         }
-        self.table
-            .map(buffer.base(), buffer.bytes(), &slots[..count]);
+        self.table.map(base, bytes, &slots[..count]);
         let mut open = lock(&self.open);
         if open.len() < open.capacity() {
             open.push(views);
@@ -103,12 +110,19 @@ impl PageViews {
     /// Unmaps the forgotten `buffer`; its views go once the lists of
     /// `pool` in flight now pass `epoch`.
     pub(crate) fn forgotten(&self, buffer: &SectionBuffer, epoch: u64, pool: &CommandPool) {
-        self.table.unmap(buffer.base(), buffer.bytes());
+        self.unmap(buffer.base(), buffer.bytes(), epoch, pool);
+    }
+
+    /// Unmaps the title memory at `base`, `bytes` long, mapped by
+    /// [`PageViews::map`]; its views go once the lists of `pool` in flight
+    /// now pass `epoch`.
+    pub(crate) fn unmap(&self, base: u64, bytes: u64, epoch: u64, pool: &CommandPool) {
+        self.table.unmap(base, bytes);
         // Read after the unmap: a list submitted later reads the new table.
         let stamp = Stamp::new(epoch, pool.in_flight());
         let views = {
             let mut open = lock(&self.open);
-            let at = open.iter().position(|v| v.base == buffer.base());
+            let at = open.iter().position(|v| v.base == base);
             at.map(|at| open.swap_remove(at))
         };
         if let Some(views) = views {

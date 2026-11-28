@@ -304,6 +304,20 @@ impl Resources {
         }
     }
 
+    /// The key of the live buffer at index `id` if its home is a copy
+    /// (descriptor slots name resources by index alone): a list that reads
+    /// it through a view has it copied in at submission.
+    pub(crate) fn copied_buffer(&self, id: ResourceId) -> Option<ResourceKey> {
+        let entry = self.entries.get(usize::try_from(id.0).ok()?)?;
+        match entry.home.as_ref().filter(|_| entry.live)? {
+            Home::Buffer(home) if !home.is_zero_copy() => Some(ResourceKey {
+                id,
+                generation: entry.generation,
+            }),
+            Home::Buffer(_) | Home::Texture(_) => None,
+        }
+    }
+
     /// The host textures of live textures whose memory meets `at..at +
     /// len`, at most `out.len()`; how many.
     pub(crate) fn textures_over(

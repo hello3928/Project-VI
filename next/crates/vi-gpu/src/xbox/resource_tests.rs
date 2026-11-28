@@ -234,6 +234,85 @@ fn a_heap_released_under_its_open_host_heap_gives_its_section_back() {
     release(device, 1);
 }
 
+/// Reserved title memory with only its first pages committed, which no
+/// heap can be opened on; freed when dropped.
+struct PartlyCommitted(usize);
+
+impl PartlyCommitted {
+    fn new(reserved: usize, committed: usize) -> Option<Self> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        };
+        // SAFETY: reserves fresh memory; no pointer is passed.
+        let at = unsafe { VirtualAlloc(core::ptr::null(), reserved, MEM_RESERVE, PAGE_NOACCESS) };
+        if at.is_null() {
+            return None;
+        }
+        // SAFETY: commits the start of the reservation just made.
+        let made = unsafe { VirtualAlloc(at, committed, MEM_COMMIT, PAGE_READWRITE) };
+        let memory = Self(at.addr());
+        (!made.is_null()).then_some(memory)
+    }
+}
+
+impl Drop for PartlyCommitted {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: releases the reservation `new` made, which nothing uses.
+        unsafe {
+            VirtualFree(
+                core::ptr::with_exposed_provenance_mut(self.0),
+                0,
+                MEM_RELEASE,
+            )
+        };
+    }
+}
+
+/// A buffer whose memory opens as no heap gets a copied home; starting on
+/// a page, its pages are in the page table, pointing at the copy, until
+/// the resource is released.
+#[test]
+fn a_copied_buffer_on_a_page_is_in_the_page_table_while_it_lives() {
+    let _serial = serial();
+    let Some(device) = device() else {
+        return;
+    };
+    let owner = DeviceRef::new(device);
+    let gpu = owner.gpu();
+    let page = usize::try_from(KIB_64).expect("a page fits a usize");
+    let Some(memory) = PartlyCommitted::new(4 * page, 2 * page) else {
+        return;
+    };
+    let start = memory.0 as u64;
+    let home = gpu
+        .make_buffer_home(start, 2 * KIB_64)
+        .expect("a copied home");
+    assert!(!home.is_zero_copy(), "the memory opens as no heap");
+    assert!(gpu.page_table().entry(start).is_some(), "the first page");
+    assert!(
+        gpu.page_table().entry(start + KIB_64).is_some(),
+        "the second"
+    );
+    let (slot, offset) = gpu.page_table().entry(start + KIB_64).unwrap();
+    assert_eq!(offset, u32::try_from(KIB_64).unwrap(), "into the copy");
+    assert_eq!(
+        gpu.page_table().entry(start).map(|e| e.0),
+        Some(slot),
+        "one view"
+    );
+    let BufferHome::Copied(host) = &home else {
+        unreachable!("checked above");
+    };
+    gpu.unmap_copy(host, 0);
+    assert!(gpu.page_table().entry(start).is_none(), "unmapped");
+    drop(home);
+    gpu.retire();
+    drop(memory);
+    drop(owner);
+    release(device, 1);
+}
+
 /// Memory beside a title buffer, in the mapping its heap opened, is read
 /// through that mapping's placed buffer, which is not counted as one more
 /// user; once no buffer keeps the mapping open, it is not read at all.
