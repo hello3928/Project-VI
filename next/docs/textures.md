@@ -4,7 +4,7 @@ How a title texture (its memory in the console's layout: swizzle mode, mips, arr
 
 ## The path today
 
-1. **Layout.** When the title makes a texture (`vi-gpu/src/xbox/resource.rs`), its console layout comes from the description (`xbox/layout.rs`): the layout field is `0x100 | mode`, 1 for linear, or 0 for the library's pick (linear for 1D, `64KB_Z_X` for depth, `64KB_R_X` for render targets, `4KB_S` otherwise, the old runtime's rule; `vi-hle`'s `XGSuggestSwizzleMode` gives the same). `vi-formats::Layout` places every mip and slice as addrlib does: block sizes, mip tails, arrays, thick and thin 3D, BC formats as 4x4 blocks of 8 or 16 bytes. Formats it does not lay out (two-plane depth with stencil, video formats) are packed and never uploaded.
+1. **Layout.** When the title makes a texture (`vi-gpu/src/xbox/resource.rs`), its console layout comes from the description (`xbox/layout.rs`): the layout field is `0x100 | mode`, 1 for linear, or 0 for the library's pick (linear for 1D, `64KB_Z_X` for depth, `64KB_R_X` for render targets, `4KB_S` otherwise, the old runtime's rule; `vi-hle`'s `XGSuggestSwizzleMode` gives the same). `vi-formats::Layout` places every mip and slice as addrlib does: block sizes, mip tails, arrays, thick and thin 3D, BC formats as 4x4 blocks of 8 or 16 bytes. It addresses every single-sampled mode but `4KB_R_X`, the pipe and bank XOR modes included, by the hardware's swizzle patterns (`vi-formats/src/swizzle`): those depend on the GPU's pipe and packer configuration, stated once in `swizzle/xor.rs` (Series X unless a caller names Series S). Formats it does not lay out (two-plane depth with stencil, video formats) are packed and never uploaded.
 2. **Home.** The texture gets a committed host texture of the same shape (`xbox/textures.rs::host_desc`): the console's format number where PC has one, depth formats as typeless, render-target, depth and UAV flags. A format the host cannot render to or write is held wider (`xbox/formats.rs`, `widen.rs`). A depth texture that also asks for UAV (D3D12 refuses both; 315 of the title's 16-bit shadow maps do) gets a colour twin, made at its first UAV view, which its UAV views write; copies through a buffer keep the two the same where the use changes (`texture/twin.rs`). In a 6-minute run none of them was yet used either way. Its title memory stays where the title put it.
 3. **When it is uploaded.** Before a list uses it (a view a draw binds, a target, a present copy), `TextureStates::require` asks `HostTexture::check`: a new texture, or one whose memory the host wrote for the title (file reads and `DirectStorage` report through the write observer), is uploaded; any other is hashed at most once a frame, within 32 MiB of hashing a frame, and uploaded when the hash moved. A texture the GPU wrote is not compared again until the title's memory is reported written. Uploads are recorded on the title's thread, on the list that uses the texture.
 4. **Detiling.** By the GPU pass (`vi-gpu/src/detile.rs`, `vi-formats/src/detile.rs`) when the texture's memory lies in a section a title buffer has opened as a heap: a compute program reads the tiled bytes in place over PCIe and writes linear rows into a video-memory buffer, which `CopyTextureRegion` copies into the texture. Otherwise on the CPU (`vi-formats/src/copy.rs`) into an upload buffer made for the upload.
@@ -14,7 +14,7 @@ How a title texture (its memory in the console's layout: swizzle mode, mips, arr
 
 ## What the title makes (boot to its first frames)
 
-A 100-second run, counted at creation (a census line kept out of the tree): 482 textures, 3 draws a frame, 30 fps, and **no upload at all** in either path. By mode: 323 `64KB_Z_X` (depth, 312 of them asking for depth and UAV together), 51 `64KB_R_X` (render targets), 76 `256B_D` (UAV), 17 linear, 15 `4KB_S`. Every one but the linear ones is a render target, depth or UAV texture, so the GPU writes it; no BC format appears yet, and no `DirectStorage` `BCPack` request arrives. Four textures in XOR modes are read before the GPU writes them and hold zeros. The presented frame is a 3840x2160 RGBA8 `64KB_R_X` render target, and it is black (`PVI_CAPTURE`).
+A 100-second run, counted at creation (a census line kept out of the tree): 482 textures, 3 draws a frame, 30 fps, and **no upload at all** in either path. By mode: 323 `64KB_Z_X` (depth, 312 of them asking for depth and UAV together), 51 `64KB_R_X` (render targets), 76 `256B_D` (UAV), 17 linear, 15 `4KB_S`. Every one but the linear ones is a render target, depth or UAV texture, so the GPU writes it; no BC format appears yet, and no `DirectStorage` `BCPack` request arrives. Four textures in XOR modes are read before the GPU writes them and held zeros, as XOR modes had no addresses then; they are now uploaded from title memory like any other, which no run has shown yet. The presented frame is a 3840x2160 RGBA8 `64KB_R_X` render target, and it is black (`PVI_CAPTURE`).
 
 So nothing on screen depends on texture data yet; the streamed textures of the menus will be the first that do.
 
@@ -23,15 +23,22 @@ So nothing on screen depends on texture data yet; the streamed textures of the m
 | | Where |
 |---|---|
 | Layouts of every GFX10 mode (sizes, alignment, mips, tails, arrays, 3D, BC blocks), checked against the old runtime | `vi-formats/src/layout.rs`, `tests/oracle_layout.rs` |
-| Element addresses and CPU tile/detile for linear and the modes without pipe/bank XOR | `vi-formats/src/swizzle.rs`, `copy.rs` |
-| GPU detiling: the program, its constants, a CPU model checked element by element against the layout; on the RTX 3060 it matches the CPU reference and costs a ninth of it (below) | `vi-formats/src/detile.rs`, `vi-gpu/src/detile.rs` |
+| Element addresses and CPU tile/detile for linear and every single-sampled tiled mode but `4KB_R_X`: the plain modes, and the pipe and bank XOR modes (`4KB_S_X`, `4KB_D_X`, `64KB_S_X`, `64KB_D_X`, `64KB_R_X`, `64KB_Z_X`, `64KB_S_T`, `64KB_D_T`; on volumes the thin `64KB_R_X` and `64KB_Z_X` and the thick `4KB_S_X`, `64KB_S_X`, `64KB_S_T`, `64KB_D_X`). Every pattern of both console configurations matches one computed from addrlib's own tables, covers its block once wherever the block lies, and gives the addresses and copies of a direct per-element reading | `vi-formats/src/swizzle.rs`, `swizzle/`, `layout/xor_tests.rs`, `copy.rs` |
+| A surface's own pipe and bank XOR, masked as addrlib masks it | `Layout::with_pipe_bank_xor` |
+| GPU detiling: the program (each address bit the parity of the coordinate bits its pattern names), its constants, a CPU model checked element by element against the layout; on the RTX 3060 it matches the CPU reference in every mode and both configurations, and costs a quarter of it or less in the tiled modes (below; linear rows copy faster on the CPU) | `vi-formats/src/detile.rs`, `vi-gpu/src/detile.rs` |
 | Change tracking: the write observer, a per-frame hash budget, GPU-written textures left alone | `vi-gpu/src/texture.rs` |
 | `BCPack` decoding and `DirectStorage`'s codecs, tables from the user's files | `vi-formats/src/bcpack`, `vi-hle/src/storage/codecs.rs` |
 
 ## Missing
 
-1. **Pipe and bank XOR modes** (`_X`, `_T`). They have a layout but no address equation: it depends on the GPU's pipe, bank and packer configuration, which differs between Series X and S and is not known here. A texture in one is never uploaded; it holds zeros until the GPU writes it. Today only render targets, depth and UAV textures use them, which is safe; a title copy into or out of one, a CPU write, or a streamed texture in an `_X` mode is not.
-2. **Multisampled surfaces** have no addresses either.
+1. **What the XOR modes assume.** Their addresses are exact for a given GPU configuration, but the console's own configuration is not published; `swizzle/xor.rs` states what is taken and how sure it is, and making an XOR layout logs it at `debug`:
+   - RB+ patterns, as on every GFX10.3 part (high); a 256-byte pipe interleave, as on every GFX10 part (certain).
+   - 16 pipes, the value of every GFX10.3 `GB_ADDR_CONFIG` Mesa records (Navi 21 `0x444`, Navi 22 `0x344`) (medium).
+   - 8 packers on Series X, two per shader array of its four (medium); 4 on Series S for its two (low). `next` has no console choice yet, so nothing selects Series S.
+   - A surface's own pipe and bank XOR is 0: the console runtime is not known to give placed textures one, and nothing passes a view's base-address bits to `Layout::with_pipe_bank_xor` yet. A texture with a nonzero one would detile scrambled within each block.
+
+   If the configuration is wrong, an XOR texture the title fills by hand or streams comes out scrambled within 4 KiB or 64 KiB blocks (whole blocks stay in place); render targets, depth and UAV textures, which the GPU writes, are unaffected either way. XOR textures are now uploaded like any other (CPU or GPU pass), and `vi-hle`'s XG copies and element offsets work in them; no run has checked either against the title.
+2. **Multisampled surfaces** have no addresses, nor does `4KB_R_X`: addrlib has no GFX10 pattern for it and no title is known to use it.
 3. **Formats with no layout** (two-plane depth with stencil 118-120, video formats) are not uploaded; stencil planes are not separate.
 4. **Compression metadata** (DCC, HTILE, CMASK, FMASK) is not laid out: render targets and depth buffers are smaller than on the console.
 5. **GPU writes are not copied back** to title memory, so a CPU read of a render target (a screenshot, a readback the title does by hand) sees stale bytes.
@@ -54,12 +61,29 @@ The decoder needs the format's constant tables (entropy models, rank tables, BC7
 
 ## Measurements
 
-GPU detiling against the CPU detiler (`cargo test -p vi-gpu --release detile -- --ignored --nocapture`), medians of 5, RTX 3060, driver 616.92, Ryzen 5 5600 (one thread). The GPU time is a whole submission: detile from an upload heap (system memory, as a section is), copy the rows out to a readback buffer, wait.
+GPU detiling against the CPU detiler (`cargo test -p vi-gpu --release detile -- --ignored --nocapture`), medians of 3 runs of medians of 5, RTX 3060, driver 616.92, Ryzen 5 5600 (one thread). The GPU time is a whole submission: detile from an upload heap (system memory, as a section is), copy the rows out to a readback buffer, wait.
 
 | Texture | Bytes | CPU detile | GPU submission |
 |---|---|---|---|
-| 4096x4096 RGBA8 `64KB_S`, 13 mips | 85 MiB | 109.4 ms | 11.6 ms |
-| 4096x4096 BC7 `4KB_S`, 13 mips | 21 MiB | 13.9 ms | 2.2 ms |
-| 2048x2048 R8 `64KB_D`, 12 mips | 5 MiB | 7.2 ms | 1.2 ms |
+| 4096x4096 RGBA8 `64KB_S`, 13 mips | 85 MiB | 68.1 ms | 8.7 ms |
+| 4096x4096 BC7 `4KB_S`, 13 mips | 21 MiB | 11.0 ms | 2.1 ms |
+| 2048x2048 R8 `64KB_D`, 12 mips | 5 MiB | 5.3 ms | 1.2 ms |
 
-On the GPU path the CPU only records 25 root constants and a dispatch per subresource, plus the change hash.
+Every mode on one 4096x4096 RGBA8 mip (64 MiB), and the thick modes on a 256x256x256 RGBA8 volume (64 MiB), Series X configuration (`detile::tests::every_mode`):
+
+| Mode | CPU detile | GPU submission |
+|---|---|---|
+| linear | 8.0 ms | 10.6 ms |
+| `256B_S`, `256B_D` | 34.7, 32.7 ms | 6.5, 5.8 ms |
+| `4KB_S`, `4KB_D` | 49.6, 60.7 ms | 6.5, 5.9 ms |
+| `64KB_S`, `64KB_D` | 66.6, 63.5 ms | 6.5, 5.9 ms |
+| `64KB_S_T`, `64KB_D_T` | 69.3, 69.7 ms | 6.5, 5.9 ms |
+| `4KB_S_X`, `4KB_D_X` | 64.8, 66.4 ms | 6.6, 5.9 ms |
+| `64KB_S_X`, `64KB_D_X` | 68.9, 66.3 ms | 6.5, 5.9 ms |
+| `64KB_R_X` | 67.2 ms | 5.9 ms |
+| `64KB_Z_X` | 109.3 ms | 5.9 ms |
+| volume `4KB_S`, `64KB_S` | 94.2, 98.7 ms | 5.7, 5.5 ms |
+| volume `64KB_S_T`, `4KB_S_X`, `64KB_S_X` | 93.1, 97.7, 95.1 ms | 5.6, 5.5, 5.6 ms |
+| volume `64KB_D_X` | 113.1 ms | 9.3 ms |
+
+The CPU copies runs of elements contiguous in memory: four 4-byte elements in the thin `_S`, `_D` and `_R` tiles, two in the `_Z` and thick tiles, where another coordinate's bit follows the first X bit; hence the slower `64KB_Z_X` and volumes. On the GPU path the CPU only records 44 root constants and a dispatch per subresource, plus the change hash.
