@@ -119,7 +119,9 @@ impl Analysis<'_> {
             return Ok(v);
         }
         let mut stack = vec![key];
-        let mut on_stack: HashSet<Key> = HashSet::from([key]);
+        // The keys being evaluated: each waits for the ones above it. A
+        // key only pushed (a sibling of the one on top) is not on the path.
+        let mut path: HashSet<Key> = HashSet::new();
         let bound = STEPS_PER_VALUE * self.ir.values().len() + 16;
         for _ in 0..bound {
             let Some(&top) = stack.last() else {
@@ -127,23 +129,23 @@ impl Analysis<'_> {
             };
             if self.memo.contains_key(&top) {
                 stack.pop();
-                on_stack.remove(&top);
+                path.remove(&top);
                 continue;
             }
+            path.insert(top);
             match self.step(top)? {
                 Step::Done(v) => {
                     self.memo.insert(top, v);
                     stack.pop();
-                    on_stack.remove(&top);
+                    path.remove(&top);
                 }
                 Step::Need(keys) => {
                     for k in keys {
-                        if on_stack.contains(&k) {
+                        if path.contains(&k) {
                             // A cycle through phis: the mask is unknown.
                             let v = self.opaque(k.0)?;
                             self.memo.insert(k, v);
                         } else {
-                            on_stack.insert(k);
                             stack.push(k);
                         }
                     }

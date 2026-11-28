@@ -478,3 +478,21 @@ fn a_scalar_compared_with_two_constants_equals_at_most_one() {
     assert!(b.implies(s.blocks()[0].reach, neither).unwrap());
     assert_eq!(kind(&s, 1), BranchKind::Uniform);
 }
+
+#[test]
+fn a_mask_two_operands_share_a_source_of_is_followed_through_both() {
+    // s4 = s0 | (s0 & vcc) with s0 = EXEC: both operands need s0.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_LT_F32, v(0), 1))
+        .w(asm::sop1(op::S_MOV_B64, 0, EXEC))
+        .w(asm::sop2(op::S_AND_B64, 2, 0, VCC))
+        .w(asm::sop2(op::S_OR_B64, 4, 0, 2))
+        .w(asm::sop2(op::S_AND_B64, EXEC, EXEC, 4))
+        .w(asm::vop1(op::V_MOV_B32, 2, int(1)))
+        .end();
+    let (ir, s) = ok(&a, WaveSize::Wave64);
+    let or = &ir.blocks()[0].ops[3];
+    let s4 = ir.write(or, crate::ir::Reg::sgpr(4).unwrap()).unwrap();
+    assert_eq!(s.mask(s4), Some(Bool::TRUE));
+    assert!(guards(&s, 0).iter().all(Option::is_none));
+}
