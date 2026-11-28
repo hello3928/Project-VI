@@ -245,7 +245,16 @@ impl TitleViews<'_> {
         let (key, offset) = self.gpu.resources().at_address(view.base)?;
         let texture = self.gpu.resources().texture(key).filter(|_| offset == 0)?;
         if self.access.writes() {
-            let mut uav = image_views::uav(view, &texture);
+            let mut uav = match image_views::uav(view, &texture) {
+                Ok(uav) => uav,
+                Err(dimension) => {
+                    let what = "an unordered access view of a resource of dimension";
+                    let value = u64::try_from(dimension).unwrap_or(0);
+                    self.gpu
+                        .note_unmade(&crate::GpuError::Unsupported { what, value });
+                    return None;
+                }
+            };
             // A depth texture's views write its twin (`crate::texture::twin`).
             let (twin, made) = texture.twin(device);
             if made {

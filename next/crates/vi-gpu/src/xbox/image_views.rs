@@ -10,6 +10,11 @@
 //! view that reinterprets its texture shows it in the texture's format.
 
 use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_TEX1D_ARRAY_UAV, D3D12_TEX3D_UAV,
+    D3D12_UAV_DIMENSION_TEXTURE1DARRAY, D3D12_UAV_DIMENSION_TEXTURE3D,
+};
+use windows::Win32::Graphics::Direct3D12::{
     D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION,
     D3D12_SRV_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
     D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -160,20 +165,156 @@ fn two_d(
     )
 }
 
-/// An unordered access view of `texture`'s first shown mip, as a 2D array
-/// (the shape a written image has on the console for 2D textures).
-pub(crate) fn uav(view: &ImageView, texture: &HostTexture) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+/// An unordered access view of `texture`'s first shown mip, of the
+/// texture's own dimension, which D3D12 requires of a view: a 2D array
+/// for a 2D texture (the shape a written image has on the console), a 3D
+/// view of every depth slice for a 3D one, a 1D array for a 1D one. The
+/// texture's resource dimension where it has no such view (a buffer).
+pub(crate) fn uav(
+    view: &ImageView,
+    texture: &HostTexture,
+) -> Result<D3D12_UNORDERED_ACCESS_VIEW_DESC, i32> {
     let (mip, _, slice, slices) = range(view, texture);
-    D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: view_format(texture),
-        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-            Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
-                MipSlice: mip,
-                FirstArraySlice: slice,
-                ArraySize: slices,
-                PlaneSlice: 0,
+    let (dimension, union) = match texture.desc().Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => (
+            D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                    MipSlice: mip,
+                    FirstArraySlice: slice,
+                    ArraySize: slices,
+                    PlaneSlice: 0,
+                },
             },
-        },
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => (
+            D3D12_UAV_DIMENSION_TEXTURE3D,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_UAV {
+                    MipSlice: mip,
+                    FirstWSlice: 0,
+                    WSize: u32::MAX,
+                },
+            },
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => (
+            D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_UAV {
+                    MipSlice: mip,
+                    FirstArraySlice: slice,
+                    ArraySize: slices,
+                },
+            },
+        ),
+        other => return Err(other.0),
+    };
+    Ok(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: view_format(texture),
+        ViewDimension: dimension,
+        Anonymous: union,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use vi_formats::SwizzleMode;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        D3D12_UAV_DIMENSION, ID3D12DescriptorHeap, ID3D12Resource,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    use super::*;
+    use crate::descriptor::{Channel, Format, Swizzle};
+    use crate::{AdapterChoice, HostDevice};
+
+    fn image(kind: ImageKind) -> ImageView {
+        ImageView {
+            base: 0x1_0000,
+            format: Format(56),
+            width: 16,
+            height: 16,
+            depth: 4,
+            kind,
+            base_level: 0,
+            last_level: 0,
+            swizzle: Swizzle([Channel::X, Channel::Y, Channel::Z, Channel::W]),
+            tiling: SwizzleMode::Linear,
+            base_array: 0,
+            min_lod: 0,
+            max_mip: 0,
+            extra: [0; 3],
+        }
+    }
+
+    fn texture(device: &HostDevice, dimension: D3D12_RESOURCE_DIMENSION) -> HostTexture {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: dimension,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 4,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        HostTexture::new(device.device(), &desc, 0x1_0000, 4096, None, None).unwrap()
+    }
+
+    #[test]
+    fn a_written_image_is_viewed_in_its_textures_own_dimension() {
+        let Ok(device) = HostDevice::new(AdapterChoice::Hardware) else {
+            return;
+        };
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            ..Default::default()
+        };
+        // SAFETY: a CPU-only heap on a live device.
+        let heap: ID3D12DescriptorHeap =
+            unsafe { device.device().CreateDescriptorHeap(&raw const heap_desc) }.unwrap();
+        // SAFETY: the start of a live heap.
+        let dest: D3D12_CPU_DESCRIPTOR_HANDLE =
+            unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        // A 3D image as a program declaring RWTexture3D writes it: a 3D
+        // view of every slice, where a 2D array view of a 3D texture is
+        // one D3D12 refuses (and removes the device for).
+        let cases: [(D3D12_RESOURCE_DIMENSION, ImageKind, D3D12_UAV_DIMENSION); 2] = [
+            (
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                ImageKind::Tex2dArray,
+                D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+            ),
+            (
+                D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                ImageKind::Tex3d,
+                D3D12_UAV_DIMENSION_TEXTURE3D,
+            ),
+        ];
+        for (dimension, kind, want) in cases {
+            let texture = texture(&device, dimension);
+            let uav = uav(&image(kind), &texture).unwrap();
+            assert_eq!(uav.ViewDimension, want);
+            // SAFETY: a view of a live texture made to allow it, into a
+            // live CPU-only heap.
+            unsafe {
+                device.device().CreateUnorderedAccessView(
+                    texture.resource(),
+                    None::<&ID3D12Resource>,
+                    Some(&raw const uav),
+                    dest,
+                );
+            }
+        }
+        assert!(device.removed_reason().is_none());
     }
 }
