@@ -217,6 +217,7 @@ fn log_status(rt: &Runtime) {
         peak_handles = handles.peak_handles,
         heap_blocks = memory.heap_blocks,
         heap_mib = memory.heap_bytes >> 20,
+        retried_faults = memory.console.retried_faults,
         unresolved_calls = unresolved_calls(rt),
         "title running"
     );
