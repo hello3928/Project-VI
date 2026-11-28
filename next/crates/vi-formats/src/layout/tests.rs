@@ -13,6 +13,34 @@ fn volume(w: u32, h: u32, d: u32, mips: u32, bytes: u32, mode: SwizzleMode) -> S
     }
 }
 
+/// Whether `eq` maps the elements of a block of extent `block`, at block
+/// position `at` (whole blocks along X, Y and Z), one to one onto the
+/// block's elements of 2^`e` bytes.
+pub(crate) fn covers_block_once(
+    eq: &Equation,
+    block: [u32; 3],
+    at: [u32; 3],
+    element_log2: u32,
+) -> bool {
+    let elements = block[0] * block[1] * block[2];
+    let mut seen = vec![false; elements as usize];
+    for z in 0..block[2] {
+        for y in 0..block[1] {
+            for x in 0..block[0] {
+                let [bx, by, bz] = [0, 1, 2].map(|a| at[a] * block[a]);
+                let offset = eq.offset(bx + x, by + y, bz + z);
+                let index = (offset >> element_log2) as usize;
+                let aligned = offset & ((1 << element_log2) - 1) == 0;
+                if index >= seen.len() || !aligned || seen[index] {
+                    return false;
+                }
+                seen[index] = true;
+            }
+        }
+    }
+    true
+}
+
 #[test]
 fn every_block_holds_its_size_in_elements_and_its_equation_covers_it() {
     for mode in SwizzleMode::ALL {
@@ -28,7 +56,7 @@ fn every_block_holds_its_size_in_elements_and_its_equation_covers_it() {
                 "{mode:?} {e:?}"
             );
             if let Some(eq) = l.equation() {
-                assert_eq!([eq.axes[0].extent(), eq.axes[1].extent()], [w, h]);
+                assert!(covers_block_once(eq, l.block(), [0; 3], e.log2()));
             }
             if !mode.allows_volume() {
                 continue;
@@ -41,8 +69,8 @@ fn every_block_holds_its_size_in_elements_and_its_equation_covers_it() {
                 "3D {mode:?} {e:?}"
             );
             if let Some(eq) = l.equation() {
-                let extents = eq.axes.map(|a| a.extent());
-                assert_eq!(extents, l.block(), "3D {mode:?} {e:?}");
+                let once = covers_block_once(eq, l.block(), [0; 3], e.log2());
+                assert!(once, "3D {mode:?} {e:?}");
             }
         }
     }

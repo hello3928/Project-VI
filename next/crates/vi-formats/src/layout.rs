@@ -590,7 +590,7 @@ impl Layout {
         if x >= m.width || y >= m.height || z >= self.depth_of(m) {
             return Err(AccessError::Outside { mip, x, y, z });
         }
-        let (slice, inner) = self.split(z);
+        let (slice, _) = self.split(z);
         let base = u64::from(slice) * self.slice_size + m.offset;
         if self.desc.mode == SwizzleMode::Linear {
             let element = u64::from(y) * u64::from(m.pitch) + u64::from(x);
@@ -600,25 +600,36 @@ impl Layout {
             .equation
             .as_ref()
             .ok_or(AccessError::Unaddressable(self.desc.mode))?;
-        Ok(base + self.row_part(eq, m, y, inner) + self.column_part(eq, m, x))
+        let row = self.row_part(eq, m, y, z);
+        Ok(base + self.combine(row, self.column_part(eq, m, x)))
     }
 
-    /// The part of a tiled address that depends on the row and the depth
-    /// inside a thick block. In the tail, the mip's start position in the
-    /// tail block gives its offset.
-    pub(crate) fn row_part(&self, eq: &Equation, m: &MipLayout, y: u32, inner: u32) -> u64 {
+    /// The part of a tiled address that depends on the row and on `z`
+    /// (the array slice, or the depth slice of a volume): the offset of the
+    /// row's first block, OR the bits inside the block that `y` and `z`
+    /// toggle. In the tail, the mip's start position in the tail block
+    /// gives its offset.
+    pub(crate) fn row_part(&self, eq: &Equation, m: &MipLayout, y: u32, z: u32) -> u64 {
         let (bw, bh) = (self.block[0], self.block[1]);
         let y = y + m.tail.map_or(0, |t| t.y);
         let blocks = u64::from(y / bh) * u64::from(m.pitch / bw);
-        let inside = eq.axes[1].deposit(y % bh) | eq.axes[2].deposit(inner);
+        let inside = eq.axes[1].deposit(y) ^ eq.axes[2].deposit(z);
         blocks * self.alignment + u64::from(inside)
     }
 
-    /// The part of a tiled address that depends on the column.
+    /// The part of a tiled address that depends on the column, as
+    /// [`Layout::row_part`].
     pub(crate) fn column_part(&self, eq: &Equation, m: &MipLayout, x: u32) -> u64 {
         let bw = self.block[0];
         let x = x + m.tail.map_or(0, |t| t.x);
-        u64::from(x / bw) * self.alignment + u64::from(eq.axes[0].deposit(x % bw))
+        u64::from(x / bw) * self.alignment + u64::from(eq.axes[0].deposit(x))
+    }
+
+    /// A tiled address inside a slice from its row and column parts: the
+    /// block offsets add, the bits inside the block XOR.
+    pub(crate) fn combine(&self, row: u64, column: u64) -> u64 {
+        let inside = self.alignment - 1;
+        (row & !inside) + (column & !inside) + ((row ^ column) & inside)
     }
 }
 

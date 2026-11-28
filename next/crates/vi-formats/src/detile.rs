@@ -10,22 +10,24 @@
 //! elements, and the bytes of a row's last word past its end are
 //! written as zeros). A thread finds its element's address as
 //! [`Layout::element_offset`] does: the storage slice, the block's row
-//! and column, and inside the block each coordinate's bits deposited at
-//! the address bits the swizzle equation names (packed 4 bits a bit, 16
-//! at most per axis). Linear surfaces take the row pitch instead.
+//! and column, and inside the block the swizzle pattern itself, address
+//! bit by address bit: the parity of the X, Y and Z coordinate bits the
+//! bit XORs (16 bits at most, two 16-bit masks a constant), XOR the
+//! subresource's constant part (an array slice's own bits). Linear
+//! surfaces take the row pitch instead.
 //!
-//! **Limits.** Addressable layouts only (linear and the modes without
-//! pipe and bank XOR, single-sampled); every offset fits 32 bits (a
-//! surface under 4 GiB); destination offsets and row pitches are
-//! multiples of 4. Anything else is refused before a constant is made.
+//! **Limits.** Addressable layouts only ([`Layout::is_addressable`]);
+//! every offset fits 32 bits (a surface under 4 GiB); destination offsets
+//! and row pitches are multiples of 4. Anything else is refused before a
+//! constant is made.
 
 use crate::copy::{LinearPitch, Subresource};
 use crate::layout::{AccessError, Layout};
-use crate::swizzle::AxisBits;
+use crate::swizzle::Equation;
 use crate::{Dimension, SwizzleMode};
 
 /// The number of 32-bit root constants the program takes.
-pub const DETILE_CONSTANTS: usize = 25;
+pub const DETILE_CONSTANTS: usize = 44;
 
 /// Threads per group along X and Y ([`DETILE_HLSL`]'s `numthreads`).
 pub const DETILE_GROUP: [u32; 2] = [8, 8];
@@ -35,23 +37,26 @@ pub const DETILE_GROUP: [u32; 2] = [8, 8];
 /// rows as a raw buffer at `u0` (a root UAV). Entry point `main`, profile
 /// `cs_6_0` or later.
 pub const DETILE_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=25, b0), SRV(t0), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=44, b0), SRV(t0), UAV(u0)"
 cbuffer Detile : register(b0) {
     uint width; uint height; uint depth; uint element_log2;
-    uint dst_offset; uint dst_row; uint dst_depth;
-    uint src_base; uint slice_size; uint linear_pitch; uint flags;
-    uint block_log2; uint bw_log2; uint bh_log2; uint bd_log2; uint blocks_per_row;
-    uint tail_x; uint tail_y;
-    uint x_lo; uint x_hi; uint y_lo; uint y_hi; uint z_lo; uint z_hi; uint lens;
+    uint dst_offset; uint dst_row; uint dst_depth; uint src_base;
+    uint slice_size; uint linear_pitch; uint flags; uint block_log2;
+    uint bw_log2; uint bh_log2; uint bd_log2; uint blocks_per_row;
+    uint tail_x; uint tail_y; uint xor_in; uint unused;
+    uint4 xy_bits[4];
+    uint4 z_bits[2];
 };
 ByteAddressBuffer src : register(t0);
 RWByteAddressBuffer dst : register(u0);
 
-uint deposit(uint c, uint lo, uint hi, uint len) {
+uint inside(uint x, uint y, uint z) {
     uint o = 0;
-    for (uint i = 0; i < len; ++i) {
-        uint bit = i < 8 ? (lo >> (i * 4)) & 15 : (hi >> ((i - 8) * 4)) & 15;
-        o |= ((c >> i) & 1) << bit;
+    [unroll] for (uint i = 0; i < 16; ++i) {
+        uint xy = xy_bits[i >> 2][i & 3];
+        uint zz = (z_bits[i >> 3][(i >> 1) & 3] >> ((i & 1) * 16)) & 0xffff;
+        uint v = (x & xy & 0xffff) ^ (y & (xy >> 16)) ^ (z & zz);
+        o |= (countbits(v) & 1) << i;
     }
     return o;
 }
@@ -61,15 +66,10 @@ uint source(uint x, uint y, uint z) {
     if (flags & 1) {
         return base + ((y * linear_pitch + x) << element_log2);
     }
-    uint inner = z & ((1u << bd_log2) - 1);
     uint yy = y + tail_y;
     uint xx = x + tail_x;
-    uint row = (((yy >> bh_log2) * blocks_per_row) << block_log2)
-        + (deposit(yy & ((1u << bh_log2) - 1), y_lo, y_hi, (lens >> 8) & 255)
-            | deposit(inner, z_lo, z_hi, (lens >> 16) & 255));
-    uint column = ((xx >> bw_log2) << block_log2)
-        + deposit(xx & ((1u << bw_log2) - 1), x_lo, x_hi, lens & 255);
-    return base + row + column;
+    uint blocks = ((yy >> bh_log2) * blocks_per_row + (xx >> bw_log2)) << block_log2;
+    return base + blocks + (inside(xx, yy, z) ^ xor_in);
 }
 
 [RootSignature(RS)]
@@ -130,8 +130,13 @@ pub struct DetileConstants {
     blocks_per_row: u32,
     tail_x: u32,
     tail_y: u32,
-    axes: [[u32; 2]; 3],
-    lens: u32,
+    /// Bits inside the block that every address of the subresource
+    /// toggles.
+    xor_in: u32,
+    /// Address bit `i`: its X coordinate mask, and its Y mask above.
+    xy_bits: [u32; 16],
+    /// Address bits `2i` and `2i + 1`: their Z coordinate masks.
+    z_bits: [u32; 8],
 }
 
 /// Flag: the surface is linear.
@@ -149,13 +154,17 @@ fn log2_of(v: u32) -> Result<u32, AccessError> {
     }
 }
 
-/// An axis's address bits, 4 bits each, and how many.
-fn packed(axis: &AxisBits) -> ([u32; 2], u32) {
-    let mut words = [0u32; 2];
-    for (i, &bit) in axis.bits().iter().enumerate() {
-        words[i / 8] |= u32::from(bit & 15) << ((i % 8) * 4);
+/// The pattern of `eq` as the program reads it: X and Y masks of each
+/// address bit, and Z masks two to a word.
+fn packed(eq: &Equation) -> ([u32; 16], [u32; 8]) {
+    let mut xy = [0u32; 16];
+    let mut z = [0u32; 8];
+    for (bit, word) in (0u32..).zip(&mut xy) {
+        let [mx, my, mz] = eq.address_bit(bit);
+        *word = u32::from(mx) | (u32::from(my) << 16);
+        z[(bit / 2) as usize] |= u32::from(mz) << ((bit % 2) * 16);
     }
-    (words, u32::try_from(axis.bits().len()).unwrap_or(0))
+    (xy, z)
 }
 
 impl Layout {
@@ -202,7 +211,7 @@ impl Layout {
         small(self.size())?;
         small(last)?;
         let (slice, _) = self.split(sub.slice);
-        let mut c = DetileConstants {
+        let c = DetileConstants {
             width: m.width,
             height: m.height,
             depth: m.depth,
@@ -215,11 +224,13 @@ impl Layout {
             ..DetileConstants::default()
         };
         if self.desc().mode == SwizzleMode::Linear {
-            c.flags = LINEAR;
-            c.linear_pitch = m.pitch;
-            return Ok(c);
+            return Ok(DetileConstants {
+                flags: LINEAR,
+                linear_pitch: m.pitch,
+                ..c
+            });
         }
-        self.tiled_constants(c, &m)
+        self.tiled_constants(c, &m, sub)
     }
 
     /// `c` with the block and equation of this tiled layout, and mip `m`'s
@@ -228,6 +239,7 @@ impl Layout {
         &self,
         mut c: DetileConstants,
         m: &crate::MipLayout,
+        sub: Subresource,
     ) -> Result<DetileConstants, AccessError> {
         let eq = self
             .equation()
@@ -242,15 +254,11 @@ impl Layout {
             c.tail_x = tail.x;
             c.tail_y = tail.y;
         }
-        let mut lens = 0;
-        for (i, axis) in eq.axes.iter().enumerate() {
-            let (words, len) = packed(axis);
-            c.axes[i] = words;
-            lens |= len << (8 * i);
-        }
-        c.lens = lens;
+        (c.xy_bits, c.z_bits) = packed(eq);
         if self.desc().dimension != Dimension::D3 {
+            // One array slice: its Z bits are the same for every thread.
             c.bd_log2 = 0;
+            c.xor_in = eq.axes[2].deposit(sub.slice);
         }
         Ok(c)
     }
@@ -260,8 +268,8 @@ impl DetileConstants {
     /// The constants as the program's root constants.
     #[must_use]
     pub fn words(&self) -> [u32; DETILE_CONSTANTS] {
-        let a = &self.axes;
-        [
+        let mut out = [0u32; DETILE_CONSTANTS];
+        let scalars = [
             self.width,
             self.height,
             self.depth,
@@ -280,14 +288,14 @@ impl DetileConstants {
             self.blocks_per_row,
             self.tail_x,
             self.tail_y,
-            a[0][0],
-            a[0][1],
-            a[1][0],
-            a[1][1],
-            a[2][0],
-            a[2][1],
-            self.lens,
-        ]
+            self.xor_in,
+            0,
+        ];
+        let all = scalars.iter().chain(&self.xy_bits).chain(&self.z_bits);
+        for (word, &v) in out.iter_mut().zip(all) {
+            *word = v;
+        }
+        out
     }
 
     /// Threads the program runs along X, Y and Z.
@@ -308,35 +316,30 @@ impl DetileConstants {
         [x.div_ceil(DETILE_GROUP[0]), y.div_ceil(DETILE_GROUP[1]), z]
     }
 
+    /// The program's `inside`: the bits inside the block of element
+    /// (`x`, `y`, `z`), address bit by address bit.
+    fn inside(&self, x: u32, y: u32, z: u32) -> u32 {
+        let mut offset = 0;
+        for (bit, &xy) in (0u32..).zip(&self.xy_bits) {
+            let zm = (self.z_bits[(bit >> 1) as usize] >> ((bit & 1) * 16)) & 0xffff;
+            let terms = (x & xy & 0xffff) ^ (y & (xy >> 16)) ^ (z & zm);
+            offset |= (terms.count_ones() & 1) << bit;
+        }
+        offset
+    }
+
     /// The byte offset of element (`x`, `y`, `z`) in the surface, as the
     /// program's `source` computes it.
     #[must_use]
     pub fn source(&self, x: u32, y: u32, z: u32) -> u32 {
-        let deposit = |c: u32, axis: usize| {
-            let [lo, hi] = self.axes[axis];
-            let len = (self.lens >> (8 * axis)) & 255;
-            let mut o = 0;
-            for i in 0..len.min(16) {
-                let bit = if i < 8 {
-                    lo >> (i * 4)
-                } else {
-                    hi >> ((i - 8) * 4)
-                } & 15;
-                o |= ((c >> i) & 1) << bit;
-            }
-            o
-        };
         let base = self.src_base + (z >> self.bd_log2) * self.slice_size;
         if self.flags & LINEAR != 0 {
             return base + ((y * self.linear_pitch + x) << self.element_log2);
         }
-        let inner = z & ((1 << self.bd_log2) - 1);
         let (xx, yy) = (x + self.tail_x, y + self.tail_y);
-        let row = (((yy >> self.bh_log2) * self.blocks_per_row) << self.block_log2)
-            + (deposit(yy & ((1 << self.bh_log2) - 1), 1) | deposit(inner, 2));
-        let column =
-            ((xx >> self.bw_log2) << self.block_log2) + deposit(xx & ((1 << self.bw_log2) - 1), 0);
-        base + row + column
+        let blocks =
+            ((yy >> self.bh_log2) * self.blocks_per_row + (xx >> self.bw_log2)) << self.block_log2;
+        base + blocks + (self.inside(xx, yy, z) ^ self.xor_in)
     }
 
     /// Runs the program on the CPU: every thread of a dispatch, reading

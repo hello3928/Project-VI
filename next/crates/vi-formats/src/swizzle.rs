@@ -1,19 +1,26 @@
 //! The GFX10 swizzle modes the console uses, and the address equation of
-//! each mode that has one: for every coordinate bit inside a block, the
-//! address bit it lands on.
+//! each mode that has one: for every coordinate bit, the address bits
+//! inside a block it toggles.
 //!
-//! The equations are data. The 256-byte micro tile patterns come from
-//! addrlib's RB+ tables in Mesa (`src/amd/addrlib`, `gfx10SwizzlePattern.h`:
-//! `GFX10_SW_256_S_RBPLUS`, `GFX10_SW_256_D_RBPLUS`, `GFX10_SW_4K_S3_RBPLUS`),
-//! and a 4 KiB or 64 KiB block continues the pattern from address bit 8 with
-//! Y, X (thin) or Y, X, Z (thick) bits in turn. addrlib is
-//! Copyright (C) 2007-2026 Advanced Micro Devices, Inc., MIT licence.
+//! The equations are data, written as the hardware's swizzle patterns are
+//! ([`pattern`]): address bit by address bit, the coordinate bits whose
+//! XOR it is. The 256-byte micro tile patterns are those of addrlib's RB+
+//! tables (`gfx10SwizzlePattern.h`: `GFX10_SW_256_S_RBPLUS`,
+//! `GFX10_SW_256_D_RBPLUS`, `GFX10_SW_4K_S3_RBPLUS`), and a 4 KiB or
+//! 64 KiB block continues the pattern from address bit 8 with Y, X (thin)
+//! or Y, X, Z (thick) bits in turn. addrlib (in Mesa, `src/amd/addrlib`,
+//! and AMD's PAL) is Copyright (C) 2007-2026 Advanced Micro Devices, Inc.,
+//! MIT licence; it is the interoperability reference here, not a source
+//! of code.
 //!
 //! The pipe and bank XOR modes (`_X`, `_T`) have a layout here but no
 //! equation: their addresses depend on the GPU's pipe and bank
 //! configuration, which differs between Series X and Series S.
 
+mod pattern;
+
 use crate::DescError;
+use pattern::{MICRO_D, MICRO_S, MICRO_THICK, Pattern};
 
 /// A GFX10 swizzle mode, as the hardware numbers it (addrlib's `ADDR_SW_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -185,79 +192,49 @@ impl SwizzleMode {
     }
 }
 
-/// Where the bits of one coordinate go: bit `i` of the coordinate inside a
-/// block lands on address bit `bits[i]`.
+/// Coordinate bits an equation reads per axis: every coordinate of a
+/// surface (16384 elements at most, plus a mip's place in a tail block)
+/// fits in 16.
+pub const COORDINATE_BITS: usize = 16;
+
+/// What the bits of one coordinate do: bit `i` of the coordinate toggles
+/// the address bits inside a block that `masks()[i]` holds. In the modes
+/// without XOR only the bits inside the block's extent toggle anything,
+/// one address bit each; in the XOR modes bits past it toggle pipe and
+/// bank bits too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AxisBits {
-    bits: [u8; 16],
-    len: u8,
+    masks: [u16; COORDINATE_BITS],
 }
 
 impl AxisBits {
-    const fn from(bits: &[u8]) -> AxisBits {
-        let mut axis = AxisBits {
-            bits: [0; 16],
-            len: 0,
-        };
-        let mut i = 0;
-        while i < bits.len() {
-            axis = axis.push(bits[i]);
-            i += 1;
-        }
-        axis
-    }
-
-    const fn push(self, bit: u8) -> AxisBits {
-        assert!(
-            (self.len as usize) < 16,
-            "a block has at most 16 address bits"
-        );
-        let mut next = self;
-        next.bits[self.len as usize] = bit;
-        next.len += 1;
-        next
-    }
-
-    /// The address bit of each coordinate bit.
+    /// The address bits each coordinate bit toggles.
     #[must_use]
-    pub fn bits(&self) -> &[u8] {
-        &self.bits[..usize::from(self.len)]
+    pub fn masks(&self) -> &[u16; COORDINATE_BITS] {
+        &self.masks
     }
 
-    /// The block's extent along this axis: 2 to the number of bits.
-    #[must_use]
-    pub fn extent(&self) -> u32 {
-        1 << self.len
-    }
-
-    /// The byte offset inside a block of coordinate `c` (taken modulo the
-    /// extent).
+    /// The bits inside a block that coordinate `c` toggles: the XOR of the
+    /// masks of its set bits (bits past [`COORDINATE_BITS`] are ignored).
     #[must_use]
     pub fn deposit(&self, c: u32) -> u32 {
+        let mut rest = c & 0xffff;
         let mut offset = 0;
-        for (i, &to) in self.bits().iter().enumerate() {
-            offset |= ((c >> i) & 1) << to;
+        // One set bit is cleared a turn: at most `COORDINATE_BITS` turns.
+        for _ in 0..COORDINATE_BITS {
+            if rest == 0 {
+                break;
+            }
+            offset ^= u32::from(self.masks[rest.trailing_zeros() as usize]);
+            rest &= rest - 1;
         }
         offset
     }
-
-    /// How many of the low coordinate bits land on consecutive address
-    /// bits from `first` up: elements that far apart are contiguous.
-    #[must_use]
-    pub fn contiguous_from(&self, first: u32) -> u32 {
-        let mut n = 0;
-        for (i, &to) in (0u32..).zip(self.bits()) {
-            if u32::from(to) != first + i {
-                break;
-            }
-            n += 1;
-        }
-        n
-    }
 }
 
-/// The address equation of a block: where each X, Y and Z coordinate bit
-/// lands in the byte offset inside the block.
+/// The address equation of a block: for every X, Y and Z coordinate bit,
+/// the address bits inside the block it toggles. The byte offset of an
+/// element inside its block is the XOR of what its coordinate bits toggle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Equation {
     /// X, Y, Z.
@@ -265,45 +242,79 @@ pub struct Equation {
 }
 
 impl Equation {
-    /// The byte offset inside a block of element (`x`, `y`, `z`), each
-    /// taken modulo the block's extent.
+    /// The equation of a pattern: address bit `i` is the XOR of the
+    /// coordinate bits `terms[i]` names.
+    fn from_pattern(terms: &[Pattern]) -> Equation {
+        let mut eq = Equation::default();
+        for (bit, term) in terms.iter().enumerate() {
+            for (axis, &coords) in eq.axes.iter_mut().zip(term) {
+                for (c, mask) in axis.masks.iter_mut().enumerate() {
+                    if (coords >> c) & 1 != 0 {
+                        *mask |= 1 << bit;
+                    }
+                }
+            }
+        }
+        eq
+    }
+
+    /// The byte offset inside a block of element (`x`, `y`, `z`): the
+    /// coordinates are whole, not taken modulo the block (the XOR modes
+    /// read the bits past it).
     #[must_use]
     pub fn offset(&self, x: u32, y: u32, z: u32) -> u32 {
-        self.axes[0].deposit(x) | self.axes[1].deposit(y) | self.axes[2].deposit(z)
+        self.axes[0].deposit(x) ^ self.axes[1].deposit(y) ^ self.axes[2].deposit(z)
+    }
+
+    /// The X, Y and Z coordinate bits address bit `bit` is the XOR of, as
+    /// masks.
+    #[must_use]
+    pub fn address_bit(&self, bit: u32) -> [u16; 3] {
+        self.axes.map(|axis| {
+            let mut coords = 0;
+            for (c, &mask) in axis.masks.iter().enumerate() {
+                if (u32::from(mask) >> bit) & 1 != 0 {
+                    coords |= 1 << c;
+                }
+            }
+            coords
+        })
+    }
+
+    /// log2 of how many elements in a row are contiguous in memory for
+    /// elements of 2^`element_log2` bytes: the low X bits that land, one
+    /// each, on the address bits right after the element's own bytes, where
+    /// no other coordinate bit lands. Runs that far apart (aligned) are
+    /// copied whole.
+    #[must_use]
+    pub fn contiguous_log2(&self, element_log2: u32) -> u32 {
+        let x = &self.axes[0].masks;
+        let mut n = 0;
+        // At most `COORDINATE_BITS` X bits.
+        for (i, &mask) in (0u32..).zip(x) {
+            let Some(bit) = element_log2.checked_add(i).filter(|&b| b < 16) else {
+                break;
+            };
+            if u32::from(mask) != 1 << bit {
+                break;
+            }
+            n += 1;
+        }
+        let run = ((1u32 << n) - 1) << element_log2;
+        let others = self.axes.iter().enumerate().flat_map(|(a, axis)| {
+            let skip = if a == 0 { n as usize } else { 0 };
+            axis.masks.iter().skip(skip)
+        });
+        let touched = others.fold(0u32, |all, &m| all | u32::from(m));
+        // The run shrinks to the bits no other coordinate bit touches.
+        let shared = (touched & run) >> element_log2;
+        if shared == 0 {
+            n
+        } else {
+            shared.trailing_zeros()
+        }
     }
 }
-
-/// One micro tile pattern: for X, Y and Z, the address bits of the
-/// coordinate bits in order.
-type Micro = [&'static [u8]; 3];
-
-/// Thin standard micro tiles by log2 element size.
-const MICRO_S: [Micro; 5] = [
-    [&[0, 1, 2, 3], &[4, 5, 6, 7], &[]],
-    [&[1, 2, 3, 7], &[4, 5, 6], &[]],
-    [&[2, 3, 7], &[4, 5, 6], &[]],
-    [&[3, 6, 7], &[4, 5], &[]],
-    [&[6, 7], &[4, 5], &[]],
-];
-
-/// Thin display micro tiles by log2 element size.
-const MICRO_D: [Micro; 5] = [
-    [&[0, 1, 2, 6], &[4, 3, 5, 7], &[]],
-    [&[1, 2, 3, 7], &[4, 5, 6], &[]],
-    [&[2, 3, 6], &[4, 5, 7], &[]],
-    [&[3, 5, 6], &[4, 7], &[]],
-    [&[4, 6], &[5, 7], &[]],
-];
-
-/// Thick (3D) micro tiles by log2 element size, for the 3D `_S` and `_D`
-/// modes.
-const MICRO_THICK: [Micro; 5] = [
-    [&[0, 1, 6], &[3, 5], &[2, 4, 7]],
-    [&[1, 6], &[3, 5], &[2, 4, 7]],
-    [&[2, 6], &[3, 5], &[4, 7]],
-    [&[3, 6], &[5], &[4, 7]],
-    [&[6], &[5], &[4, 7]],
-];
 
 /// The axes that take address bits 8 and up, in turn.
 const THIN_ORDER: [usize; 2] = [1, 0];
@@ -323,16 +334,20 @@ pub fn equation(mode: SwizzleMode, element_log2: u32, thick: bool) -> Option<Equ
         (false, _) => &MICRO_S,
     };
     let micro = tables.get(usize::try_from(element_log2).ok()?)?;
-    let mut eq = Equation::default();
-    for (axis, bits) in eq.axes.iter_mut().zip(micro) {
-        *axis = AxisBits::from(bits);
+    let mut terms = [[0u16; 3]; 16];
+    terms[..8].copy_from_slice(micro);
+    // The next coordinate bit of each axis: as many as the micro tile uses.
+    let mut next = [0u32; 3];
+    for (n, axis) in next.iter_mut().zip(0..) {
+        *n = micro.iter().fold(0u16, |all, t| all | t[axis]).count_ones();
     }
     let order: &[usize] = if thick { &THICK_ORDER } else { &THIN_ORDER };
-    for (bit, &axis) in (8..info.block_log2).zip(order.iter().cycle()) {
-        let bit = u8::try_from(bit).ok()?;
-        eq.axes[axis] = eq.axes[axis].push(bit);
+    let block_log2 = usize::try_from(info.block_log2).ok()?;
+    for (term, &axis) in terms[8..block_log2].iter_mut().zip(order.iter().cycle()) {
+        term[axis] = 1 << next[axis];
+        next[axis] += 1;
     }
-    Some(eq)
+    Some(Equation::from_pattern(&terms[..block_log2]))
 }
 
 #[cfg(test)]
@@ -369,30 +384,37 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_micro_tile_covers_256_bytes_once() {
-        for tables in [&MICRO_S, &MICRO_D, &MICRO_THICK] {
-            for (e, micro) in tables.iter().enumerate() {
-                let mut used: Vec<u8> = micro.iter().flat_map(|a| a.iter().copied()).collect();
-                used.extend((0..e).map(|b| u8::try_from(b).unwrap()));
-                used.sort_unstable();
-                assert_eq!(used, (0..8).collect::<Vec<u8>>(), "element log2 {e}");
-            }
-        }
-    }
-
     /// In a 64 KiB `D` block of 4-byte elements, x bits go to address bits
     /// 2, 3, 6, 9, 11, 13, 15 and y bits to 4, 5, 7, 8, 10, 12, 14.
     #[test]
     fn a_64k_display_equation_spot_check() {
         let eq = equation(SwizzleMode::Sw64kbD, 2, false).unwrap();
-        assert_eq!(eq.axes[0].bits(), &[2, 3, 6, 9, 11, 13, 15]);
-        assert_eq!(eq.axes[1].bits(), &[4, 5, 7, 8, 10, 12, 14]);
+        let bits = |axis: &AxisBits| -> Vec<u32> {
+            let used = axis.masks().iter().take_while(|&&m| m != 0);
+            used.map(|m| m.trailing_zeros()).collect()
+        };
+        assert_eq!(bits(&eq.axes[0]), [2, 3, 6, 9, 11, 13, 15]);
+        assert_eq!(bits(&eq.axes[1]), [4, 5, 7, 8, 10, 12, 14]);
         assert_eq!(eq.offset(1, 0, 0), 1 << 2);
         assert_eq!(eq.offset(4, 0, 0), 1 << 6);
         assert_eq!(eq.offset(0, 8, 0), 1 << 8);
         assert_eq!(eq.offset(64, 64, 0), (1 << 15) | (1 << 14));
-        assert_eq!(eq.axes[0].contiguous_from(2), 2);
+        assert_eq!(eq.offset(128, 128, 3), 0, "bits past the block");
+        assert_eq!(eq.contiguous_log2(2), 2);
+        assert_eq!(eq.address_bit(6), [1 << 2, 0, 0]);
+        assert_eq!(eq.address_bit(1), [0; 3], "a byte inside the element");
+    }
+
+    #[test]
+    fn a_run_stops_where_another_coordinate_bit_lands() {
+        // X0 and X1 on bits 2 and 3, but Y5 also toggles bit 3.
+        let mut terms = [[0u16; 3]; 8];
+        terms[2] = [1, 0, 0];
+        terms[3] = [2, 1 << 5, 0];
+        terms[4] = [0, 1, 0];
+        let eq = Equation::from_pattern(&terms);
+        assert_eq!(eq.contiguous_log2(2), 1);
+        assert_eq!(eq.offset(3, 1 << 5, 0), 1 << 2);
     }
 
     #[test]

@@ -31,7 +31,7 @@ const ROOT_CONSTANTS: u32 = 0;
 const ROOT_SOURCE: u32 = 1;
 const ROOT_DESTINATION: u32 = 2;
 /// [`DETILE_CONSTANTS`], as D3D12 counts them.
-const CONSTANT_COUNT: u32 = 25;
+const CONSTANT_COUNT: u32 = 44;
 const _: () = assert!(CONSTANT_COUNT as usize == DETILE_CONSTANTS);
 
 /// The compiled pass: its root signature and pipeline.
