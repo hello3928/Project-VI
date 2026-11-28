@@ -589,6 +589,31 @@ fn a_loop_with_two_exit_blocks_matches_the_console_on_the_gpu() {
 }
 
 #[test]
+fn the_first_lane_of_a_mask_in_its_own_register_matches_the_console_on_the_gpu() {
+    fn first(i: usize) -> u32 {
+        let wave = i & !31;
+        let less = |l: usize| f(floats()[l]) < f(floats()[LANES - 1 - l]);
+        (0..32)
+            .find(|&k| less(wave + k))
+            .map_or(u32::MAX, |k| u32::try_from(k).unwrap_or(0))
+    }
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    // v_cmp_lt_f32 vcc, v2, v3; s_mov_b32 s8, vcc_lo; s_ff1_i32_b32 s8,
+    // s8; v_mov_b32 v5, s8: the op reads the mask it overwrites.
+    valu(
+        "s_ff1_i32_b32 in place",
+        &[
+            asm::vopc(op::V_CMP_LT_F32, v(2), 3),
+            asm::sop1(op::S_MOV_B32, 8, VCC),
+            asm::sop1(0x13, 8, 8),
+            asm::vop1(op::V_MOV_B32, 5, 8),
+        ],
+        &[fa, fb, ints(81)],
+        |_, _, _, i| Some(first(i)),
+    );
+}
+
+#[test]
 fn wave_values_across_the_halves_of_a_split_wave_match_the_console_on_the_gpu() {
     fn less(i: usize) -> bool {
         f(floats()[i]) < f(floats()[LANES - 1 - i])
