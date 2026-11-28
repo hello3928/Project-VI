@@ -132,15 +132,10 @@ fn guard_expr(cx: &mut Cx<'_>) -> Result<String, Refusal> {
 
 /// Whether every thread of the group runs the op being lowered together:
 /// its block is reached on conditions that are the same in every thread,
-/// and no loop around it lets lanes leave at different iterations.
+/// and every loop around it runs as many iterations in every thread
+/// ([`loops_alike`]).
 fn group_reaches(cx: &Cx<'_>) -> bool {
-    let b = cx.block;
-    let divergent_loop =
-        cx.p.structured
-            .loops()
-            .iter()
-            .any(|l| l.divergent_exit && l.blocks.binary_search(&b).is_ok());
-    !divergent_loop && group_alike(cx, cx.reach())
+    loops_alike(cx) && group_alike(cx, cx.reach())
 }
 
 /// Whether `b` tests only atoms over values the same in every thread of

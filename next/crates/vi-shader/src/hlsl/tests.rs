@@ -241,22 +241,6 @@ fn a_ballot_across_halves_goes_through_group_shared_memory() {
     let t = ok(&branchy, Options::default());
     assert!(t.source.contains("vi_share(vi_sv, vi_sg)"), "{}", t.source);
     compile(&t);
-    // Inside a loop in the arm the arm cannot be closed.
-    let mut a = Asm::new();
-    a.w(asm::vopc(op::V_CMP_GT_F32, v(2), 4))
-        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 6, VCC))
-        .branch(op::S_CBRANCH_EXECZ, "end")
-        .w(asm::sop1(op::S_MOV_B32, 8, int(0)))
-        .label("loop")
-        .i(&body)
-        .w(asm::sop2(op::S_ADD_U32, 8, 8, int(1)))
-        .w(asm::sopc(op::S_CMP_EQ_U32, 8, int(3)))
-        .branch(op::S_CBRANCH_SCC0, "loop")
-        .label("end")
-        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 6));
-    let looped = compute(lanes_program(&a.words()), WaveSize::Wave64, 64, 0);
-    let r = translate(&looped, Signatures::default(), &Options::default());
-    assert!(matches!(r, Err(Refusal::CrossHalf(_))), "{r:?}");
     let approx = Options {
         approximate_halves: true,
         ..Options::default()
@@ -274,6 +258,47 @@ fn a_ballot_across_halves_goes_through_group_shared_memory() {
         &compute(lanes_program(&body), WaveSize::Wave64, 32, 0),
         Options::default(),
     ));
+}
+
+#[test]
+fn an_exchange_in_a_loop_not_every_thread_runs_alike_is_refused() {
+    let body = [
+        asm::vopc(op::V_CMP_LT_F32, v(2), 3),
+        asm::vop1(op::V_MOV_B32, 5, VCC),
+    ];
+    // Inside a loop in the arm the arm cannot be closed.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_GT_F32, v(2), 4))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 6, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::sop1(op::S_MOV_B32, 8, int(0)))
+        .label("loop")
+        .i(&body)
+        .w(asm::sop2(op::S_ADD_U32, 8, 8, int(1)))
+        .w(asm::sopc(op::S_CMP_EQ_U32, 8, int(3)))
+        .branch(op::S_CBRANCH_SCC0, "loop")
+        .label("end")
+        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 6));
+    let looped = compute(lanes_program(&a.words()), WaveSize::Wave64, 64, 0);
+    let r = translate(&looped, Signatures::default(), &Options::default());
+    assert!(matches!(r, Err(Refusal::CrossHalf(_))), "{r:?}");
+    // A loop that runs as many times as the wave's first thread index
+    // says: the group's two waves iterate 0 and 64 times, so its barriers
+    // would not pair up.
+    let mut a = Asm::new();
+    a.w(asm::vop1(op::V_READFIRSTLANE_B32, 8, v(0)))
+        .w(asm::sop1(op::S_MOV_B32, 9, int(0)))
+        .label("loop")
+        .i(&body)
+        .w(asm::sop2(op::S_ADD_U32, 9, 9, int(1)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 9, 8))
+        .branch(op::S_CBRANCH_SCC1, "loop");
+    let waves = compute(lanes_program(&a.words()), WaveSize::Wave64, 128, 0);
+    let r = translate(&waves, Signatures::default(), &Options::default());
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::CrossHalf(crate::structure::LaneOpKind::Ballot))
+    );
 }
 
 #[test]
