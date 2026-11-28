@@ -7,14 +7,17 @@
 use std::fmt::Write as _;
 
 use super::{MAX_SOURCE_BYTES, Refusal};
+use crate::cfg::BlockId;
 use crate::structure::Bool;
 
 /// An open arm of a branch on the `bool` variable `var` (its `else` arm
-/// where `negated`), entered from a block whose lanes satisfy `outer`.
+/// where `negated`), the branch ending `block`, whose lanes satisfy
+/// `outer`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Arm {
     pub var: String,
     pub negated: bool,
+    pub block: BlockId,
     pub outer: Bool,
 }
 
@@ -170,6 +173,7 @@ mod tests {
         let arm = |v: &str| Arm {
             var: v.into(),
             negated: false,
+            block: BlockId(0),
             outer: Bool::TRUE,
         };
         t.open_arm("", arm("c0")).unwrap();

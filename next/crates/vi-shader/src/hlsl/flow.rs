@@ -620,6 +620,7 @@ fn open_arms(cx: &mut Cx<'_>, attr: &str, cond: &str) -> Result<(), Refusal> {
         super::text::Arm {
             var,
             negated: false,
+            block: cx.block,
             outer,
         },
     )

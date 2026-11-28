@@ -938,6 +938,26 @@ fn wave_values_in_a_lane_branch_of_a_split_wave_match_the_console_on_the_gpu() {
         |a, _, c, _| Some(if 0.5 < f(a) { 1 } else { c }),
         Options::default(),
     );
+}
+
+#[test]
+fn lane_reads_in_a_lane_branch_of_a_split_wave_match_the_console_on_the_gpu() {
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    let ins = || [fa.clone(), fb.clone(), ints(112)];
+    // v_readlane_b32 s8, v2, 40; v_mov_b32 v5, s8: lane 40's a, though
+    // lane 40 is outside the branch (its a is -3.0).
+    let mut read = Asm::new();
+    read.i(&asm::vop3(op::V_READLANE_B32, 8, [v(2), int(40), 0]))
+        .w(asm::vop1(op::V_MOV_B32, 5, 8));
+    let body = read.words();
+    check(
+        "lane read in a branch",
+        &in_a_lane_branch(&body),
+        WaveSize::Wave64,
+        &ins(),
+        |a, _, c, _| Some(if 0.5 < f(a) { floats()[40] } else { c }),
+        Options::default(),
+    );
     // v_readfirstlane_b32 s8, v2; v_mov_b32 v5, s8: the a of the first
     // lane in the branch, which may be in either half.
     let body = [

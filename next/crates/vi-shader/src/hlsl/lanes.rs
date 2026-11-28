@@ -61,7 +61,7 @@ fn share(cx: &mut Cx<'_>, value: &str, active: &str, kind: LaneOpKind) -> Result
             .line(&format!("uint2 {m} = vi_share({value}, {active});"))?;
         return Ok(m);
     }
-    let from = split_point(cx, kind).ok_or(Refusal::CrossHalf(kind))?;
+    let from = split_point(cx).ok_or(Refusal::CrossHalf(kind))?;
     cx.wave_share = true;
     cx.split_shares += 1;
     cx.out.line(&format!("vi_sv = {value};"))?;
@@ -75,14 +75,52 @@ fn share(cx: &mut Cx<'_>, value: &str, active: &str, kind: LaneOpKind) -> Result
     Ok(m)
 }
 
+/// [`share`] for a lane read (`v_readlane_b32`), which reads lanes
+/// whatever their EXEC: every lane's `value`, the source register's
+/// value `source` (`None` for a constant). Split only where `source` is
+/// defined where the arms around the op are closed, so that a lane
+/// outside them holds it too, in its own register.
+fn share_lanes(cx: &mut Cx<'_>, value: &str, source: Option<ValueId>) -> Result<String, Refusal> {
+    let kind = LaneOpKind::ReadLane;
+    if group_reaches(cx) {
+        return share(cx, value, "true", kind);
+    }
+    let from = split_point(cx).ok_or(Refusal::CrossHalf(kind))?;
+    let at = cx
+        .out
+        .scopes()
+        .get(from)
+        .and_then(|s| s.as_ref().map(|a| a.block))
+        .ok_or(Refusal::Inconsistent("a split without an arm"))?;
+    if source.is_some_and(|v| !defined_by(cx, v, at)) {
+        return Err(Refusal::CrossHalf(kind));
+    }
+    cx.wave_share = true;
+    let arms = cx.out.split(from)?;
+    let m = cx.out.temp();
+    cx.out
+        .line(&format!("uint2 {m} = vi_share({value}, true);"))?;
+    cx.out.rejoin(arms)?;
+    Ok(m)
+}
+
+/// Whether value `v` is defined by the end of block `b` on every path
+/// to it: on entry, or in a block that dominates `b`.
+fn defined_by(cx: &Cx<'_>, v: ValueId, b: BlockId) -> bool {
+    match cx.p.ir.value(v).map(|i| i.def) {
+        Some(crate::ir::Def::Entry) => true,
+        Some(crate::ir::Def::Op(at)) => cx.p.cfg.dominates(at.block, b),
+        Some(crate::ir::Def::Phi { block, .. }) => cx.p.cfg.dominates(block, b),
+        None => false,
+    }
+}
+
 /// The first of the open blocks an exchange closes so that every thread
 /// of the group runs it together: the innermost arm entered from a block
 /// they all reach together, with only arms inside it, outside any loop
-/// the group's threads leave at different iterations. A lane read is not
-/// split: it reads lanes whatever their EXEC, and a lane outside the arms
-/// has no value to give.
-fn split_point(cx: &Cx<'_>, kind: LaneOpKind) -> Option<usize> {
-    if kind == LaneOpKind::ReadLane || !loops_alike(cx) {
+/// the group's threads leave at different iterations.
+fn split_point(cx: &Cx<'_>) -> Option<usize> {
+    if !loops_alike(cx) {
         return None;
     }
     let outer: Vec<Option<Bool>> = cx
@@ -503,18 +541,19 @@ fn read_lane_op(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
     let Some(dst) = sgpr_dst(cx, x)? else {
         return Ok(out);
     };
-    let s = cx.operand(
-        x.op,
-        x.fields.src[0].ok_or(Refusal::Inconsistent("v_readlane source"))?,
-        0,
-    )?;
+    let o = x.fields.src[0].ok_or(Refusal::Inconsistent("v_readlane source"))?;
+    let s = cx.operand(x.op, o, 0)?;
     let lane = cx.operand(
         x.op,
         x.fields.src[1].ok_or(Refusal::Inconsistent("v_readlane lane"))?,
         0,
     )?;
     if exchanges(cx) {
-        let _ = share(cx, &s, "true", LaneOpKind::ReadLane)?;
+        let source = match op_reg(o, 0) {
+            Some(_) => Some(src_value(cx, x, 0)?),
+            None => None,
+        };
+        let _ = share_lanes(cx, &s, source)?;
         out.def(dst, format!("vi_wx[vi_wave_base() + ({lane} & 63u)]"));
         return Ok(out);
     }

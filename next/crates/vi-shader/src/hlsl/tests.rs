@@ -261,6 +261,28 @@ fn a_ballot_across_halves_goes_through_group_shared_memory() {
 }
 
 #[test]
+fn a_lane_read_in_a_lane_branch_needs_its_source_in_every_lane() {
+    // v_mov_b32 v9, v2 in the branch, then v_readlane_b32 s8, v9, 40: a
+    // lane outside the branch keeps an older v9, which the translation
+    // has no value for.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_GT_F32, v(2), 4))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 6, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::vop1(op::V_MOV_B32, 9, v(2)))
+        .i(&asm::vop3(op::V_READLANE_B32, 8, [v(9), int(40), 0]))
+        .w(asm::vop1(op::V_MOV_B32, 5, 8))
+        .label("end")
+        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 6));
+    let p = compute(lanes_program(&a.words()), WaveSize::Wave64, 64, 0);
+    let r = translate(&p, Signatures::default(), &Options::default());
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::CrossHalf(crate::structure::LaneOpKind::ReadLane))
+    );
+}
+
+#[test]
 fn an_exchange_in_a_loop_not_every_thread_runs_alike_is_refused() {
     let body = [
         asm::vopc(op::V_CMP_LT_F32, v(2), 3),
