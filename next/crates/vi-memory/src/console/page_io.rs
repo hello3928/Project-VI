@@ -94,15 +94,29 @@ impl Drop for TransientView {
     }
 }
 
+/// Where a write has got to.
+struct Progress {
+    /// Bytes of the pages still to pass before the data starts.
+    skip: usize,
+    /// Bytes of the data written.
+    written: usize,
+}
+
 /// Writes `data` into `pages`, one after another, from byte `offset` of
-/// the first.
+/// the first. `pages` is any list of resolved pages (a slice's iterator,
+/// or the filled slots of a fixed array), walked twice: once to count.
 ///
 /// # Errors
 /// [`MemoryError::OutOfRange`] when the bytes run past the last page (then
 /// nothing is written); [`MemoryError::Os`] when a view cannot be mapped
 /// (the runs before it are written).
-pub fn write_physical(pages: &[PhysicalPage], offset: usize, data: &[u8]) -> Result<()> {
-    let capacity = pages.len().saturating_mul(PAGE_BYTES);
+pub fn write_physical<'a, I>(pages: I, offset: usize, data: &[u8]) -> Result<()>
+where
+    I: IntoIterator<Item = &'a PhysicalPage>,
+    I::IntoIter: Clone,
+{
+    let pages = pages.into_iter();
+    let capacity = pages.clone().count().saturating_mul(PAGE_BYTES);
     if offset
         .checked_add(data.len())
         .is_none_or(|end| end > capacity)
@@ -113,29 +127,46 @@ pub fn write_physical(pages: &[PhysicalPage], offset: usize, data: &[u8]) -> Res
             len: u64::try_from(data.len()).unwrap_or(u64::MAX),
         });
     }
-    let (mut index, mut skip, mut written) = (0, offset, 0);
-    // Each pass takes a run of at least one page.
-    for _ in 0..pages.len() {
-        if index >= pages.len() || written == data.len() {
-            break;
+    let mut progress = Progress {
+        skip: offset,
+        written: 0,
+    };
+    // The run being gathered: its first page, its last and its length.
+    let mut run: Option<(&PhysicalPage, &PhysicalPage, usize)> = None;
+    for page in pages {
+        if progress.written == data.len() {
+            return Ok(());
         }
-        let first = &pages[index];
-        let run = 1 + pages[index + 1..]
-            .iter()
-            .zip(&pages[index..])
-            .take_while(|(next, previous)| previous.is_followed_by(next))
-            .count();
-        index += run;
-        let bytes = run * PAGE_BYTES;
-        if skip >= bytes {
-            skip -= bytes;
-            continue;
-        }
-        let n = (bytes - skip).min(data.len() - written);
-        let view = TransientView::map(&first.section, first.page, run)?;
-        view.copy_in(skip, &data[written..written + n]);
-        written += n;
-        skip = 0;
+        run = match run {
+            Some((first, last, len)) if last.is_followed_by(page) => Some((first, page, len + 1)),
+            Some((first, _, len)) => {
+                write_run(first, len, &mut progress, data)?;
+                Some((page, page, 1))
+            }
+            None => Some((page, page, 1)),
+        };
     }
+    match run {
+        Some((first, _, len)) => write_run(first, len, &mut progress, data),
+        None => Ok(()),
+    }
+}
+
+/// Writes what of the data falls in the `len` pages from `first`.
+fn write_run(first: &PhysicalPage, len: usize, progress: &mut Progress, data: &[u8]) -> Result<()> {
+    let bytes = len * PAGE_BYTES;
+    if progress.skip >= bytes {
+        progress.skip -= bytes;
+        return Ok(());
+    }
+    let n = (bytes - progress.skip).min(data.len() - progress.written);
+    if n == 0 {
+        return Ok(());
+    }
+    let view = TransientView::map(&first.section, first.page, len)?;
+    let at = progress.written;
+    view.copy_in(progress.skip, &data[at..at + n]);
+    progress.written += n;
+    progress.skip = 0;
     Ok(())
 }

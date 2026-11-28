@@ -377,7 +377,7 @@ fn page_writes_past_the_pages_or_to_unknown_numbers_are_refused() {
         Err(MemoryError::OutOfRange { .. })
     ));
     assert!(write_physical(&one, page_bytes - 1, &[1]).is_ok());
-    assert!(write_physical(&[], 0, &[]).is_ok());
+    assert!(write_physical(&Vec::<PhysicalPage>::new(), 0, &[]).is_ok());
     assert!(matches!(
         memory.physical_page(PageNumber::new(16)),
         Err(MemoryError::UnknownPage { .. })
