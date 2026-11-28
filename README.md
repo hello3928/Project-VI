@@ -86,9 +86,9 @@ Project VI is being rewritten from scratch in [`next/`](next/), designed around 
 | M0 | Workspace, architecture, coding standard | ✅ | CI builds, lints and tests `next/` on its own |
 | M1 | Load: map the title, bind every import | 🟡 | 922 of 924 imports bind; the last 2 are D3D12.X functions being written |
 | M2 | Memory: one copy shared by CPU and GPU | ✅ | Works at full PCIe speed (25.9 GB/s in, 23.7 GB/s out), no leak across process exit |
-| M3 | Boot: the title runs to its first window | ✅ | The title runs its frame loop and presents steadily at about 29 fps (3,298 frames over 113 s, no device removal); the screen stays black until its pipelines translate (M4) |
+| M3 | Boot: the title runs to its first window | ✅ | The title runs its frame loop and presents steadily at about 29 fps (3,298 frames over 113 s, no device removal), crash-free over 12 runs in a row |
 | M4 | Shaders: translate the title's programs | 🟡 | Decode 100 %, structuring 96.5 %, HLSL 70.5 % (below) |
-| M5 | First frames: menus at 30 fps | 🟡 | The title's first graphics pipelines build and draw (about 3 draws a frame); the next compute program waits on M4 |
+| M5 | First frames: menus at 30 fps | 🟡 | The title's first graphics pipelines build and draw, 3 draws a frame for the whole run; the next compute program waits on M4 |
 | M6 | The world, measured against the current runtime | ❌ | |
 | M7 | Replace the current runtime | ❌ | |
 
