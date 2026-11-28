@@ -50,8 +50,10 @@ use crate::error::{GpuError, Result};
 use crate::submit::gpu_clock::GpuClock;
 use crate::submit::reclaim::{Holders, Lists, Stamp};
 
-/// The most command lists one pool makes.
-pub const MAX_COMMAND_LISTS: u32 = 64;
+/// The most command lists one pool makes. Grand Theft Auto VI's loads
+/// keep up to about 230 lists recorded and not yet executed at once, and
+/// a few more in flight.
+pub const MAX_COMMAND_LISTS: u32 = 512;
 
 /// What a list shares with the queue that runs it.
 #[derive(Debug)]

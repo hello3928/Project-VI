@@ -21,6 +21,8 @@
 //! each device keeps its last [`HISTORY`] readings. A pad counts as
 //! connected once it has reported input, so an idle receiver is not a pad.
 //! The keyboard is read only while the process has the foreground window.
+//! With `PVI_INPUT_SCRIPT` naming a file, pad 0 is a virtual pad that
+//! presses what the file says, when it says ([`script`]).
 //! Rumble reaches `XInput`'s two motors; trigger motors are dropped.
 //!
 //! **What is unknown.** The other callbacks (readings, system buttons,
@@ -30,6 +32,7 @@
 
 pub(crate) mod host;
 pub(crate) mod objects;
+pub mod script;
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -286,10 +289,12 @@ impl InputHub {
         }
     }
 
-    /// The process's hub over the host's devices, polled once and then
-    /// every [`POLL_MS`] by a thread of ours until the runtime shuts down.
+    /// The process's hub over the host's devices, under the input script
+    /// when one is named ([`script::from_env`]), polled once and then every
+    /// [`POLL_MS`] by a thread of ours until the runtime shuts down.
     pub(crate) fn start() -> Arc<Self> {
-        let hub = Arc::new(Self::new(Box::new(HostInput::new())));
+        let source = script::from_env(Box::new(HostInput::new()));
+        let hub = Arc::new(Self::new(source));
         hub.poll();
         let weak = Arc::downgrade(&hub);
         let spawned = std::thread::Builder::new()
@@ -315,11 +320,13 @@ impl InputHub {
     /// delivers device callbacks.
     pub fn poll(&self) {
         let mut pads = [None; PADS];
+        let mut present = [false; PADS];
         let mut keys = KeyList::default();
         {
             let mut source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
             for (slot, pad) in pads.iter_mut().enumerate() {
                 *pad = source.pad(slot);
+                present[slot] = source.present(slot);
             }
             source.keys(&mut keys);
         }
@@ -327,7 +334,7 @@ impl InputHub {
             let mut state = self.lock();
             let now = self.now();
             let mut events = std::mem::take(&mut state.pending);
-            gate_pads(&mut state, &mut pads);
+            gate_pads(&mut state, &mut pads, present);
             let any_pad = pads.iter().any(Option::is_some);
             for (index, pad) in pads.into_iter().enumerate() {
                 update(&mut state, index, pad.map(Value::Pad), now, &mut events);
@@ -614,13 +621,14 @@ fn poll_until_shutdown(hub: &Weak<InputHub>) {
     }
 }
 
-/// A pad counts once it has reported input; an idle receiver does not.
-fn gate_pads(state: &mut HubState, pads: &mut [Option<PadState>; PADS]) {
+/// A pad counts once it has reported input, or from the start when its
+/// source says it is `present`; an idle receiver does not.
+fn gate_pads(state: &mut HubState, pads: &mut [Option<PadState>; PADS], present: [bool; PADS]) {
     for (slot, pad) in pads.iter_mut().enumerate() {
         match pad {
             None => state.seen_input[slot] = false,
             Some(value) => {
-                if *value != PadState::default() {
+                if present[slot] || *value != PadState::default() {
                     state.seen_input[slot] = true;
                 }
                 if !state.seen_input[slot] {

@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use crate::binding::interface::{TextureDim, empty};
 use crate::binding::{
-    HostConstant, Interface, ProgramStage, UserData, UserSource, ViewKind, ViewUse,
+    HostConstant, Interface, ProgramStage, SamplerUse, UserData, UserSource, ViewKind, ViewUse,
 };
 use crate::descriptor::{SamplerWords, Wrap, decode_sampler, encode_sampler};
 use crate::shader::{Refusal, ShaderCode, ShaderTranslator, Translated};
@@ -20,6 +20,10 @@ pub(crate) const BIND_PROGRAM: &[u8] = b"a compute program that binds by the con
 
 /// A vertex program drawing one triangle over the whole target.
 pub(crate) const FULL_SCREEN: &[u8] = b"a vertex program that covers the target";
+
+/// A mesh program of one triangle over the whole target, in one group
+/// of one thread.
+pub(crate) const MESH_FULL_SCREEN: &[u8] = b"a mesh program that covers the target";
 
 /// A pixel program writing the colour in its first user-data dword.
 pub(crate) const FLAT_COLOUR: &[u8] = b"a pixel program of one colour";
@@ -38,6 +42,16 @@ pub(crate) const TYPED_WRITE_PROGRAM: &[u8] = b"a compute program writing a type
 /// A compute program reading a typed view: the bits of `y` of element `i`
 /// of view 0 go to word `i` of the raw view 1; four threads.
 pub(crate) const TYPED_READ_PROGRAM: &[u8] = b"a compute program reading a typed view";
+
+/// A compute program sampling the texture of view 0 of its view table at
+/// [`FIXED_SAMPLES`]`[0]` with the sampler its code picks from its sampler
+/// table, at the index in root constant 2: a sampler read at a computed
+/// index. It stores the texel's RGBA8 bytes as a word through the raw view
+/// 1, or [`UNMADE_SAMPLER`] when the sampler's slot is not made.
+pub(crate) const COMPUTED_SAMPLER_PROGRAM: &[u8] = b"a compute program of computed samplers";
+
+/// What [`COMPUTED_SAMPLER_PROGRAM`] stores when its sampler is not made.
+pub(crate) const UNMADE_SAMPLER: u32 = 0xDEAD;
 
 /// The texture [`FIXED_SAMPLER_PROGRAM`] samples is this wide and high.
 pub(crate) const SAMPLED_SIZE: (u32, u32) = (64, 32);
@@ -93,6 +107,19 @@ float4 main(uint id : SV_VertexID) : SV_Position {
 }
 ";
 
+const MESH_HLSL: &str = r#"
+struct Vertex { float4 position : SV_Position; };
+[outputtopology("triangle")]
+[numthreads(1, 1, 1)]
+void main(out vertices Vertex corners[3], out indices uint3 triangles[1]) {
+    SetMeshOutputCounts(3, 1);
+    corners[0].position = float4(-1, 1, 0, 1);
+    corners[1].position = float4(3, 1, 0, 1);
+    corners[2].position = float4(-1, -3, 0, 1);
+    triangles[0] = uint3(0, 1, 2);
+}
+"#;
+
 const PIXEL_HLSL: &str = r"
 cbuffer UserData : register(b0) { uint4 u[8]; };
 float4 main() : SV_Target {
@@ -123,6 +150,26 @@ void main() {
         uint4 c = uint4(round(tex.SampleLevel(s, UV[k], 0) * 255.0));
         result.Store(k * 4, c.x | c.y << 8 | c.z << 16 | c.w << 24);
     }
+}
+";
+
+const COMPUTED_SAMPLER_HLSL: &str = r"
+cbuffer UserData : register(b0) { uint4 u[8]; };
+StructuredBuffer<uint> ViewSlots : register(t0, space1);
+StructuredBuffer<uint> SamplerSlots : register(t1, space1);
+StructuredBuffer<uint> WrittenSlots : register(t5, space1);
+[numthreads(1, 1, 1)]
+void main() {
+    Texture2D<float4> tex = ResourceDescriptorHeap[ViewSlots[u[0].x]];
+    RWByteAddressBuffer result = ResourceDescriptorHeap[WrittenSlots[u[0].x + 1]];
+    uint slot = SamplerSlots[u[0].y + u[0].z];
+    if (slot == 0xFFFFFFFF) {
+        result.Store(0, 0xDEAD);
+        return;
+    }
+    SamplerState s = SamplerDescriptorHeap[slot];
+    uint4 c = uint4(round(tex.SampleLevel(s, float2(1.0 + 5.5 / 64.0, 3.5 / 32.0), 0) * 255.0));
+    result.Store(0, c.x | c.y << 8 | c.z << 16 | c.w << 24);
 }
 ";
 
@@ -269,6 +316,32 @@ fn fixed_sampler_interface() -> Interface {
     interface
 }
 
+/// What [`COMPUTED_SAMPLER_PROGRAM`] declares: view table 0 in dword 0,
+/// sampler table 1 in dword 1 read at a computed index, root constant 2 in
+/// dword 2.
+fn computed_sampler_interface() -> Interface {
+    let texture = ViewKind::Texture(TextureDim::D2);
+    let mut interface = table_interface(7, &[(texture, 0, false), (ViewKind::Raw, 1, true)]);
+    interface.threads = [1, 1, 1];
+    let sampler_table = UserSource::TableBase {
+        parameter: 1,
+        samplers: true,
+    };
+    let index = UserSource::Constant {
+        parameter: 2,
+        offset: 0,
+    };
+    interface
+        .user_data
+        .extend([data(1, sampler_table), data(2, index)]);
+    interface.samplers = vec![SamplerUse {
+        table_dword: 1,
+        index: None,
+    }];
+    interface.sampler_slots = true;
+    interface
+}
+
 /// What [`FLAT_COLOUR`] declares: root constants 0's first dword.
 fn colour_interface() -> Interface {
     let mut interface = empty(ProgramStage::Pixel, 3);
@@ -315,8 +388,20 @@ fn programs() -> Option<Vec<(&'static [u8], Translated)>> {
         ),
         (FLAT_COLOUR, made(PIXEL_HLSL, "ps_6_6", colour_interface())?),
         (
+            MESH_FULL_SCREEN,
+            made(MESH_HLSL, "ms_6_6", empty(ProgramStage::Mesh, 8))?,
+        ),
+        (
             FIXED_SAMPLER_PROGRAM,
             made(FIXED_SAMPLER_HLSL, "cs_6_6", fixed_sampler_interface())?,
+        ),
+        (
+            COMPUTED_SAMPLER_PROGRAM,
+            made(
+                COMPUTED_SAMPLER_HLSL,
+                "cs_6_6",
+                computed_sampler_interface(),
+            )?,
         ),
         (
             TYPED_WRITE_PROGRAM,

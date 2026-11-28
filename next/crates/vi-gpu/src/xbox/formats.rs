@@ -115,6 +115,24 @@ pub(crate) fn read_view_format(format: u32) -> u32 {
         .map_or(format, |d| d.2)
 }
 
+/// sRGB colour formats a texture written through unordered access views
+/// may have: the format, the typeless format of its group, and the UNORM
+/// format of the group.
+const SRGB: [(u32, u32, u32); 2] = [(29, 27, 28), (91, 90, 87)];
+
+/// For a texture of host `format` the GPU writes through unordered access
+/// views: the typeless format it is made in, the format its other views
+/// read it in and the format its unordered access views write it in,
+/// when `format` is sRGB, which D3D12 refuses unordered access views of
+/// (the device is removed). The writes are taken as UNORM: values are
+/// stored as the program writes them, with no sRGB encoding.
+#[must_use]
+pub(crate) fn written_srgb(format: u32) -> Option<(u32, u32, u32)> {
+    SRGB.iter()
+        .find(|s| s.0 == format)
+        .map(|&(srgb, typeless, unorm)| (typeless, srgb, unorm))
+}
+
 /// The integer formats (unsigned and signed), which D3D12 does not blend.
 const INTEGER: [u32; 21] = [
     3, 4, 7, 8, 12, 14, 17, 18, 25, 30, 32, 36, 38, 42, 43, 50, 52, 57, 59, 62, 64,
@@ -136,6 +154,13 @@ mod tests {
         assert_eq!(host_format(120), 22);
         assert_eq!(host_format(28), 28);
         assert!(is_integer(30) && !is_integer(28));
+    }
+
+    #[test]
+    fn srgb_textures_written_through_views_are_typeless_and_written_as_unorm() {
+        assert_eq!(written_srgb(29), Some((27, 29, 28)));
+        assert_eq!(written_srgb(91), Some((90, 91, 87)));
+        assert_eq!(written_srgb(28), None);
     }
 
     /// What an RTX 3060 (driver 616.92) reports of the formats this
