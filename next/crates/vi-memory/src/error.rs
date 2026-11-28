@@ -68,10 +68,10 @@ pub enum MemoryError {
         /// The first unmapped address.
         at: TitleAddress,
     },
-    /// The region table of a title space is at its ceiling.
-    #[error("title space holds {ceiling} regions already")]
-    RegionsFull {
-        /// [`crate::MAX_REGIONS`].
+    /// Console memory holds as many views as it may.
+    #[error("console memory holds {ceiling} views already")]
+    ViewsFull {
+        /// [`crate::console::Limits::views`].
         ceiling: usize,
     },
     /// Every section identifier has been used.

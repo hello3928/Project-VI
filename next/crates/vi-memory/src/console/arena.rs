@@ -14,7 +14,7 @@ use crate::console::sections::Sections;
 use crate::console::{MAX_RESERVATIONS, Reservation};
 use crate::error::{MemoryError, Result};
 use crate::section::Section;
-use crate::space::{MAX_REGIONS, TitleSpace, View};
+use crate::space::{TitleSpace, View};
 use crate::units::{PAGE_SIZE, SectionOffset, TitleAddress};
 
 /// A title space and its reservations.
@@ -126,9 +126,28 @@ impl Arena {
         Some(self.reservations.remove(index))
     }
 
-    /// Maps `len` bytes of `section` from `offset` at `at` and counts the
-    /// view in `sections`.
+    /// Maps a new view of `len` bytes of `section` from `offset` at `at`
+    /// and counts it in `sections`.
+    ///
+    /// # Errors
+    /// [`MemoryError::ViewsFull`] at the view ceiling (counted there);
+    /// as [`TitleSpace::map`].
     pub(crate) fn map(
+        &mut self,
+        sections: &mut Sections,
+        at: TitleAddress,
+        section: &Section,
+        offset: u64,
+        len: u64,
+    ) -> Result<()> {
+        sections.view_room(1)?;
+        self.map_again(sections, at, section, offset, len)
+    }
+
+    /// Maps and counts a view of memory that was shown there a moment ago
+    /// (part of a view being cut), past the ceiling too: the title never
+    /// gave it up.
+    fn map_again(
         &mut self,
         sections: &mut Sections,
         at: TitleAddress,
@@ -154,29 +173,90 @@ impl Arena {
         at: TitleAddress,
         len: u64,
     ) -> Result<()> {
-        // Each pass removes one view from the range, so there are at most
-        // as many passes as the space has regions.
-        for _ in 0..MAX_REGIONS {
-            let Some(view) = self.space.first_view_in(at, len) else {
+        let end = at.get() + len;
+        let mut from = at;
+        // Each pass unmaps one view and moves past it; a view has a page
+        // at least, so a range holds at most `len / PAGE_SIZE + 1`.
+        for _ in 0..=len / PAGE_SIZE + 1 {
+            if from.get() >= end {
+                return Ok(());
+            }
+            let Some(view) = self.space.first_view_in(from, end - from.get()) else {
                 return Ok(());
             };
-            let section = sections.get(view.section).map(Arc::clone);
-            // The parts of a view reaching outside the range show nothing
-            // until they are mapped again (`gaps`).
-            let outside = view.at.get() < at.get() || view.at.get() + view.len > at.get() + len;
-            let gap = outside.then(|| Gap::open(view.at, view.len));
-            self.space.unmap(view.at)?;
-            if let Some(section) = section {
-                self.map_outside(sections, &section, view, at, len)?;
-            }
-            drop(gap);
-            sections.remove_mapped(view.section, view.len);
+            self.unmap_view(sections, view, at, len)?;
+            from = TitleAddress::new(view.at.get() + view.len);
         }
         debug_assert!(
             self.space.first_view_in(at, len).is_none(),
-            "a range holds fewer views than the space has regions"
+            "a range holds no more views than pages"
         );
         Ok(())
+    }
+
+    /// Unmaps the views of more than one page (committed memory) that
+    /// overlap `[at, at + len)`, cutting those that reach outside it; the
+    /// one-page views in it stay.
+    ///
+    /// # Errors
+    /// As [`Arena::unmap`].
+    pub(crate) fn unmap_wide(
+        &mut self,
+        sections: &mut Sections,
+        at: TitleAddress,
+        len: u64,
+    ) -> Result<()> {
+        let end = at.get() + len;
+        let mut from = at;
+        // Each pass moves past one view; at most one per page of the range.
+        for _ in 0..=len / PAGE_SIZE {
+            if from.get() >= end {
+                break;
+            }
+            let Some(view) = self.space.first_view_in(from, end - from.get()) else {
+                break;
+            };
+            let view_end = view.at.get() + view.len;
+            if view.len > PAGE_SIZE {
+                let start = view.at.get().max(at.get());
+                self.unmap(
+                    sections,
+                    TitleAddress::new(start),
+                    view_end.min(end) - start,
+                )?;
+            }
+            from = TitleAddress::new(view_end);
+        }
+        Ok(())
+    }
+
+    /// Unmaps `view`, which overlaps `[at, at + len)`, and maps its parts
+    /// outside the range again.
+    fn unmap_view(
+        &mut self,
+        sections: &mut Sections,
+        view: View,
+        at: TitleAddress,
+        len: u64,
+    ) -> Result<()> {
+        let section = sections.get(view.section).map(Arc::clone);
+        // The parts of a view reaching outside the range show nothing
+        // until they are mapped again (`gaps`).
+        let outside = view.at.get() < at.get() || view.at.get() + view.len > at.get() + len;
+        let gap = if outside {
+            Some(Gap::open(view.at, view.len)?)
+        } else {
+            None
+        };
+        self.space.unmap(view.at)?;
+        sections.view_unmapped();
+        let kept = match section {
+            Some(section) => self.map_outside(sections, &section, view, at, len),
+            None => Ok(()),
+        };
+        drop(gap);
+        sections.remove_mapped(view.section, view.len);
+        kept
     }
 
     /// Maps again the parts of `view`, just unmapped, that lie outside
@@ -193,11 +273,11 @@ impl Arena {
         let end = at.get() + len;
         if view_start < at.get() {
             let before = at.get() - view_start;
-            self.map(sections, view.at, section, view.offset.get(), before)?;
+            self.map_again(sections, view.at, section, view.offset.get(), before)?;
         }
         if view_end > end {
             let offset = view.offset.get() + (end - view_start);
-            self.map(
+            self.map_again(
                 sections,
                 TitleAddress::new(end),
                 section,

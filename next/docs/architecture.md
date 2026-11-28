@@ -61,6 +61,7 @@ Which resources move to video memory is a policy measured in the world, not a gu
 - Only fully committed sections can be heaps, and opening one makes it resident: title GPU memory is committed and resident when the title allocates it, never lazily.
 - A heap holds at most 4 GiB − 64 KiB, so a larger title allocation is several sections.
 - Tile mappings are refused on these heaps, so GPU-side contiguity exists only within one section. Shaders reach title memory through the page table (one descriptor per section, the offset looked up per access), which the design already uses.
+- A view cannot be cut in place, so memory the title remaps a page at a time is one view per 64 KiB page: physical pages. A view costs about 300 bytes of nonpaged pool and 3 to 4 us to map or unmap (`examples/view_cost.rs`; a million views at once still map), so console memory holds at most 2^18. Committed allocations, where every GPU buffer the title makes lies, stay one view each, so a buffer is one heap.
 
 ## Other decisions
 
@@ -108,7 +109,7 @@ Skipped draws are counted per frame (rate-limited), so a miss shows up in the di
 
 ### Threads and locks
 
-Title threads are host threads, as now. Our own work runs on a fixed set of threads: one submission thread, a worker pool for shader compiles and texture detiling, and a file I/O pool for DirectStorage. Nothing of ours is called from a fault handler, with one exception for now: Windows cannot cut a mapped view in place, so a remap inside a view unmaps it and maps the parts that stay back, and a title thread touching those parts in between faults. A vectored handler in `vi-memory` (`console::gaps`) waits out such a fault and retries it; it takes no lock, allocates nothing, and passes on every fault outside a recorded gap. Remaps that never leave a gap replace it once they are measured. No lock is held across a system call. Data that many threads read and few write is copied on write, not locked.
+Title threads are host threads, as now. Our own work runs on a fixed set of threads: one submission thread, a worker pool for shader compiles and texture detiling, and a file I/O pool for DirectStorage. Nothing of ours is called from a fault handler, with one exception, for one path: Windows cannot cut a mapped view in place, so unmapping part of a view unmaps all of it and maps the parts that stay back, and a title thread touching those parts in between faults. Physical pages are mapped one view per page, so unmapping or replacing them never cuts a view. A committed allocation stays one view, and decommitting part of one, or mapping physical pages over part of one, still cuts it; for that path only, a vectored handler in `vi-memory` (`console::gaps`), registered by the first such cut, waits out a fault in the cut view and retries it. It takes no lock, allocates nothing, and passes on every other fault. The title made no such cut in 13 runs of its first two minutes, so no handler was registered. No lock is held across a system call. Data that many threads read and few write is copied on write, not locked.
 
 ### Errors, logs and limits
 

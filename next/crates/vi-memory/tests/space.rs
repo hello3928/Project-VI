@@ -1,9 +1,9 @@
 //! Title spaces on the real platform: views at chosen addresses, aliasing,
-//! placeholder splitting and coalescing, the page table, the region
-//! ceiling, and that dropping a space returns its whole range.
+//! placeholder splitting and coalescing, the page table, many views in
+//! one space, and that dropping a space returns its whole range.
 
 use vi_memory::{
-    Backing, MAX_REGIONS, MemoryError, PAGE_SIZE, Section, SectionOffset, TitleAddress, TitleSpace,
+    Backing, MemoryError, PAGE_SIZE, Section, SectionOffset, TitleAddress, TitleSpace,
 };
 use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
 
@@ -249,29 +249,141 @@ fn dropping_the_space_releases_every_view_and_placeholder() {
 }
 
 #[test]
-fn the_region_table_refuses_mappings_past_its_ceiling() {
+fn a_space_holds_a_view_on_every_other_page_and_joins_them_all_again() {
     let section = Section::new(PAGE_SIZE, Backing::Committed).unwrap();
-    let pages = u64::try_from(MAX_REGIONS).unwrap() + 2;
+    let pages = 4_096;
     let mut space = TitleSpace::reserve(None, pages * PAGE_SIZE).unwrap();
-    // Every other page: each map adds a view and a placeholder.
-    let mut refused = None;
     for k in 0..pages / 2 {
-        if let Err(e) = space.map(
-            at(&space, 2 * k + 1),
-            &section,
-            SectionOffset::new(0),
-            PAGE_SIZE,
-        ) {
-            refused = Some(e);
-            break;
+        space
+            .map(
+                at(&space, 2 * k + 1),
+                &section,
+                SectionOffset::new(0),
+                PAGE_SIZE,
+            )
+            .unwrap();
+    }
+    let views = usize::try_from(pages / 2).unwrap();
+    assert_eq!(
+        (space.region_count(), space.view_count()),
+        (2 * views, views)
+    );
+    assert_eq!(space.pages().mapped_pages(), views);
+    let last = space.first_view_in(at(&space, pages - 2), 2 * PAGE_SIZE);
+    assert_eq!(last.map(|v| v.at), Some(at(&space, pages - 1)));
+    for k in 0..pages / 2 {
+        space.unmap(at(&space, 2 * k + 1)).unwrap();
+    }
+    assert_eq!((space.region_count(), space.view_count()), (1, 0));
+}
+
+/// A small deterministic generator for the shuffled test below.
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (self.0 >> 33) % n
+    }
+}
+
+/// What the test expects each page of the space to show: the first page
+/// of its view and the section page shown, or nothing.
+type Model = Vec<Option<(u64, u64)>>;
+
+/// The regions and the views the model has: each view is a region, and so
+/// is each run of empty pages.
+fn model_regions(model: &Model) -> (usize, usize) {
+    let (mut regions, mut views) = (0, 0);
+    let mut previous_empty = false;
+    for (p, page) in (0_u64..).zip(model) {
+        match page {
+            Some((first, _)) if *first == p => {
+                regions += 1;
+                views += 1;
+                previous_empty = false;
+            }
+            Some(_) => previous_empty = false,
+            None if !previous_empty => {
+                regions += 1;
+                previous_empty = true;
+            }
+            None => {}
         }
     }
-    assert_eq!(
-        refused,
-        Some(MemoryError::RegionsFull {
-            ceiling: MAX_REGIONS
-        })
-    );
-    assert!(space.region_count() <= MAX_REGIONS);
-    assert_eq!(space.view_count(), space.pages().mapped_pages());
+    (regions, views)
+}
+
+/// The page holding the first view of the model, if any.
+fn model_first_view(model: &Model) -> Option<u64> {
+    (0_u64..)
+        .zip(model)
+        .find_map(|(p, page)| page.filter(|(first, _)| *first == p).map(|_| p))
+}
+
+/// Maps or unmaps one random view of `space`, as `model` says it should
+/// change, and refuses a mapping over a view.
+fn shuffle_once(space: &mut TitleSpace, section: &Section, model: &mut Model, random: &mut Lcg) {
+    let pages = u64::try_from(model.len()).expect("a small model");
+    let first = random.below(pages);
+    let len = (1 + random.below(4)).min(pages - first);
+    let index = |p: u64| usize::try_from(p).expect("a small page");
+    let range = index(first)..index(first + len);
+    let shown = model[range.start];
+    if let Some((view, _)) = shown.filter(|_| random.below(2) == 0) {
+        space.unmap(at(space, view)).expect("a view the model has");
+        for page in model.iter_mut() {
+            if page.is_some_and(|(v, _)| v == view) {
+                *page = None;
+            }
+        }
+    } else if model[range.clone()].iter().all(Option::is_none) {
+        let offset = random.below(8 - len + 1);
+        let from = SectionOffset::new(offset * PAGE_SIZE);
+        space
+            .map(at(space, first), section, from, len * PAGE_SIZE)
+            .expect("empty pages the model has");
+        for (k, page) in (0..).zip(&mut model[range]) {
+            *page = Some((first, offset + k));
+        }
+    } else {
+        let over = space.map(
+            at(space, first),
+            section,
+            SectionOffset::new(0),
+            len * PAGE_SIZE,
+        );
+        assert!(
+            matches!(over, Err(MemoryError::NotPlaceholder { .. })),
+            "{over:?}"
+        );
+    }
+}
+
+#[test]
+fn views_mapped_and_unmapped_in_any_order_keep_regions_and_pages_consistent() {
+    const PAGES: u64 = 48;
+    let section = Section::new(8 * PAGE_SIZE, Backing::Committed).unwrap();
+    let mut space = TitleSpace::reserve(None, PAGES * PAGE_SIZE).unwrap();
+    let mut model: Model = vec![None; usize::try_from(PAGES).unwrap()];
+    let mut random = Lcg(7);
+    for _ in 0..600 {
+        shuffle_once(&mut space, &section, &mut model, &mut random);
+        assert_eq!(
+            (space.region_count(), space.view_count()),
+            model_regions(&model)
+        );
+        for (p, page) in (0..).zip(&model) {
+            let expected = page.map(|(_, s)| (section.id(), SectionOffset::new(s * PAGE_SIZE)));
+            assert_eq!(space.lookup(at(&space, p)), expected, "page {p}");
+        }
+        let first = space.first_view_in(space.base(), PAGES * PAGE_SIZE);
+        assert_eq!(
+            first.map(|v| v.at),
+            model_first_view(&model).map(|p| at(&space, p))
+        );
+    }
 }
