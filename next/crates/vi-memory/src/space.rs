@@ -3,13 +3,15 @@
 //! asks for. One section mapped at two addresses is aliasing: both show
 //! the same bytes, because they are the same pages.
 //!
-//! The space owns its reservation. A sorted table of regions covers it
-//! exactly, each a placeholder or a view of a section, which is how the
-//! system sees it too: mapping splits a placeholder around the view,
-//! unmapping turns the view back into a placeholder and joins it with
-//! placeholder neighbours. The table is allocated once with room for
-//! [`MAX_REGIONS`] and refuses a mapping past that; map and unmap
-//! allocate nothing. The space's [`PageTable`] follows every change.
+//! The space owns its reservation. Regions tile it exactly, each a
+//! placeholder or a view of a section, which is how the system sees it
+//! too: mapping splits a placeholder around the view, unmapping turns the
+//! view back into a placeholder and joins it with placeholder neighbours.
+//! Where regions start is one bit per page (`crate::regions`); what each
+//! holds is the space's [`PageTable`], which follows every change: a
+//! region is a view when its first page shows a section. Both are
+//! allocated when the space is reserved and never grow, so map and unmap
+//! allocate nothing; the space refuses a mapping past [`MAX_REGIONS`].
 //!
 //! The bytes are shared with the GPU and with every other view of the same
 //! section, so they can change between any two calls; this type reads and
@@ -19,6 +21,7 @@
 use crate::error::{MemoryError, Result};
 use crate::os;
 use crate::page_table::{MAX_TABLE_PAGES, PageTable};
+use crate::regions::Starts;
 use crate::section::{Backing, Section};
 use crate::units::{
     PAGE_SIZE, PageIndex, SectionId, SectionOffset, TitleAddress, check_aligned, check_size,
@@ -30,32 +33,6 @@ pub const MAX_REGIONS: usize = 65_536;
 
 /// The largest title space: what one page table covers.
 pub const MAX_SPACE_BYTES: u64 = MAX_TABLE_PAGES * PAGE_SIZE;
-
-/// What a region of the space holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Content {
-    /// Reserved address space, nothing mapped.
-    Placeholder,
-    /// A view of a section from an offset.
-    View {
-        section: SectionId,
-        offset: SectionOffset,
-    },
-}
-
-/// A run of the space with one content.
-#[derive(Clone, Copy, Debug)]
-struct Region {
-    start: u64,
-    len: u64,
-    content: Content,
-}
-
-impl Region {
-    fn end(&self) -> u64 {
-        self.start + self.len
-    }
-}
 
 /// One view in a title space: where it is and what it shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +52,8 @@ pub struct View {
 pub struct TitleSpace {
     base: TitleAddress,
     len: u64,
-    regions: Vec<Region>,
+    starts: Starts,
+    views: usize,
     pages: PageTable,
 }
 
@@ -138,17 +116,12 @@ impl TitleSpace {
         let pages = PageTable::new(base, len).inspect_err(|_| {
             log_drop_failure(os::release_placeholder(got), "placeholder");
         })?;
-        let mut regions = Vec::with_capacity(MAX_REGIONS);
-        regions.push(Region {
-            start: base.get(),
-            len,
-            content: Content::Placeholder,
-        });
         tracing::debug!(%base, len, "title space reserved");
         Ok(Self {
             base,
             len,
-            regions,
+            starts: Starts::new(pages.page_count()),
+            views: 0,
             pages,
         })
     }
@@ -166,19 +139,19 @@ impl TitleSpace {
             return None;
         }
         let end = at.get() + len;
-        let first = self.region_of(at.get());
-        self.regions[first..]
-            .iter()
-            .take_while(|r| r.start < end)
-            .find_map(|r| match r.content {
-                Content::Placeholder => None,
-                Content::View { section, offset } => Some(View {
-                    at: TitleAddress::new(r.start),
-                    len: r.len,
-                    section,
-                    offset,
-                }),
-            })
+        let mut region = self.starts.start_of(self.page_no(at.get()));
+        // Each pass moves to the next region; a space has at most one per
+        // page.
+        for _ in 0..self.starts.pages() {
+            if region >= self.starts.pages() || self.address_of(region) >= end {
+                return None;
+            }
+            if let Some(view) = self.view_at(region) {
+                return Some(view);
+            }
+            region = self.starts.end_of(region);
+        }
+        None
     }
 
     /// The first address of the space.
@@ -208,16 +181,13 @@ impl TitleSpace {
     /// How many regions (placeholders and views) it holds now.
     #[must_use]
     pub fn region_count(&self) -> usize {
-        self.regions.len()
+        self.starts.count()
     }
 
     /// How many views it holds now.
     #[must_use]
     pub fn view_count(&self) -> usize {
-        self.regions
-            .iter()
-            .filter(|r| r.content != Content::Placeholder)
-            .count()
+        self.views
     }
 
     /// Maps `len` bytes of `section` from `offset` at `at`, which must lie
@@ -237,28 +207,25 @@ impl TitleSpace {
         len: u64,
     ) -> Result<()> {
         self.check_map(at, section, offset, len)?;
-        let index = self.split_out(at.get(), len)?;
+        let first = self.page_no(at.get());
+        self.split_out(first, to_usize(len / PAGE_SIZE, "length")?)?;
         let host = to_usize(at.get(), "address")?;
         let size = to_usize(len, "length")?;
         if let Err(e) = os::map_view(section.handle(), host, offset.get(), size) {
-            self.coalesce_around(index);
+            self.coalesce_around(first);
             return Err(e);
         }
         if section.backing() == Backing::Reserved
             && let Err(e) = os::commit(host, size)
         {
             log_drop_failure(os::unmap_view(host, true), "view");
-            self.coalesce_around(index);
+            self.coalesce_around(first);
             return Err(e);
         }
-        self.regions[index].content = Content::View {
-            section: section.id(),
-            offset,
-        };
-        let first = self.page_of(at)?;
         self.pages
-            .map(first, len / PAGE_SIZE, section.id(), offset)?;
-        self.debug_check();
+            .map(index(first), len / PAGE_SIZE, section.id(), offset)?;
+        self.views += 1;
+        self.debug_check(first);
         Ok(())
     }
 
@@ -268,18 +235,20 @@ impl TitleSpace {
     /// [`MemoryError::NoView`] when no view starts there;
     /// [`MemoryError::Os`] when the system refuses (the view stays).
     pub fn unmap(&mut self, at: TitleAddress) -> Result<()> {
-        let index = self
-            .regions
-            .binary_search_by_key(&at.get(), |r| r.start)
-            .ok()
-            .filter(|&i| self.regions[i].content != Content::Placeholder)
-            .ok_or(MemoryError::NoView { at })?;
+        let no_view = MemoryError::NoView { at };
+        if !self.contains(at, PAGE_SIZE) || !at.get().is_multiple_of(PAGE_SIZE) {
+            return Err(no_view);
+        }
+        let first = self.page_no(at.get());
+        if !(self.starts.is_start(first) && self.shows(first)) {
+            return Err(no_view);
+        }
         os::unmap_view(to_usize(at.get(), "address")?, true)?;
-        let len = self.regions[index].len;
-        self.regions[index].content = Content::Placeholder;
-        self.pages.clear(self.page_of(at)?, len / PAGE_SIZE)?;
-        self.coalesce_around(index);
-        self.debug_check();
+        let pages = self.starts.end_of(first) - first;
+        self.pages.clear(index(first), pages as u64)?;
+        self.views -= 1;
+        self.coalesce_around(first);
+        self.debug_check(first);
         Ok(())
     }
 
@@ -365,161 +334,171 @@ impl TitleSpace {
         }
     }
 
-    /// The index of the region holding `at` (which lies in the space).
-    fn region_of(&self, at: u64) -> usize {
-        let after = self.regions.partition_point(|r| r.start <= at);
-        debug_assert!(after > 0, "regions cover the space");
-        after.saturating_sub(1)
+    /// The page holding `address`, which lies in the space.
+    fn page_no(&self, address: u64) -> usize {
+        debug_assert!(self.contains(TitleAddress::new(address), 1), "inside");
+        usize::try_from((address - self.base.get()) / PAGE_SIZE).unwrap_or(usize::MAX)
     }
 
-    /// Makes `[start, start + len)`, inside one placeholder, a placeholder
-    /// of its own, and returns its region index.
-    fn split_out(&mut self, start: u64, len: u64) -> Result<usize> {
-        let index = self.region_of(start);
-        let region = self.regions[index];
-        let end = start + len;
-        if region.content != Content::Placeholder || end > region.end() {
+    /// The first address of page `page`.
+    fn address_of(&self, page: usize) -> u64 {
+        self.base.get() + page as u64 * PAGE_SIZE
+    }
+
+    /// Whether page `page` shows a section.
+    fn shows(&self, page: usize) -> bool {
+        self.pages
+            .entries()
+            .get(page)
+            .is_some_and(|e| e.section().is_some())
+    }
+
+    /// The view whose region starts at page `first`, if it is one.
+    fn view_at(&self, first: usize) -> Option<View> {
+        let entry = self.pages.entries().get(first)?;
+        let pages = self.starts.end_of(first) - first;
+        Some(View {
+            at: TitleAddress::new(self.address_of(first)),
+            len: pages as u64 * PAGE_SIZE,
+            section: entry.section()?,
+            offset: entry.offset()?,
+        })
+    }
+
+    /// Makes the `pages` pages from `first`, inside one placeholder, a
+    /// placeholder of their own.
+    fn split_out(&mut self, first: usize, pages: usize) -> Result<()> {
+        let region = self.starts.start_of(first);
+        let region_end = self.starts.end_of(region);
+        let end = first + pages;
+        if self.shows(region) || end > region_end {
             return Err(MemoryError::NotPlaceholder {
-                at: TitleAddress::new(start),
+                at: TitleAddress::new(self.address_of(first)),
             });
         }
-        let before = start > region.start;
-        let after = end < region.end();
+        let before = first > region;
+        let after = end < region_end;
         let added = usize::from(before) + usize::from(after);
-        if self.regions.len() + added > MAX_REGIONS {
+        if self.starts.count() + added > MAX_REGIONS {
             return Err(MemoryError::RegionsFull {
                 ceiling: MAX_REGIONS,
             });
         }
         if added > 0 {
-            os::split_placeholder(to_usize(start, "address")?, to_usize(len, "length")?)?;
+            os::split_placeholder(
+                to_usize(self.address_of(first), "address")?,
+                to_usize(pages as u64 * PAGE_SIZE, "length")?,
+            )?;
         }
-        Ok(self.record_split(index, start, len, before, after))
-    }
-
-    /// Records the split of placeholder `index` around `[start, start +
-    /// len)`; returns the middle's index. Inserting within the table's
-    /// capacity allocates nothing.
-    fn record_split(
-        &mut self,
-        index: usize,
-        start: u64,
-        len: u64,
-        before: bool,
-        after: bool,
-    ) -> usize {
-        let region = self.regions[index];
-        let placeholder = |s: u64, l: u64| Region {
-            start: s,
-            len: l,
-            content: Content::Placeholder,
-        };
-        self.regions[index] = placeholder(start, len);
-        let mut middle = index;
         if before {
-            self.regions
-                .insert(index, placeholder(region.start, start - region.start));
-            middle += 1;
+            self.starts.split(first);
         }
         if after {
-            let end = start + len;
-            self.regions
-                .insert(middle + 1, placeholder(end, region.end() - end));
+            self.starts.split(end);
         }
-        debug_assert!(self.regions.len() <= MAX_REGIONS, "capacity checked");
-        middle
+        Ok(())
     }
 
-    /// Joins placeholder `index` with its placeholder neighbours. A refusal
-    /// leaves them apart, which is still a valid state, and is logged.
-    fn coalesce_around(&mut self, index: usize) {
-        debug_assert!(
-            self.regions[index].content == Content::Placeholder,
-            "a placeholder"
-        );
-        let is_free = |i: usize| {
-            self.regions
-                .get(i)
-                .is_some_and(|r| r.content == Content::Placeholder)
+    /// Joins the placeholder starting at page `first` with its placeholder
+    /// neighbours. A refusal leaves them apart, which is still a valid
+    /// state, and is logged.
+    fn coalesce_around(&mut self, first: usize) {
+        debug_assert!(!self.shows(first), "a placeholder");
+        let end = self.starts.end_of(first);
+        let start = match first.checked_sub(1).map(|p| self.starts.start_of(p)) {
+            Some(previous) if !self.shows(previous) => previous,
+            _ => first,
         };
-        let first = if index > 0 && is_free(index - 1) {
-            index - 1
+        let next_free = end < self.starts.pages() && !self.shows(end);
+        let last = if next_free {
+            self.starts.end_of(end)
         } else {
-            index
+            end
         };
-        let last = if is_free(index + 1) { index + 1 } else { index };
-        if first == last {
+        if start == first && !next_free {
             return;
         }
-        let start = self.regions[first].start;
-        let len = self.regions[last].end() - start;
-        let joined = to_usize(start, "address")
+        let (at, len) = (self.address_of(start), (last - start) as u64 * PAGE_SIZE);
+        let joined = to_usize(at, "address")
             .and_then(|s| Ok((s, to_usize(len, "length")?)))
             .and_then(|(s, l)| os::coalesce_placeholders(s, l));
         if let Err(error) = joined {
-            tracing::warn!(%error, start, len, "placeholders stay apart");
+            tracing::warn!(%error, start = at, len, "placeholders stay apart");
             return;
         }
-        self.regions[first].len = len;
-        self.regions.drain(first + 1..=last);
-    }
-
-    /// The page index of `at`, which lies in the space.
-    fn page_of(&self, at: TitleAddress) -> Result<PageIndex> {
-        self.pages.page_index(at).ok_or(MemoryError::OutOfRange {
-            what: "the page table",
-            start: at.get(),
-            len: 0,
-        })
+        if start != first {
+            self.starts.join(first);
+        }
+        if next_free {
+            self.starts.join(end);
+        }
     }
 
     /// The host address of `[at, at + len)` when views cover all of it.
     fn mapped_host(&self, at: TitleAddress, len: usize) -> Result<usize> {
         let len64 = u64::try_from(len).map_err(|_| MemoryError::NotMapped { at })?;
         self.check_inside(at.get(), len64)?;
-        let end = at.get() + len64;
-        let first = self.region_of(at.get());
-        for region in &self.regions[first..] {
-            if region.content == Content::Placeholder {
-                let first = TitleAddress::new(region.start.max(at.get()));
-                return Err(MemoryError::NotMapped { at: first });
-            }
-            if region.end() >= end {
-                return to_usize(at.get(), "address");
+        if len64 > 0 || self.contains(at, 1) {
+            let first = self.page_no(at.get());
+            let last = self.page_no(at.get() + len64.max(1) - 1);
+            if let Some(empty) = (first..=last).find(|&p| !self.shows(p)) {
+                let from = TitleAddress::new(self.address_of(empty).max(at.get()));
+                return Err(MemoryError::NotMapped { at: from });
             }
         }
-        Err(MemoryError::NotMapped { at })
+        to_usize(at.get(), "address")
     }
 
-    /// Checks in debug builds that the regions tile the space in order.
-    fn debug_check(&self) {
+    /// Checks in debug builds the region holding page `page`: it starts
+    /// where a bit says, a view's pages show its section in order, and a
+    /// placeholder's ends show nothing.
+    fn debug_check(&self, page: usize) {
         if cfg!(debug_assertions) {
-            let mut next = self.base.get();
-            for region in &self.regions {
-                debug_assert_eq!(region.start, next, "regions are contiguous");
-                debug_assert!(region.len > 0, "regions are not empty");
-                next = region.end();
+            let first = self.starts.start_of(page);
+            let end = self.starts.end_of(first);
+            debug_assert!(self.starts.is_start(first) && end > first, "a region");
+            let entries = &self.pages.entries()[first..end];
+            let head = entries[0];
+            if head.section().is_none() {
+                let tail = entries[entries.len() - 1];
+                debug_assert!(tail.section().is_none(), "a placeholder shows nothing");
+                return;
             }
-            debug_assert_eq!(next, self.base.get() + self.len, "regions cover the space");
+            for (k, entry) in (0..).zip(entries) {
+                debug_assert_eq!(entry.section(), head.section(), "one content");
+                let expected = head.offset().map(|o| o.get() + k * PAGE_SIZE);
+                debug_assert_eq!(entry.offset().map(SectionOffset::get), expected);
+            }
+            debug_assert!(self.views < self.starts.count() + 1, "views are regions");
         }
     }
 }
 
 impl Drop for TitleSpace {
     fn drop(&mut self) {
-        for region in &self.regions {
-            let Ok(start) = to_usize(region.start, "address") else {
-                continue;
-            };
-            match region.content {
-                Content::Placeholder => {
+        let mut first = 0;
+        // Each pass releases one region; a space has at most one per page.
+        for _ in 0..self.starts.pages() {
+            if first >= self.starts.pages() {
+                break;
+            }
+            let next = self.starts.end_of(first);
+            if let Ok(start) = to_usize(self.address_of(first), "address") {
+                if self.shows(first) {
+                    log_drop_failure(os::unmap_view(start, false), "view");
+                } else {
                     log_drop_failure(os::release_placeholder(start), "placeholder");
                 }
-                Content::View { .. } => log_drop_failure(os::unmap_view(start, false), "view"),
             }
+            first = next;
         }
         tracing::debug!(base = %self.base, len = self.len, "title space released");
     }
+}
+
+/// The page table index of page `page` (a space has fewer than 2^32).
+fn index(page: usize) -> PageIndex {
+    PageIndex::new(u32::try_from(page).unwrap_or(u32::MAX))
 }
 
 /// Logs a failure to release something; nothing else can be done then.

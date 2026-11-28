@@ -23,6 +23,7 @@ mod error;
 pub mod gpu;
 mod os;
 mod page_table;
+mod regions;
 mod section;
 mod space;
 mod units;
