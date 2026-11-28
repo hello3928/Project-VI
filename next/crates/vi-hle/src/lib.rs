@@ -22,6 +22,7 @@
 //! * [`net`]: Winsock and `WinHTTP`, offline.
 //! * [`storage`]: `DirectStorage` (`xcrdapi`).
 //! * [`xg`]: the texture layout library (`xg_xs`).
+//! * [`rpc`]: the RPC runtime's UUID calls (`rpcrt4`).
 //!
 //! Objects the title holds handles to live in a bounded, generation-checked
 //! table ([`handles`]) owned by the process's [`Runtime`], its only global.
@@ -43,6 +44,7 @@ pub mod net;
 pub mod objects;
 pub mod process;
 pub mod registry;
+pub mod rpc;
 pub mod runtime;
 pub mod storage;
 pub mod sync;

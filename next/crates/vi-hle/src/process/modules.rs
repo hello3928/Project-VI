@@ -46,11 +46,12 @@ use crate::registry::{self, Group, Resolution, Symbol, TABLE};
 use crate::runtime::runtime;
 
 /// The console-only groups, which are pseudo modules here.
-const PSEUDO_GROUPS: [Group; 8] = [
+const PSEUDO_GROUPS: [Group; 9] = [
     Group::AcpHal,
     Group::Chad,
     Group::GameInput,
     Group::Memory,
+    Group::Rpcrt4,
     Group::Xapu,
     Group::Xcrdapi,
     Group::Xg,
@@ -578,6 +579,22 @@ mod tests {
         assert_eq!(loaded("kernel32.dll"), None);
         let address = proc_address(Module::Pseudo(Group::Memory), Symbol::Name("XMemAlloc"));
         assert!(address.is_some());
+    }
+
+    #[test]
+    fn the_rpc_runtime_loads_as_a_pseudo_module_with_its_uuid_calls() {
+        // SAFETY: a terminated name.
+        let module = unsafe { load_library_a(c"RPCRT4.dll".as_ptr().cast()) };
+        assert_eq!(of_handle(module), Module::Pseudo(Group::Rpcrt4));
+        // SAFETY: a terminated name.
+        let create = unsafe { get_proc_address(module, c"UuidCreate".as_ptr().cast()) };
+        let ours = crate::rpc::uuid_create as unsafe extern "system" fn(_) -> _;
+        assert_eq!(create, ours as usize);
+        // SAFETY: a terminated name.
+        let absent = unsafe { get_proc_address(module, c"RpcBindingFree".as_ptr().cast()) };
+        assert_eq!(absent, 0);
+        // SAFETY: our pseudo handle.
+        assert_eq!(unsafe { free_library(module) }, TRUE);
     }
 
     #[test]

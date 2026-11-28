@@ -2,10 +2,11 @@
 //! group and then by name (bytewise), as [`crate::registry::ExportTable`]
 //! checks when the crate compiles.
 //!
+use crate::registry::Family::Rpc;
 use crate::registry::Family::{Files, Gdk, Memory, Process, Sync, Threads, Time};
-use crate::registry::Group::{Crt, Kernel, Msvcp, XGameRuntime};
+use crate::registry::Group::{Crt, Kernel, Msvcp, Rpcrt4, XGameRuntime};
 use crate::registry::{Export, Group, Ordinal};
-use crate::{files, gdk, memory, process, sync, threads, time};
+use crate::{files, gdk, memory, process, rpc, sync, threads, time};
 
 use crate::audio::exports as audio;
 use crate::net::{winhttp, winsock};
@@ -1139,6 +1140,59 @@ pub(crate) const EXPORTS: &[Export] = &[
         "XGameRuntimeUninitialize",
         Gdk,
         gdk::xgame_runtime_uninitialize as *const (),
+    ),
+    // rpcrt4.dll
+    ours(
+        Rpcrt4,
+        "RpcStringFreeA",
+        Rpc,
+        rpc::rpc_string_free_a as *const (),
+    ),
+    ours(
+        Rpcrt4,
+        "RpcStringFreeW",
+        Rpc,
+        rpc::rpc_string_free_w as *const (),
+    ),
+    ours(Rpcrt4, "UuidCompare", Rpc, rpc::uuid_compare as *const ()),
+    ours(Rpcrt4, "UuidCreate", Rpc, rpc::uuid_create as *const ()),
+    ours(
+        Rpcrt4,
+        "UuidCreateNil",
+        Rpc,
+        rpc::uuid_create_nil as *const (),
+    ),
+    ours(
+        Rpcrt4,
+        "UuidCreateSequential",
+        Rpc,
+        rpc::uuid_create_sequential as *const (),
+    ),
+    ours(Rpcrt4, "UuidEqual", Rpc, rpc::uuid_equal as *const ()),
+    ours(
+        Rpcrt4,
+        "UuidFromStringA",
+        Rpc,
+        rpc::uuid_from_string_a as *const (),
+    ),
+    ours(
+        Rpcrt4,
+        "UuidFromStringW",
+        Rpc,
+        rpc::uuid_from_string_w as *const (),
+    ),
+    ours(Rpcrt4, "UuidIsNil", Rpc, rpc::uuid_is_nil as *const ()),
+    ours(
+        Rpcrt4,
+        "UuidToStringA",
+        Rpc,
+        rpc::uuid_to_string_a as *const (),
+    ),
+    ours(
+        Rpcrt4,
+        "UuidToStringW",
+        Rpc,
+        rpc::uuid_to_string_w as *const (),
     ),
 ];
 

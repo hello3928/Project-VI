@@ -61,6 +61,9 @@ pub enum Group {
     Memory,
     /// The GDK runtime, `xgameruntime.dll` ([`crate::gdk`]).
     XGameRuntime,
+    /// The RPC runtime's UUID calls, `rpcrt4.dll` ([`crate::rpc`]). The host
+    /// never serves it.
+    Rpcrt4,
 }
 
 /// DLL names, folded, and their groups; sorted by name.
@@ -71,6 +74,7 @@ const DLL_NAMES: &[(&str, Group)] = &[
     ("kernel32", Group::Kernel),
     ("kernelbase", Group::Kernel),
     ("msvcp140", Group::Msvcp),
+    ("rpcrt4", Group::Rpcrt4),
     ("ucrtbase", Group::Crt),
     ("winhttp", Group::WinHttp),
     ("ws2_32", Group::Winsock),
@@ -121,6 +125,7 @@ impl Group {
             Self::Msvcp => "msvcp140.dll",
             Self::Memory => "xmem.dll",
             Self::XGameRuntime => "xgameruntime.dll",
+            Self::Rpcrt4 => "rpcrt4.dll",
         }
     }
 }
@@ -181,6 +186,8 @@ pub enum Family {
     Process,
     /// [`crate::gdk`].
     Gdk,
+    /// [`crate::rpc`].
+    Rpc,
 }
 
 /// The address of one of our functions.
