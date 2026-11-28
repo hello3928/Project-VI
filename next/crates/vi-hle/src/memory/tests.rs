@@ -174,6 +174,50 @@ fn physical_pages_map_alias_unmap_and_free() {
 }
 
 #[test]
+fn the_page_writer_writes_the_titles_page_numbers_mapped_or_not() {
+    let memory = memory();
+    let writer = memory.page_writer();
+    assert!(
+        writer.write(&[0x10_0000], 0, &[1]).is_err(),
+        "no console memory yet"
+    );
+    let pages = allocate(&memory, 3);
+    let numbers: Vec<u64> = pages.iter().map(|&p| p as u64).collect();
+    // Two of the pages mapped, in reverse order; the third not at all.
+    let at = reserve(&memory, 2);
+    let reversed = [pages[1], pages[0]];
+    // SAFETY: our own page numbers.
+    unsafe { map_physical_pages(&memory, at, 2, reversed.as_ptr()) }.unwrap();
+    let data: Vec<u8> = (0..2 * PAGE + 10)
+        .map(|i| u8::try_from(i % 253).unwrap() + 1)
+        .collect();
+    writer.write(&numbers, 5, &data).unwrap();
+    assert_eq!(peek(at + PAGE + 5), data[0], "page 0 is mapped second");
+    assert_eq!(
+        peek(at + PAGE - 1),
+        data[2 * PAGE - 6],
+        "page 1's last byte"
+    );
+    assert_eq!(peek(at + PAGE + 4), 0, "before the offset");
+    // The third page, mapped now, holds the tail.
+    let tail = reserve(&memory, 1);
+    // SAFETY: our own page number.
+    unsafe { map_physical_pages(&memory, tail, 1, pages[2..].as_ptr()) }.unwrap();
+    assert_eq!(peek(tail + 14), data[2 * PAGE + 9]);
+    assert_eq!(peek(tail + 15), 0);
+    assert!(
+        writer.write(&numbers[..1], 0, &vec![0; PAGE + 1]).is_err(),
+        "past the list"
+    );
+    assert!(writer.write(&[16], 0, &[0]).is_err(), "an unknown number");
+    // SAFETY: our own page numbers.
+    unsafe { free_physical_pages(&memory, 3, pages.as_ptr()) }.unwrap();
+    release(&memory, at);
+    release(&memory, tail);
+    assert_empty(&memory);
+}
+
+#[test]
 fn scattered_mappings_group_consecutive_addresses_and_unmap_on_page_0() {
     let memory = memory();
     let pages = allocate(&memory, 4);

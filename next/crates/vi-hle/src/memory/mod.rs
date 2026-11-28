@@ -36,6 +36,7 @@
 
 mod heap;
 mod kernel;
+mod pages;
 mod xmem;
 
 #[cfg(test)]
@@ -43,7 +44,7 @@ mod xmem;
 mod tests;
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use vi_memory::MemoryError;
 use vi_memory::console::{ConsoleMemory, Limits, MemoryStats, Placement};
@@ -53,6 +54,7 @@ use windows_sys::Win32::Foundation::{
 
 use crate::registry::Group;
 use crate::runtime::AlreadyInstalled;
+use crate::storage::PhysicalPages;
 use heap::HeapBlocks;
 
 pub use heap::MAX_HEAP_BLOCKS;
@@ -113,7 +115,8 @@ pub struct TitleMemoryStats {
 #[derive(Debug)]
 pub struct TitleMemory {
     limits: Limits,
-    console: Mutex<Option<ConsoleMemory>>,
+    /// Shared with the `DirectStorage` page writer ([`TitleMemory::page_writer`]).
+    console: Arc<Mutex<Option<ConsoleMemory>>>,
     heap: Mutex<HeapBlocks>,
     transferred: AtomicU64,
     hooks: OnceLock<AllocationHooks>,
@@ -131,7 +134,7 @@ impl TitleMemory {
     pub fn new(limits: Limits) -> Self {
         Self {
             limits,
-            console: Mutex::new(None),
+            console: Arc::new(Mutex::new(None)),
             heap: Mutex::new(HeapBlocks::new()),
             transferred: AtomicU64::new(0),
             hooks: OnceLock::new(),
@@ -177,6 +180,13 @@ impl TitleMemory {
             empty => empty.insert(ConsoleMemory::new(self.limits)?),
         };
         call(console)
+    }
+
+    /// What writes `DirectStorage` requests into the title's physical
+    /// pages: this memory's pages, by number.
+    #[must_use]
+    pub fn page_writer(&self) -> Arc<dyn PhysicalPages> {
+        Arc::new(pages::ConsolePages::new(Arc::clone(&self.console)))
     }
 
     /// Whether `address` lies in console memory's arenas (never before

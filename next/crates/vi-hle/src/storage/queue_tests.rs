@@ -219,6 +219,44 @@ fn page_reads_wait_for_the_titles_submit_and_reach_the_page_writer() {
     assert_eq!(written[0], (list.to_vec(), PAGE - 40, source));
 }
 
+/// The runtime's `DirectStorage` has its seams: a zlib request from a
+/// file inflates into memory, and one into physical pages the runtime's
+/// title memory never gave fails cleanly.
+#[test]
+fn the_runtimes_storage_inflates_zlib_and_writes_pages() {
+    let runtime = crate::Runtime::new();
+    let plain = pattern(200_000);
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+    let (_file, host) = file_with(&packed);
+    let queue = QueueEngine::new(Arc::clone(runtime.storage()), 0x80).unwrap();
+    let entries = Arc::new(StatusEntries::new(2));
+    let mut out = vec![0_u8; plain.len()];
+    let size = u32::try_from(packed.len()).unwrap();
+    queue.enqueue_read(read_into(&mut out, Source::File(host, 0), size, ZLIB));
+    queue.enqueue_status(Arc::clone(&entries), 0);
+    let list = [0x10_0000_u64];
+    let source = pattern(64);
+    queue.enqueue_read(Read {
+        options: PAGE_DESTINATION | MEMORY_SOURCE,
+        destination: list.as_ptr() as u64,
+        page_offset: 0,
+        destination_size: 64,
+        source: Source::Memory(source.as_ptr() as u64),
+        source_size: 64,
+        intermediate_size: 0,
+    });
+    queue.enqueue_status(Arc::clone(&entries), 1);
+    queue.submit();
+    assert_eq!(settled(&entries, 0), S_OK);
+    assert_eq!(out, plain);
+    assert_ne!(settled(&entries, 1), S_OK, "no such page");
+    assert_ne!(
+        settled(&entries, 1),
+        E_NOTIMPL,
+        "the page writer is installed"
+    );
+}
+
 #[test]
 fn compressed_requests_need_a_decompressor() {
     let source = pattern(32);

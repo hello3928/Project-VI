@@ -25,6 +25,8 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 tempfile.workspace = true
+# Compresses the zlib streams the DirectStorage tests read.
+miniz_oxide = "0.9.1"
 
 [lints]
 workspace = true
