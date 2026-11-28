@@ -11,7 +11,8 @@
 //! (a ballot's other dword, a lane read across halves, the first active
 //! lane where the other half may hold it, a wave test) goes through
 //! group-shared memory ([`share`]) where every thread of the group gets
-//! there together; elsewhere it is refused or, with
+//! there together, or gets there once the lane branches around the op
+//! are closed; elsewhere it is refused or, with
 //! [`super::Options::approximate_halves`], reads as if the other half were
 //! inactive. A `v_readfirstlane_b32` of a waterfall loop reads the lane's
 //! own value (the loop then runs once), and one of a value that is the
@@ -39,7 +40,7 @@ pub(super) fn cross(cx: &Cx<'_>, kind: LaneOpKind) -> Result<(), Refusal> {
 
 /// Whether wave-wide values of a split wave go through group-shared
 /// memory ([`share`]): a split wave the translation may not approximate.
-fn exchanges(cx: &Cx<'_>) -> bool {
+pub(super) fn exchanges(cx: &Cx<'_>) -> bool {
     cx.halves == Halves::Split && !cx.p.options.approximate_halves
 }
 
@@ -47,18 +48,78 @@ fn exchanges(cx: &Cx<'_>) -> bool {
 /// through group-shared memory between the host waves a console wave
 /// runs as (`vi_share`): the name of the `uint2` of the console wave's
 /// `active` lanes; `vi_wx[vi_wave_base() + n]` is then lane `n`'s value.
-/// It waits for the whole group twice, so the op must be one every thread
-/// of the group reaches together ([`group_reaches`]); else `kind` is
-/// refused.
+/// It waits for the whole group, so every thread of the group must run
+/// it together: in place where they all reach the op together
+/// ([`group_reaches`]), else after closing the arms around it up to one
+/// they all reach together ([`split_point`]), where the threads outside
+/// those arms take part with no lane; else `kind` is refused.
 fn share(cx: &mut Cx<'_>, value: &str, active: &str, kind: LaneOpKind) -> Result<String, Refusal> {
-    if !group_reaches(cx) {
-        return Err(Refusal::CrossHalf(kind));
+    if group_reaches(cx) {
+        cx.wave_share = true;
+        let m = cx.out.temp();
+        cx.out
+            .line(&format!("uint2 {m} = vi_share({value}, {active});"))?;
+        return Ok(m);
     }
+    let from = split_point(cx, kind).ok_or(Refusal::CrossHalf(kind))?;
     cx.wave_share = true;
+    cx.split_shares += 1;
+    cx.out.line(&format!("vi_sv = {value};"))?;
+    cx.out.line(&format!("vi_sg = {active};"))?;
+    let arms = cx.out.split(from)?;
     let m = cx.out.temp();
     cx.out
-        .line(&format!("uint2 {m} = vi_share({value}, {active});"))?;
+        .line(&format!("uint2 {m} = vi_share(vi_sv, vi_sg);"))?;
+    cx.out.line("vi_sg = false;")?;
+    cx.out.rejoin(arms)?;
     Ok(m)
+}
+
+/// The first of the open blocks an exchange closes so that every thread
+/// of the group runs it together: the innermost arm entered from a block
+/// they all reach together, with only arms inside it, outside any loop
+/// the group's threads leave at different iterations. A lane read is not
+/// split: it reads lanes whatever their EXEC, and a lane outside the arms
+/// has no value to give.
+fn split_point(cx: &Cx<'_>, kind: LaneOpKind) -> Option<usize> {
+    if kind == LaneOpKind::ReadLane || !loops_alike(cx) {
+        return None;
+    }
+    let outer: Vec<Option<Bool>> = cx
+        .out
+        .scopes()
+        .iter()
+        .map(|s| s.as_ref().map(|a| a.outer))
+        .collect();
+    for (i, s) in outer.iter().enumerate().rev() {
+        if group_alike(cx, (*s)?) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Whether every loop around the op being lowered runs as many
+/// iterations in every thread of the group: lanes leave it together, and
+/// its exits are decided alike in every thread.
+fn loops_alike(cx: &Cx<'_>) -> bool {
+    let b = cx.block;
+    let st = cx.p.structured;
+    st.loops()
+        .iter()
+        .filter(|l| l.blocks.binary_search(&b).is_ok())
+        .all(|l| {
+            !l.divergent_exit
+                && l.blocks.iter().all(|&x| {
+                    let leaves = cx.p.cfg.block(x).is_some_and(|c| {
+                        c.succs.iter().any(|s| l.blocks.binary_search(s).is_err())
+                    });
+                    match st.blocks().get(x.index()).map(|lb| lb.exit) {
+                        Some(LaneExit::Branch { when, .. }) if leaves => group_alike(cx, when),
+                        _ => true,
+                    }
+                })
+        })
 }
 
 /// The current op's EXEC as a `bool` expression.

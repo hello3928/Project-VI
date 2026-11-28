@@ -151,7 +151,7 @@ fn run(cx: &mut Cx<'_>, w: &mut Walk, task: Task) -> Result<(), Refusal> {
         }
         Task::Close => cx.out.close("}"),
         Task::Reopen => cx.out.reopen("} else {"),
-        Task::ReopenIf(cond) => cx.out.reopen(&format!("}} else if ({cond}) {{")),
+        Task::ReopenIf(cond) => cx.out.reopen_other(&format!("}} else if ({cond}) {{")),
         Task::Open(line) => cx.out.open(&line),
         Task::PopLoop => {
             w.ctx.pop();
@@ -600,7 +600,29 @@ fn branch(
         fresh: false,
     });
     w.tasks.push(Task::Lines(then_copies));
-    cx.out.open(&format!("{attr}if ({cond}) {{"))
+    open_arms(cx, attr, &cond)
+}
+
+/// Opens a branch's first arm. Where wave-wide values of a split wave
+/// pass through group-shared memory, its condition goes to a variable of
+/// its own (`c<n>`), so the exchange can close the arm and open it again
+/// ([`super::lanes`]).
+fn open_arms(cx: &mut Cx<'_>, attr: &str, cond: &str) -> Result<(), Refusal> {
+    if !super::lanes::exchanges(cx) {
+        return cx.out.open(&format!("{attr}if ({cond}) {{"));
+    }
+    let var = format!("c{}", cx.arm_vars);
+    cx.arm_vars += 1;
+    cx.out.line(&format!("{var} = {cond};"))?;
+    let outer = cx.reach();
+    cx.out.open_arm(
+        attr,
+        super::text::Arm {
+            var,
+            negated: false,
+            outer,
+        },
+    )
 }
 
 /// The ops of `b`, then the wave-wide test its branch needs.

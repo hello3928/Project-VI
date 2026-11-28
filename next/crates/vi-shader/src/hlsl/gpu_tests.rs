@@ -870,6 +870,93 @@ fn wave_values_across_the_halves_of_a_split_wave_match_the_console_on_the_gpu() 
     );
 }
 
+/// `body` in the lanes where `0.5 < a`, of a 64-lane wave.
+fn in_a_lane_branch(body: &[u32]) -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_LT_F32, 240, 2))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 6, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .i(body)
+        .label("end")
+        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 6));
+    a.words()
+}
+
+/// The lanes of `first..first + 32` where `0.5 < a` and `a < b`.
+fn branch_ballot(first: usize) -> u32 {
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    (0..32)
+        .filter(|&k| 0.5 < f(fa[first + k]) && f(fa[first + k]) < f(fb[first + k]))
+        .map(|k| 1u32 << k)
+        .sum()
+}
+
+#[test]
+fn wave_values_in_a_lane_branch_of_a_split_wave_match_the_console_on_the_gpu() {
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    let ins = || [fa.clone(), fb.clone(), ints(111)];
+    let low: Model = |a, _, c, _| Some(if 0.5 < f(a) { branch_ballot(0) } else { c });
+    let high: Model = |a, _, c, _| Some(if 0.5 < f(a) { branch_ballot(32) } else { c });
+    for (name, dword, model) in [
+        ("ballot low dword in a branch", VCC, low),
+        ("ballot high dword in a branch", VCC + 1, high),
+    ] {
+        let body = [
+            asm::vopc(op::V_CMP_LT_F32, v(2), 3),
+            asm::vop1(op::V_MOV_B32, 5, dword),
+        ];
+        check(
+            name,
+            &in_a_lane_branch(&body),
+            WaveSize::Wave64,
+            &ins(),
+            model,
+            Options::default(),
+        );
+    }
+    // A branch taken when some lane of the wave is lane 35 (in the branch,
+    // since its a is 1.0): the upper half decides it for the lower.
+    let mut test = Asm::new();
+    test.w(asm::vopc(op::V_CMP_EQ_U32, int(35), 0))
+        .w(asm::sop2(op::S_AND_B64, VCC, EXEC, VCC))
+        .branch(op::S_CBRANCH_VCCZ, "skip")
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)))
+        .label("skip");
+    let p = compute(
+        lanes_program(&in_a_lane_branch(&test.words())),
+        WaveSize::Wave64,
+        64,
+        0,
+    );
+    let t = ok(&p, Options::default());
+    assert!(t.source.contains("vi_share(vi_sv, vi_sg)"), "{}", t.source);
+    check(
+        "wave test in a branch",
+        &in_a_lane_branch(&test.words()),
+        WaveSize::Wave64,
+        &ins(),
+        |a, _, c, _| Some(if 0.5 < f(a) { 1 } else { c }),
+        Options::default(),
+    );
+    // v_readfirstlane_b32 s8, v2; v_mov_b32 v5, s8: the a of the first
+    // lane in the branch, which may be in either half.
+    let body = [
+        asm::vop1(op::V_READFIRSTLANE_B32, 8, v(2)),
+        asm::vop1(op::V_MOV_B32, 5, 8),
+    ];
+    check(
+        "first lane in a branch",
+        &in_a_lane_branch(&body),
+        WaveSize::Wave64,
+        &ins(),
+        |a, _, c, _| {
+            let first = floats().into_iter().find(|&x| 0.5 < f(x));
+            if 0.5 < f(a) { first } else { Some(c) }
+        },
+        Options::default(),
+    );
+}
+
 /// The bit-length loop with a scalar counter (s8) read after the loop:
 /// the wave's count, its longest lane's.
 fn loop_counter() -> Vec<u32> {

@@ -107,6 +107,11 @@ pub(super) struct Cx<'a> {
     pub addr_vars: Vec<u32>,
     /// Ops with no effect whose results only dead ops read ([`find_dead`]).
     pub dead: HashSet<OpRef>,
+    /// Branch conditions held in variables (`c<n>`, [`flow`]).
+    pub arm_vars: u32,
+    /// Exchanges that close arms around them (`vi_sv`, `vi_sg`,
+    /// [`lanes`]).
+    pub split_shares: u32,
 }
 
 /// Steps [`Cx::constant_of`] may take.
@@ -271,6 +276,8 @@ impl<'a> Cx<'a> {
             desc_data: HashSet::new(),
             addr_vars: Vec::new(),
             dead: HashSet::new(),
+            arm_vars: 0,
+            split_shares: 0,
         };
         cx.find_readers();
         bools::more_masks(&mut cx)?;
@@ -599,6 +606,13 @@ impl<'a> Cx<'a> {
             if s {
                 lines.push(format!("bool a{i} = false;"));
             }
+        }
+        for i in 0..self.arm_vars {
+            lines.push(format!("bool c{i} = false;"));
+        }
+        if self.split_shares > 0 {
+            lines.push("uint vi_sv = 0u;".into());
+            lines.push("bool vi_sg = false;".into());
         }
         lines
     }
