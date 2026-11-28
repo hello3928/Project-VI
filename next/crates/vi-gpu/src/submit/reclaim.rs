@@ -48,24 +48,24 @@ use crate::submit::MAX_COMMAND_LISTS;
 /// How many lists a set can name: the pool's ceiling.
 const LISTS: usize = MAX_COMMAND_LISTS as usize;
 
-const _: () = assert!(LISTS <= 64, "one bit per list in a u64");
+const _: () = assert!(LISTS <= 128, "one bit per list in a u128");
 
 /// A set of the pool's lists, one bit per list slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Lists(u64);
+pub struct Lists(u128);
 
 impl Lists {
     /// No list.
     pub const NONE: Self = Self(0);
     /// Every list: an item stamped with it waits for every list, the rule
     /// of an epoch shared by the whole pool.
-    pub const ALL: Self = Self(u64::MAX);
+    pub const ALL: Self = Self(u128::MAX);
 
     /// The set of list slot `slot` alone (none past the pool's ceiling).
     #[must_use]
     pub const fn of(slot: u32) -> Self {
         if (slot as usize) < LISTS {
-            Self(1 << slot)
+            Self(1_u128 << slot)
         } else {
             Self::NONE
         }
@@ -91,13 +91,13 @@ impl Lists {
 
     /// Its bits.
     #[must_use]
-    pub const fn bits(self) -> u64 {
+    pub const fn bits(self) -> u128 {
         self.0
     }
 
     /// The set of `bits`, as [`Lists::bits`] gives them.
     #[must_use]
-    pub const fn from_bits(bits: u64) -> Self {
+    pub const fn from_bits(bits: u128) -> Self {
         Self(bits)
     }
 }
@@ -311,7 +311,8 @@ mod tests {
         let a = Stamp::new(3, Lists::of(1));
         let b = Stamp::new(8, Lists::of(5));
         assert_eq!(a.merge(b), Stamp::new(8, Lists::of(1) | Lists::of(5)));
-        assert_eq!(Lists::of(64), Lists::NONE, "past the ceiling");
+        assert_eq!(Lists::of(128), Lists::NONE, "past the ceiling");
+        assert_eq!(Lists::of(100).len(), 1, "a slot past 64");
         assert_eq!((Lists::of(1) | Lists::of(5)).len(), 2);
     }
 }

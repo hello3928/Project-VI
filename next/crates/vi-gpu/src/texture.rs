@@ -76,7 +76,7 @@ pub struct HostTexture {
     refused: AtomicBool,
     /// The pool lists whose recordings used it, as bits
     /// (`crate::submit::Lists`): a released texture waits for them.
-    users: AtomicU64,
+    users: [AtomicU64; 2],
     /// The format its shader resource views read it in.
     read_format: u32,
     /// The format its unordered access views write it in.
@@ -145,7 +145,7 @@ impl HostTexture {
             hash: AtomicU64::new(0),
             checked: AtomicU64::new(0),
             refused: AtomicBool::new(false),
-            users: AtomicU64::new(0),
+            users: [AtomicU64::new(0), AtomicU64::new(0)],
             read_format: view_format,
             write_format: view_format,
             wants_twin: false,
@@ -223,13 +223,19 @@ impl HostTexture {
 
     /// A recording on one of `lists` uses it (`crate::submit::reclaim`).
     pub fn note_use(&self, lists: Lists) {
-        self.users.fetch_or(lists.bits(), Ordering::AcqRel);
+        let bits = lists.bits();
+        #[expect(clippy::cast_possible_truncation, reason = "the two halves of the set")]
+        let (low, high) = (bits as u64, (bits >> 64) as u64);
+        self.users[0].fetch_or(low, Ordering::AcqRel);
+        self.users[1].fetch_or(high, Ordering::AcqRel);
     }
 
     /// The lists whose recordings have used it.
     #[must_use]
     pub fn users(&self) -> Lists {
-        Lists::from_bits(self.users.load(Ordering::Acquire))
+        let low = u128::from(self.users[0].load(Ordering::Acquire));
+        let high = u128::from(self.users[1].load(Ordering::Acquire));
+        Lists::from_bits(low | high << 64)
     }
 
     /// The host texture.
