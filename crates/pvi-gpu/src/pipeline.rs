@@ -936,6 +936,17 @@ mod tests {
             release();
             return; // no host GPU here
         }
+        if crate::host::host_wave32() {
+            // A host that runs 64-lane programs as halves never runs the
+            // builder (`builder::opens`), so there is no run for a drop to
+            // hold back.
+            assert!(
+                held_back(p),
+                "64-lane programs as halves: the builder is held back"
+            );
+            release();
+            return;
+        }
         assert!(
             !held_back(p),
             "every builder pipeline made: the builder runs"
