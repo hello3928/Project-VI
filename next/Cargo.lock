@@ -597,7 +597,12 @@ name = "vi-gpu"
 version = "0.1.0"
 dependencies = [
  "tempfile",
+ "thiserror",
+ "tracing",
  "vi-core",
+ "vi-formats",
+ "windows",
+ "windows-sys",
 ]
 
 [[package]]
