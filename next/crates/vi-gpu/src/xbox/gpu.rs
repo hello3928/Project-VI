@@ -749,6 +749,7 @@ impl Gpu {
     /// Copies the title's bytes of `keys` into their homes, for those that
     /// are copies, before a submission that reads them.
     pub(crate) fn copy_in(&self, keys: &[ResourceKey]) {
+        let _timed = crate::timing::COPY_IN.start();
         let resources = self.resources();
         for &key in keys {
             resources.copy_in(key);

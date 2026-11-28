@@ -76,9 +76,12 @@ fn write(this: This, address: u64, value: u64, bytes: usize) {
         write_now(address, &words[..count]);
         return;
     }
+    let signal = crate::timing::BOTTOM_SIGNAL.start();
     if bytes == 8 && signal_fence(this, address, value) {
         return;
     }
+    drop(signal);
+    let _timed = crate::timing::BOTTOM_WRITE.start();
     if !write_on_gpu(this, address, &words[..count]) {
         write_now(address, &words[..count]);
     }

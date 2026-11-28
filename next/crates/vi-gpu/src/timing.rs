@@ -39,6 +39,12 @@ pub(crate) static STAGING: Span = Span::new("staging_alloc");
 pub(crate) static UPLOAD_GPU: Span = Span::new("upload_gpu");
 /// The extent of the mapping title memory lies in, asked of the system.
 pub(crate) static SECTION_QUERY: Span = Span::new("section_query");
+/// Copied buffers' bytes copied in before a submission.
+pub(crate) static COPY_IN: Span = Span::new("copy_in");
+/// A bottom-of-pipe write that is a fence's value.
+pub(crate) static BOTTOM_SIGNAL: Span = Span::new("bottom_signal");
+/// A bottom-of-pipe write recorded on the GPU or made by the CPU.
+pub(crate) static BOTTOM_WRITE: Span = Span::new("bottom_write");
 /// A host texture made for a title texture.
 pub(crate) static TEXTURE_MAKE: Span = Span::new("tex_make");
 /// The GPU's time on our lists, from timestamps (`crate::submit`).
@@ -76,6 +82,9 @@ pub fn report() {
             &UPLOAD_GPU,
             &TEXTURE_MAKE,
             &SECTION_QUERY,
+            &COPY_IN,
+            &BOTTOM_SIGNAL,
+            &BOTTOM_WRITE,
             &GPU_BUSY,
         ],
         frames.frames,
