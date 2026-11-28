@@ -1013,6 +1013,47 @@ fn a_scalar_left_by_a_divergent_loop_is_the_waves_last_iteration() {
     );
 }
 
+/// In the lanes with `3 < (a & 7)`, a loop of four iterations whose
+/// counter (s8) starts at 0 and is compared with 0 (`s_cmp_eq_u32`, a
+/// mask test's form on a 32-lane wave): v5 is the sum of the counts past
+/// the first, 6; the other lanes keep 0.
+fn counter_tested_with_zero() -> Vec<u32> {
+    const V_CMP_LT_U32: u32 = 0xc1;
+    const V_ADD_NC_U32: u32 = 0x25;
+    let mut a = Asm::new();
+    a.w(asm::vop2(0x1b, 2, int(7), 2))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(0)))
+        .w(asm::sop1(op::S_MOV_B32, 6, EXEC))
+        .w(asm::vopc(V_CMP_LT_U32, int(3), 2))
+        .w(asm::sop2(0x0e, EXEC, EXEC, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::sop1(op::S_MOV_B32, 8, int(0)))
+        .label("loop")
+        .w(asm::sopc(op::S_CMP_EQ_U32, 8, int(0)))
+        .branch(op::S_CBRANCH_SCC1, "skip")
+        .w(asm::vop2(V_ADD_NC_U32, 5, 8, 5))
+        .label("skip")
+        .w(asm::sop2(op::S_ADD_U32, 8, 8, int(1)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(4)))
+        .branch(op::S_CBRANCH_SCC1, "loop")
+        .label("end")
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 6));
+    a.words()
+}
+
+#[test]
+fn a_loop_counter_compared_with_zero_matches_the_console_on_the_gpu() {
+    let model: Model = |a, _, _, _| Some(if a & 7 > 3 { 6 } else { 0 });
+    check(
+        "counter tested with zero, wave32",
+        &counter_tested_with_zero(),
+        WaveSize::Wave32,
+        &[ints(111), ints(112), ints(113)],
+        model,
+        Options::default(),
+    );
+}
+
 /// The low dword of the ballot of `a < b` over the 32 lanes from `first`.
 fn less_ballot(first: usize) -> u32 {
     let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());

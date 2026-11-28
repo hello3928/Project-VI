@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 
 use super::StructureError;
-use super::analysis::{Analysis, Hypothesis, Key, MaskVal};
+use super::analysis::{Analysis, Forced, Hypothesis, Key, MaskVal};
 use super::bools::{Atom, Bool};
 use crate::cfg::BlockId;
 use crate::ir::{Def, Op, OpRef, Reg, RegFile, ValueId};
@@ -460,12 +460,26 @@ impl Analysis<'_> {
     }
 
     fn phi_step(&mut self, j: BlockId, key: Key) -> Result<Step, StructureError> {
-        if self.forced.contains(&key.0) {
-            let bits = self.b.atom(Atom::LoopPhi(key.0))?;
-            return Ok(Step::Done(MaskVal {
-                bits,
-                derived: true,
-            }));
+        match self.forced.get(&key.0) {
+            Some(Forced::Mask) => {
+                let bits = self.b.atom(Atom::LoopPhi(key.0))?;
+                return Ok(Step::Done(MaskVal {
+                    bits,
+                    derived: true,
+                }));
+            }
+            Some(Forced::Data) => {
+                let v = self.opaque(key.0)?;
+                self.hypotheses.push(Hypothesis {
+                    block: j,
+                    key,
+                    bits: v.bits,
+                    derived: false,
+                    data: true,
+                });
+                return Ok(Step::Done(v));
+            }
+            None => {}
         }
         let preds = self
             .ir
@@ -495,17 +509,17 @@ impl Analysis<'_> {
             .filter_map(|&(p, k)| self.memo.get(&k).map(|&v| (p, v)))
             .collect();
         let bits = self.join(j, key, &vals, header)?;
+        let derived = vals.iter().any(|v| v.1.derived);
         if header {
             self.hypotheses.push(Hypothesis {
                 block: j,
                 key,
                 bits,
+                derived,
+                data: false,
             });
         }
-        Ok(Step::Done(MaskVal {
-            bits,
-            derived: vals.iter().any(|v| v.1.derived),
-        }))
+        Ok(Step::Done(MaskVal { bits, derived }))
     }
 
     /// A mask joined at `j` from its forward edges: in a lane that arrives,

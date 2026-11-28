@@ -294,6 +294,35 @@ fn a_uniform_loop_may_hand_its_counter_on() {
     assert_eq!(kind(&s, 1), BranchKind::Uniform);
 }
 
+#[test]
+fn a_wave32_loop_counter_from_zero_compared_with_zero_is_data() {
+    // `s_mov_b32 s4, 0` is a mask of no lanes and `s_cmp_eq_u32 s4, 0`
+    // a mask test on a 32-lane wave, but the counter coming back is no
+    // mask: the header's s4 is data, and its test is uniform.
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 4, int(0)))
+        .label("loop")
+        .w(asm::sopc(op::S_CMP_EQ_U32, 4, int(0)))
+        .branch(op::S_CBRANCH_SCC1, "skip")
+        .w(asm::vop2(0x25, 5, 4, 5))
+        .label("skip")
+        .w(asm::sop2(op::S_ADD_U32, 4, 4, int(1)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 4, int(4)))
+        .branch(op::S_CBRANCH_SCC1, "loop")
+        .w(asm::vop1(op::V_MOV_B32, 0, 5))
+        .end();
+    let (ir, s) = ok(&a, WaveSize::Wave32);
+    let counter = phi_of(&ir, 1, crate::ir::Reg::sgpr(4).expect("s4"));
+    assert!(s.masks().iter().all(|m| m.0 != counter && m.1 != counter));
+    assert_eq!(kind(&s, 1), BranchKind::Uniform);
+    assert!(
+        !s.bools()
+            .atoms()
+            .iter()
+            .any(|x| matches!(x, Atom::LoopPhi(_)))
+    );
+}
+
 /// A counter in a loop lanes leave at different iterations; after it,
 /// `restore` puts EXEC back, then a vector op reads the counter.
 fn counting_loop(restore: bool) -> Asm {

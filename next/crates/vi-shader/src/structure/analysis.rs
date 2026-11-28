@@ -28,11 +28,27 @@ pub(super) struct MaskVal {
 }
 
 /// A mask merged at a loop header, taken to be `bits` (what enters the
-/// loop) until the back edges are checked.
+/// loop) until the back edges are checked; `derived` as the
+/// [`MaskVal`]'s. A header value forced to be data has one too, with
+/// `data` set: its back edges are checked only for a derived mask.
 pub(super) struct Hypothesis {
     pub block: BlockId,
     pub key: Key,
     pub bits: Bool,
+    pub derived: bool,
+    pub data: bool,
+}
+
+/// What a loop header's value is taken to be once its back edges showed
+/// that it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Forced {
+    /// A lane mask of its own ([`Atom::LoopPhi`]): a mask entering the
+    /// loop or coming back on a back edge is derived.
+    Mask,
+    /// Data: neither what enters the loop nor what comes back is a
+    /// derived mask (a loop counter that starts at 0).
+    Data,
 }
 
 pub(super) struct Analysis<'a> {
@@ -42,8 +58,9 @@ pub(super) struct Analysis<'a> {
     pub wave64: bool,
     pub b: Bools,
     pub memo: HashMap<Key, MaskVal>,
-    /// Loop masks (low dwords) known to change: atoms of their own.
-    pub forced: HashSet<ValueId>,
+    /// Loop header values (low dwords) known to change: masks with atoms
+    /// of their own, or data.
+    pub forced: HashMap<ValueId, Forced>,
     pub hypotheses: Vec<Hypothesis>,
     /// Reverse post-order index per block; `usize::MAX` if unreachable.
     pub order: Vec<usize>,
@@ -67,7 +84,7 @@ pub(super) fn block_id(i: usize) -> BlockId {
 pub(super) fn run(program: &Program, cfg: &Cfg, ir: &Ir) -> Result<Structured, StructureError> {
     check_reducible(cfg)?;
     let kills = discard::find(program, ir);
-    let mut forced = HashSet::new();
+    let mut forced = HashMap::new();
     // Each round starts again from the program, but keeps the diagrams
     // and their caches: a node is the same function in every round, so
     // what a round recomputes is mostly found in the caches.
@@ -80,7 +97,12 @@ pub(super) fn run(program: &Program, cfg: &Cfg, ir: &Ir) -> Result<Structured, S
         if changed.is_empty() {
             return a.finish(round);
         }
-        forced.extend(changed);
+        // A value forced to be data may become a mask later, never back.
+        for (v, f) in changed {
+            if forced.get(&v) != Some(&Forced::Mask) {
+                forced.insert(v, f);
+            }
+        }
         bools = a.b;
     }
     Err(StructureError::NoConvergence)
@@ -109,7 +131,7 @@ impl<'a> Analysis<'a> {
         program: &'a Program,
         cfg: &'a Cfg,
         ir: &'a Ir,
-        forced: HashSet<ValueId>,
+        forced: HashMap<ValueId, Forced>,
         b: Bools,
     ) -> Self {
         let n = cfg.blocks().len();
@@ -338,14 +360,15 @@ impl<'a> Analysis<'a> {
 
     /// Checks each loop-mask hypothesis on its back edges; returns the
     /// masks (low dwords) that change.
-    fn verify(&mut self) -> Result<Vec<ValueId>, StructureError> {
+    fn verify(&mut self) -> Result<Vec<(ValueId, Forced)>, StructureError> {
         let mut changed = Vec::new();
         let mut i = 0;
         // Checking a back edge can evaluate masks at other headers, which
         // add hypotheses; each key is evaluated once, so the list is
         // bounded by the number of phis.
         while i < self.hypotheses.len() {
-            let Hypothesis { block, key, bits } = self.hypotheses[i];
+            let h = &self.hypotheses[i];
+            let (block, key, bits, derived, data) = (h.block, h.key, h.bits, h.derived, h.data);
             i += 1;
             let preds = self
                 .ir
@@ -358,11 +381,19 @@ impl<'a> Analysis<'a> {
                     continue;
                 }
                 let arg = self.phi_arg_key(block, key, k)?;
-                let value = self.mask(arg)?.bits;
+                let value = self.mask(arg)?;
+                if data {
+                    if value.derived {
+                        changed.push((key.0, Forced::Mask));
+                        break;
+                    }
+                    continue;
+                }
                 let cond = self.edge(p, block)?;
-                let same = self.b.iff(value, bits)?;
+                let same = self.b.iff(value.bits, bits)?;
                 if !self.b.implies(cond, same)? {
-                    changed.push(key.0);
+                    let mask = derived || value.derived;
+                    changed.push((key.0, if mask { Forced::Mask } else { Forced::Data }));
                     break;
                 }
             }
