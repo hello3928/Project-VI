@@ -52,7 +52,9 @@ pub mod xbox;
 
 pub use breadcrumbs::{CommandKind, ListProgress, Marker, ShaderHashes};
 pub use debug_layer::{DebugCounts, DebugOptions};
-pub use device::{AdapterChoice, Caps, HostDevice, PORTABLE_VIEW_DESCRIPTORS};
+pub use device::{
+    AdapterChoice, Caps, DXGI_FORMATS, HostDevice, PORTABLE_VIEW_DESCRIPTORS, TextureFormats,
+};
 pub use error::{GpuError, Result};
 pub use hlsl_translator::HlslTranslator;
 pub use submit::{CommandPool, DeviceLostReport, Queue, Recording, Ticket};
