@@ -103,6 +103,8 @@ extern "system" fn end(this: This, heap: This, kind: u32, index: u32) {
             drop_query("end");
             return;
         };
+        // SAFETY: checked live by `host_heap`.
+        unsafe { query::body(heap) }.note_ended(index);
         with_recording(this, |recording, _| {
             // SAFETY: as in `begin`.
             unsafe {
@@ -146,21 +148,64 @@ extern "system" fn resolve(
             drop_query("resolve");
             return;
         };
+        // SAFETY: checked live by `host_heap`.
+        let ended = unsafe { query::body(heap) };
+        let runs = ended_runs(first, count, |index| ended.was_ended(index));
         with_recording(this, |recording, _| {
-            // SAFETY: results of queries inside the heap, into a live buffer
-            // they fit in, at 8 bytes, on an open list.
-            unsafe {
-                recording.list().ResolveQueryData(
-                    &host,
-                    D3D12_QUERY_TYPE(kind.cast_signed()),
-                    first,
-                    count,
-                    home.resource(),
-                    home.offset() + offset,
-                );
+            for (start, run) in runs.into_iter().flatten() {
+                let at = home.offset() + offset + result_bytes(kind) * u64::from(start - first);
+                // SAFETY: results of queries inside the heap, each ended,
+                // into a live buffer they fit in, at 8 bytes, on an open
+                // list.
+                unsafe {
+                    recording.list().ResolveQueryData(
+                        &host,
+                        D3D12_QUERY_TYPE(kind.cast_signed()),
+                        start,
+                        run,
+                        home.resource(),
+                        at,
+                    );
+                }
             }
         });
     });
+}
+
+/// The most runs one resolve is split into; queries past them are not
+/// resolved.
+const MAX_RUNS: usize = 16;
+
+/// The runs `(first, count)` of queries in `first..first + count` that
+/// were ever `ended`, in order, at most [`MAX_RUNS`]: D3D12 refuses to
+/// resolve a query never ended. The results of the others stay as the
+/// title's memory holds them.
+pub(crate) fn ended_runs(
+    first: u32,
+    count: u32,
+    ended: impl Fn(u32) -> bool,
+) -> [Option<(u32, u32)>; MAX_RUNS] {
+    let mut runs = [None; MAX_RUNS];
+    let mut n = 0;
+    let mut open: Option<(u32, u32)> = None;
+    for index in first..first.saturating_add(count) {
+        match (ended(index), open) {
+            (true, Some((start, len))) => open = Some((start, len + 1)),
+            (true, None) => open = Some((index, 1)),
+            (false, Some(run)) => {
+                if n < MAX_RUNS {
+                    runs[n] = Some(run);
+                    n += 1;
+                }
+                open = None;
+            }
+            (false, None) => {}
+        }
+    }
+    if let Some(run) = open.filter(|_| n < MAX_RUNS) {
+        runs[n] = Some(run);
+    }
+    runs
 }
 
 /// Fills `table` with the list methods of this module.
@@ -180,6 +225,19 @@ mod tests {
         assert!(holds(TIMESTAMP_HEAP, TIMESTAMP) && !holds(TIMESTAMP_HEAP, OCCLUSION));
         assert!(holds(STATISTICS_HEAP, STATISTICS) && !holds(OCCLUSION_HEAP, STATISTICS));
         assert_eq!((result_bytes(TIMESTAMP), result_bytes(STATISTICS)), (8, 88));
+    }
+
+    #[test]
+    fn only_queries_ever_ended_are_resolved_in_runs() {
+        let ended = |i: u32| matches!(i, 2..=4 | 7 | 9);
+        let runs = ended_runs(0, 10, ended);
+        assert_eq!(
+            &runs[..4],
+            &[Some((2, 3)), Some((7, 1)), Some((9, 1)), None]
+        );
+        assert_eq!(ended_runs(5, 2, ended)[0], None, "none ended");
+        let every = ended_runs(0, 1000, |i| i % 2 == 0);
+        assert!(every.iter().all(Option::is_some), "at most the ceiling");
     }
 
     #[test]
