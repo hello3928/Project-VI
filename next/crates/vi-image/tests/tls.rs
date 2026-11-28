@@ -105,3 +105,30 @@ fn two_images_have_separate_slots() {
     assert_eq!(function1(&b, text(F_TLS_ADD))(0), TLS_VALUES[1]);
     drop((ta, tb));
 }
+
+#[test]
+fn a_thread_that_ends_without_detaching_leaves_its_block_to_the_image() {
+    let image = bound(base_for(5));
+    assert_eq!(image.tls_threads(), 0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // SAFETY: as above.
+            let guard = unsafe { image.attach_thread(TlsAttach::Thread) }.unwrap();
+            assert_eq!(image.tls_threads(), 1);
+            // A thread that ends in `ExitThread` never drops its guard.
+            #[expect(
+                clippy::mem_forget,
+                reason = "stands for a thread ending in ExitThread"
+            )]
+            std::mem::forget(guard);
+        });
+    });
+    assert_eq!(image.tls_threads(), 1, "the image still holds the block");
+    // SAFETY: as above.
+    let main = unsafe { image.attach_thread(TlsAttach::Process) }.unwrap();
+    assert_eq!(image.tls_threads(), 2);
+    drop(main);
+    assert_eq!(image.tls_threads(), 1);
+    // Dropping the image frees the ended thread's block with it.
+    drop(image);
+}

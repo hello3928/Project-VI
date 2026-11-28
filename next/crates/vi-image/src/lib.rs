@@ -33,8 +33,8 @@ mod tls;
 pub use bind::{BindReport, Provider, Resolution, Resolver};
 pub use crash::{CrashReporter, MAX_MODULES, MAX_REPORTS};
 pub use error::{ImageError, PeError};
-pub use map::{ExportAddress, MAX_IMAGE_SIZE, MappedImage};
+pub use map::{DllReason, ExportAddress, MAX_IMAGE_SIZE, MappedImage};
 pub use stubs::{
     MAX_UNRESOLVED, UnresolvedHandler, UnresolvedImport, report_and_abort, report_and_return_zero,
 };
-pub use tls::{ThreadTls, TlsAttach, TlsReport};
+pub use tls::{MAX_TLS_THREADS, ThreadTls, TlsAttach, TlsReport};

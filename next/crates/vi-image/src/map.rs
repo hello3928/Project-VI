@@ -300,6 +300,67 @@ impl MappedImage {
             None => Ok(ThreadTls::none(attach)),
         }
     }
+
+    /// Threads that hold a block of the image's static TLS now, including
+    /// any that ended without detaching; 0 for an image without static TLS.
+    #[must_use]
+    pub fn tls_threads(&self) -> usize {
+        self.tls.as_ref().map_or(0, StaticTls::blocks)
+    }
+
+    /// Calls the DLL's entry point (`DllMain`) with `reason`, as the
+    /// loader does; `reserved` is its third argument (non-zero for a
+    /// process that is ending). `None` for an executable or a DLL without
+    /// an entry point, else whether it returned `TRUE`.
+    ///
+    /// # Safety
+    /// Runs title code: the image's imports are bound, the DLLs it depends
+    /// on are initialised, and the calling thread is attached to the
+    /// static TLS of every image ([`Self::attach_thread`]).
+    pub unsafe fn call_dll_main(&self, reason: DllReason, reserved: usize) -> Option<bool> {
+        type DllMain = unsafe extern "system" fn(usize, u32, usize) -> i32;
+        if !self.info.is_dll() {
+            return None;
+        }
+        let entry = self.entry_point()?;
+        // SAFETY: the entry point of a mapped DLL has the `DllMain` signature.
+        let main = unsafe { std::mem::transmute::<usize, DllMain>(entry) };
+        // SAFETY: forwarded from the caller; arguments as the loader passes them.
+        Some(unsafe { main(self.base(), reason as u32, reserved) } != 0)
+    }
+
+    /// Calls the executable's entry point on the calling thread, as the OS
+    /// starts a process, and returns what it returns. `None` for a DLL or
+    /// an image without an entry point.
+    ///
+    /// # Safety
+    /// As [`Self::call_dll_main`]: the title starts running.
+    pub unsafe fn call_entry_point(&self) -> Option<u32> {
+        type Entry = unsafe extern "system" fn(usize) -> u32;
+        if self.info.is_dll() {
+            return None;
+        }
+        let entry = self.entry_point()?;
+        // SAFETY: an executable's entry point takes one pointer-sized
+        // argument (the PEB, which C runtimes ignore) and returns the exit code.
+        let main = unsafe { std::mem::transmute::<usize, Entry>(entry) };
+        // SAFETY: forwarded from the caller.
+        Some(unsafe { main(0) })
+    }
+}
+
+/// Why a DLL's entry point is called (`fdwReason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DllReason {
+    /// `DLL_PROCESS_DETACH`.
+    ProcessDetach = 0,
+    /// `DLL_PROCESS_ATTACH`.
+    ProcessAttach = 1,
+    /// `DLL_THREAD_ATTACH`.
+    ThreadAttach = 2,
+    /// `DLL_THREAD_DETACH`.
+    ThreadDetach = 3,
 }
 
 fn check_mappable(info: &ImageInfo) -> Result<(), ImageError> {
