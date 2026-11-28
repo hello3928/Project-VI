@@ -9,8 +9,8 @@
 
 use super::gpu_host::{TITLE_BASE, TITLE_BYTES, host};
 use super::tests::{
-    DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, compile, compute, ds, lanes_program, ok,
-    shared_tail_body, vop1_dpp,
+    DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, S_LOAD_DWORD, compile, compute, ds,
+    lanes_program, ok, shared_tail_body, vop1_dpp,
 };
 use super::{HostWave, Options, Signatures, translate};
 use crate::asm::{self, Asm, EXEC, LITERAL, VCC, int, op, v};
@@ -887,6 +887,106 @@ fn a_shared_block_reached_by_two_early_exits_matches_the_console_on_the_gpu() {
             Options::default(),
         );
     }
+}
+
+/// `s_wqm_b32` of a value: each nibble with a bit set becomes `0xF`.
+fn wqm32(x: u32) -> u32 {
+    (0..8)
+        .filter(|i| (x >> (4 * i)) & 0xF != 0)
+        .map(|i| 0xF << (4 * i))
+        .sum()
+}
+
+/// `s_quadmask_b32` of a value: bit `i` for each nibble `i` with a bit set.
+fn quadmask32(x: u32) -> u32 {
+    (0..8)
+        .filter(|i| (x >> (4 * i)) & 0xF != 0)
+        .map(|i| 1 << i)
+        .sum()
+}
+
+#[test]
+fn quads_of_a_scalar_value_match_the_console_on_the_gpu() {
+    // s_load_dwordx2 s[8:9] (title bytes 1024); s_wqm_b64 s[10:11],
+    // s_quadmask_b64 s[12:13], s_wqm_b32 s14 of s8, s_quadmask_b32 s15
+    // of s9; v5 = one of them.
+    let ins = [ints(101), ints(102), ints(103)];
+    let words = [0x0010_8001_u32, 0x8000_0F00];
+    let models: [(u32, Model); 6] = [
+        (10, |_, _, _, _| Some(wqm32(0x0010_8001))),
+        (11, |_, _, _, _| Some(wqm32(0x8000_0F00))),
+        (12, |_, _, _, _| {
+            Some(quadmask32(0x0010_8001) | quadmask32(0x8000_0F00) << 8)
+        }),
+        (13, |_, _, _, _| Some(0)),
+        (14, |_, _, _, _| Some(wqm32(0x0010_8001))),
+        (15, |_, _, _, _| Some(quadmask32(0x8000_0F00))),
+    ];
+    for (reg, model) in models {
+        let mut a = Asm::new();
+        a.i(&asm::smem(S_LOAD_DWORD + 1, 8, 0, 1024))
+            .w(asm::sopp(op::S_WAITCNT, 0))
+            .w(asm::sop1(op::S_WQM_B64, 10, 8))
+            .w(asm::sop1(0x2d, 12, 8))
+            .w(asm::sop1(0x09, 14, 8))
+            .w(asm::sop1(0x2c, 15, 9))
+            .w(asm::vop1(op::V_MOV_B32, 5, reg));
+        check_with(
+            &format!("quads of a value, s{reg}"),
+            &a.words(),
+            WaveSize::Wave64,
+            (&ins, &[(256, words[0]), (257, words[1])]),
+            model,
+            Options::default(),
+        );
+    }
+}
+
+/// Whether some lane of lane `i`'s quad has `a < b`.
+fn quad_less(i: usize) -> bool {
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    (i & !3..(i & !3) + 4).any(|l| f(fa[l]) < f(fb[l]))
+}
+
+#[test]
+fn whole_quads_of_a_lane_mask_match_the_console_on_the_gpu() {
+    // vcc = a < b; EXEC = s_wqm(vcc); v5 = 1; EXEC restored: v5 is 1 in
+    // every lane whose quad has a lane with a < b, else c.
+    let ins = [floats(), floats().into_iter().rev().collect(), ints(111)];
+    let model: Model = |_, _, c, i| Some(if quad_less(i) { 1 } else { c });
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::sop1(op::S_MOV_B32, 6, EXEC))
+        .w(asm::sop1(0x09, 10, VCC))
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 10))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)))
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 6));
+    let words = a.words();
+    check(
+        "wqm of a mask, wave32",
+        &words,
+        WaveSize::Wave32,
+        &ins,
+        model,
+        Options::default(),
+    );
+    // A split wave: every quad lies in one host wave.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::sop1(op::S_MOV_B64, 6, EXEC))
+        .w(asm::sop1(op::S_WQM_B64, 10, VCC))
+        .w(asm::sop1(op::S_MOV_B64, EXEC, 10))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)))
+        .w(asm::sop1(op::S_MOV_B64, EXEC, 6));
+    let words = a.words();
+    check(
+        "wqm of a mask, split wave64",
+        &words,
+        WaveSize::Wave64,
+        &ins,
+        model,
+        Options::default(),
+    );
 }
 
 #[test]

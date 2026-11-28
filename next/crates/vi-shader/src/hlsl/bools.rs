@@ -25,13 +25,18 @@ pub(super) fn plan_atoms(cx: &mut Cx<'_>) {
     cx.atom_index = atoms.iter().enumerate().map(|(i, a)| (*a, i)).collect();
     cx.stored = atoms
         .iter()
-        .map(|a| {
-            matches!(
-                a,
-                Atom::Lane(_) | Atom::UniformLane(_) | Atom::WaveAny(_) | Atom::LoopPhi(_)
-            )
+        .map(|a| match a {
+            Atom::Lane(_) | Atom::UniformLane(_) | Atom::WaveAny(_) | Atom::LoopPhi(_) => true,
+            Atom::Helper(v) => !live_helpers(cx, *v),
+            _ => false,
         })
         .collect();
+}
+
+/// The atom of `s_wqm`'s quads, kept as a `bool` assigned at the op,
+/// whose result's low dword is `lo`.
+pub(super) fn helper_atom(cx: &Cx<'_>, lo: ValueId) -> Option<usize> {
+    index_of(cx, Atom::Helper(lo)).filter(|&i| cx.stored.get(i) == Some(&true))
 }
 
 /// Scalar mask operations the structuring stage left unevaluated, of
@@ -317,21 +322,25 @@ fn atom_expr(cx: &mut Cx<'_>, i: usize) -> Result<String, Refusal> {
     }
 }
 
-/// `s_wqm` of the live mask on entry: the host's helper lanes.
-fn helper(cx: &Cx<'_>, v: ValueId) -> Result<String, Refusal> {
+/// Whether the `s_wqm` whose result is `v` is a pixel program's of the
+/// live mask on entry: its helpers are the host's helper lanes.
+fn live_helpers(cx: &Cx<'_>, v: ValueId) -> bool {
     let ir = cx.p.ir;
     let source = match ir.value(v).map(|i| i.def) {
         Some(Def::Op(at)) => ir.op(at).and_then(|op| ir.read(op, Reg::EXEC_LO)),
         _ => None,
     };
     let from_entry = source.is_some_and(|s| ir.value(s).is_some_and(|i| i.def == Def::Entry));
-    if cx.stage == Stage::Pixel && from_entry {
+    cx.stage == Stage::Pixel && from_entry
+}
+
+/// `s_wqm` of the live mask on entry: the host's helper lanes. Any other
+/// `s_wqm` is a `bool` assigned at the op ([`helper_atom`]).
+fn helper(cx: &Cx<'_>, v: ValueId) -> Result<String, Refusal> {
+    if live_helpers(cx, v) {
         Ok("IsHelperLane()".into())
     } else {
-        Err(Refusal::Form {
-            op: "s_wqm",
-            what: "of a mask other than the live lanes on entry",
-        })
+        Err(Refusal::Inconsistent("a stored atom without a variable"))
     }
 }
 

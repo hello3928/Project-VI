@@ -51,6 +51,18 @@ uint vi_clz64(uint64_t x) {
   return hi != 0u ? 31u - firstbithigh(hi) : (lo != 0u ? 63u - firstbithigh(lo) : 0xFFFFFFFFu);
 }
 int vi_i24(uint x) { return asint(x << 8) >> 8; }
+uint vi_wqm32(uint x) { uint t = x | (x >> 1); t |= t >> 2; return (t & 0x11111111u) * 15u; }
+uint vi_quadmask32(uint x) {
+  uint t = x | (x >> 1); t |= t >> 2; t &= 0x11111111u;
+  uint r = 0u;
+  [unroll] for (uint i = 0u; i < 8u; i++) r |= ((t >> (4u * i)) & 1u) << i;
+  return r;
+}
+bool vi_quad_any(bool b) {
+  uint4 m = WaveActiveBallot(b);
+  uint l = WaveGetLaneIndex();
+  return ((m[l >> 5] >> (l & 28u)) & 15u) != 0u;
+}
 uint vi_perm(uint a, uint b, uint sel) {
   uint64_t c = ((uint64_t)a << 32) | b;
   uint r = 0u;

@@ -790,6 +790,32 @@ fn a_wave_wide_block_two_arms_reach_is_written_once_under_a_flag() {
 }
 
 #[test]
+fn s_wqm_of_a_mask_where_lanes_of_the_wave_are_elsewhere_is_refused() {
+    // Inside a lane branch, EXEC = s_wqm(vcc) turns on lanes of the quads
+    // that are elsewhere on the host.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_GT_F32, v(2), 4))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B32, 6, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::sop1(op::S_MOV_B32, 7, EXEC))
+        .w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::sop1(0x09, EXEC, VCC))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)))
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 7))
+        .label("end")
+        .w(asm::sop2(op::S_OR_B32, EXEC, EXEC, 6));
+    let p = compute(lanes_program(&a.words()), WaveSize::Wave32, 64, 0);
+    let r = translate(&p, Signatures::default(), &Options::default());
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::Form {
+            op: "s_wqm_b32",
+            what: "where lanes of the wave are elsewhere"
+        })
+    );
+}
+
+#[test]
 fn an_unset_vgpr_that_lanes_only_keep_reads_as_zero() {
     // v_cmpx_eq_u32 0, v2; v_mov_b32 v9, v2; v_mov_b32 v5, v9: the lanes
     // outside EXEC keep v9's entry value, which nothing then reads.

@@ -512,11 +512,6 @@ impl<'a> Cx<'a> {
         !self.readers_of(v).is_empty()
     }
 
-    /// Whether `op` at `at` is a lane op of kind `k`.
-    pub fn lane_op(&self, at: OpRef, k: LaneOpKind) -> bool {
-        self.lane_ops.get(&at).is_some_and(|v| v.contains(&k))
-    }
-
     /// The reach of the block being lowered.
     pub fn reach(&self) -> Bool {
         self.p

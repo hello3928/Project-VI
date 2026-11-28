@@ -143,6 +143,10 @@ const OPS32: &[(&str, &str, Scc)] = &[
         Scc::None,
     ),
     ("s_not_b32", "~{a}", Scc::NonZero),
+    // Quads of a value held as data: bit arithmetic, the same in every
+    // lane (a derived mask's result has no data form; `mask_op`).
+    ("s_wqm_b32", "vi_wqm32({a})", Scc::NonZero),
+    ("s_quadmask_b32", "vi_quadmask32({a})", Scc::NonZero),
     ("s_brev_b32", "reversebits({a})", Scc::None),
     ("s_bcnt0_i32_b32", "32u - countbits({a})", Scc::NonZero),
     ("s_bcnt1_i32_b32", "countbits({a})", Scc::NonZero),
@@ -188,6 +192,16 @@ const OPS64: &[(&str, &str, Scc)] = &[
     ("s_nor_b64", "~({A} | {B})", Scc::NonZero),
     ("s_xnor_b64", "~({A} ^ {B})", Scc::NonZero),
     ("s_not_b64", "~{A}", Scc::NonZero),
+    (
+        "s_wqm_b64",
+        "((uint64_t)vi_wqm32((uint)({A} >> 32)) << 32) | vi_wqm32((uint){A})",
+        Scc::NonZero,
+    ),
+    (
+        "s_quadmask_b64",
+        "(uint64_t)(vi_quadmask32((uint){A}) | (vi_quadmask32((uint)({A} >> 32)) << 8))",
+        Scc::NonZero,
+    ),
     ("s_lshl_b64", "{A} << ({b} & 63u)", Scc::NonZero),
     ("s_lshr_b64", "{A} >> ({b} & 63u)", Scc::NonZero),
     (
@@ -302,9 +316,6 @@ pub(super) fn lower(
     }
     if name == "s_getpc_b64" {
         return getpc(cx, op, inst);
-    }
-    if cx.lane_op(at, LaneOpKind::Quad) || name.starts_with("s_quadmask") {
-        return Err(Refusal::Opcode(name));
     }
     let (dst, src) = fields(inst)?;
     let s = sources(cx, op, inst, src)?;
@@ -485,8 +496,36 @@ fn getpc(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<OpOut, Refusal>
     Ok(out)
 }
 
+/// The `s_wqm` quads of the masks `op` writes, assigned to their atoms
+/// ([`crate::structure::Atom::Helper`]): whether a lane's quad holds a
+/// lane of the source mask.
+fn wqm_quads(cx: &mut Cx<'_>, op: &Op, out: &mut OpOut) -> Result<(), Refusal> {
+    let writes = cx.p.ir.writes(op);
+    let Some(i) = writes
+        .iter()
+        .find_map(|w| super::bools::helper_atom(cx, w.value))
+    else {
+        return Ok(());
+    };
+    let inst = cx.inst(op)?;
+    let (_, [src, _]) = fields(inst)?;
+    let source = src
+        .and_then(|o| super::emit::op_reg(o, 0))
+        .and_then(|r| cx.p.ir.read(op, r))
+        .ok_or(Refusal::Inconsistent("s_wqm without a source"))?;
+    let Some(&(_, _, bits)) = cx.masks.get(&source) else {
+        return Err(Refusal::Form {
+            op: cx.cur_name(),
+            what: "of a mask held as data",
+        });
+    };
+    let quads = super::lanes::quad_any(cx, bits)?;
+    out.pure.push(format!("a{i} = {quads};"));
+    Ok(())
+}
+
 /// A mask operation on derived masks: no data, only a wave test of its
-/// result where SCC is read.
+/// result where SCC is read, and the quads of an `s_wqm`.
 fn mask_op(cx: &mut Cx<'_>, at: OpRef, op: &Op) -> Result<Option<OpOut>, Refusal> {
     let writes = cx.p.ir.writes(op);
     let mask_writes: Vec<_> = writes
@@ -498,6 +537,7 @@ fn mask_op(cx: &mut Cx<'_>, at: OpRef, op: &Op) -> Result<Option<OpOut>, Refusal
         return Ok(None);
     }
     let mut out = OpOut::default();
+    wqm_quads(cx, op, &mut out)?;
     for w in writes {
         if w.reg == Reg::SCC || cx.is_mask(w.value) || !cx.is_read(w.value) {
             continue;
