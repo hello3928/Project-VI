@@ -11,6 +11,9 @@ publish.workspace = true
 vi-core.workspace = true
 vi-formats.workspace = true
 vi-hle.workspace = true
+# Tiled memory's page mappings are made in console memory itself
+# (`xbox::page_mapping`), and its errors and limits are its own.
+vi-memory.workspace = true
 # The shader binding contract's types, and the translator installed by
 # runners (`vi_shader::hlsl`, `vi_shader::dxc`).
 vi-shader.workspace = true

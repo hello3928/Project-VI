@@ -640,6 +640,7 @@ dependencies = [
  "vi-core",
  "vi-formats",
  "vi-hle",
+ "vi-memory",
  "vi-shader",
  "windows",
  "windows-sys",

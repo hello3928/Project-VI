@@ -358,6 +358,7 @@ static FUNCTIONS: Table = {
     f[17] = wait as *const (); // 0x88
     f[18] = timestamp_frequency as *const (); // 0x90
     f[28] = get_desc as *const (); // 0xe0
+    f[31] = crate::xbox::page_mapping::copy_page_mappings as *const (); // 0xf8
     f[32] = present::present as *const (); // 0x100
     f[34] = signal_x as *const (); // 0x110
     f[35] = execute_x as *const (); // 0x118
