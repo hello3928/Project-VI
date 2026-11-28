@@ -26,6 +26,11 @@
 //!   a view shows it, and no longer; releasing a reservation unmaps every
 //!   view in it. Dropping [`ConsoleMemory`] releases everything.
 //!
+//! - **Gaps.** A view cannot be cut or replaced in place, so changing
+//!   mappings briefly leaves addresses empty that stay mapped for the
+//!   title; a fault handler, registered while console memory exists,
+//!   waits those moments out for the title's other threads (`gaps`).
+//!
 //! Every table has a ceiling ([`MAX_SECTIONS`], [`MAX_RESERVATIONS`],
 //! [`Limits::physical_pages`], the title space's region ceiling), is
 //! allocated once and refuses past it; [`ConsoleMemory::stats`] counts
@@ -38,6 +43,7 @@
 //! only, and takes `&mut self`: the caller serialises calls.
 
 mod arena;
+pub(crate) mod gaps;
 mod page_io;
 mod physical;
 mod sections;
@@ -47,6 +53,7 @@ mod tests;
 
 use std::sync::Arc;
 
+pub use gaps::{MAX_GAP_WAIT, RECENT_GAPS, retried_faults};
 pub use page_io::{PhysicalPage, write_physical};
 pub use physical::PageNumber;
 
@@ -56,6 +63,7 @@ use crate::section::{Backing, Section};
 use crate::space::{MAX_SPACE_BYTES, TitleSpace};
 use crate::units::{PAGE_SIZE, SectionId, SectionOffset, TitleAddress, check_aligned, check_size};
 use arena::Arena;
+use gaps::{Gap, GapHandler};
 use physical::PageSlots;
 use sections::Sections;
 
@@ -146,6 +154,9 @@ pub struct MemoryStats {
     pub physical_pages: usize,
     /// The most physical pages it may hold.
     pub physical_page_ceiling: usize,
+    /// Faults in a gap whose instruction ran again, in this process
+    /// ([`retried_faults`]).
+    pub retried_faults: u64,
 }
 
 /// The console's memory: arenas, reservations, sections and physical
@@ -157,6 +168,8 @@ pub struct ConsoleMemory {
     low_bytes: u64,
     pages: PageSlots,
     sections: Sections,
+    /// Dropped last, when no view of this memory is left.
+    _gaps: GapHandler,
 }
 
 impl ConsoleMemory {
@@ -164,8 +177,10 @@ impl ConsoleMemory {
     ///
     /// # Errors
     /// Size errors for the limits; [`MemoryError::Os`] when the system
-    /// finds no room for the arena.
+    /// finds no room for the arena or refuses the fault handler of
+    /// `gaps`.
     pub fn new(limits: Limits) -> Result<Self> {
+        let gaps = GapHandler::install()?;
         let high = TitleSpace::reserve_within(
             TitleAddress::new(HIGH_ARENA_LOWEST),
             TitleAddress::new(HIGH_ARENA_END),
@@ -179,6 +194,7 @@ impl ConsoleMemory {
             low_bytes: limits.low_bytes,
             pages: PageSlots::new(limits.physical_pages),
             sections: Sections::new(),
+            _gaps: gaps,
         })
     }
 
@@ -199,6 +215,7 @@ impl ConsoleMemory {
             reservations,
             physical_pages: self.pages.used(),
             physical_page_ceiling: self.pages.capacity(),
+            retried_faults: retried_faults(),
         }
     }
 
@@ -401,6 +418,9 @@ impl ConsoleMemory {
         } = self;
         let slots = &*slots;
         let arena = reserved_in(high, low.as_mut(), at, len)?;
+        // The old pages go before the new ones come: the range shows
+        // nothing in between (`gaps`).
+        let _gap = Gap::open(at, len);
         arena.unmap(sections, at, len)?;
         let mapped = map_runs(arena, sections, slots, at, pages);
         if mapped.is_err()
