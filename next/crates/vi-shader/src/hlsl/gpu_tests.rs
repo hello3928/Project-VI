@@ -1067,6 +1067,38 @@ fn a_shared_block_reached_by_two_early_exits_matches_the_console_on_the_gpu() {
     }
 }
 
+#[test]
+fn a_shared_block_in_a_lane_branch_of_a_split_wave_matches_the_console_on_the_gpu() {
+    // The shared block's exchange is under its flag, inside the lane
+    // branch: both are closed around it.
+    let body = in_a_lane_branch(&shared_tail_body(false));
+    let p = compute(lanes_program(&body), WaveSize::Wave64, 64, 0);
+    let t = ok(&p, Options::default());
+    assert!(t.source.contains("vi_share(vi_sv, vi_sg)"), "{}", t.source);
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    let ins = [fa, fb, ints(92)];
+    let cases: [(u32, u32, Model); 4] = [
+        (0, 0, |a, _, c, _| {
+            Some(if 0.5 < f(a) { branch_ballot(0) } else { c })
+        }),
+        (1, 1, |a, _, c, _| {
+            Some(if 0.5 < f(a) { branch_ballot(0) } else { c })
+        }),
+        (0, 1, |a, _, c, _| Some(if 0.5 < f(a) { 1 } else { c })),
+        (1, 0, |a, _, c, _| Some(if 0.5 < f(a) { 2 } else { c })),
+    ];
+    for (k1, k2, model) in cases {
+        check_with(
+            &format!("shared block in a lane branch, k {k1} {k2}"),
+            &body,
+            WaveSize::Wave64,
+            (&ins, &[(256, k1), (257, k2)]),
+            model,
+            Options::default(),
+        );
+    }
+}
+
 /// `s_wqm_b32` of a value: each nibble with a bit set becomes `0xF`.
 fn wqm32(x: u32) -> u32 {
     (0..8)

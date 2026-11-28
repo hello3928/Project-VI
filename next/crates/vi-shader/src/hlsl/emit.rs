@@ -109,6 +109,8 @@ pub(super) struct Cx<'a> {
     pub dead: HashSet<OpRef>,
     /// Branch conditions held in variables (`c<n>`, [`flow`]).
     pub arm_vars: u32,
+    /// The flags of hoisted blocks, by block (`j<n>`, [`flow`]).
+    pub flag_vars: std::collections::BTreeSet<u32>,
     /// Exchanges that close arms around them (`vi_sv`, `vi_sg`,
     /// [`lanes`]).
     pub split_shares: u32,
@@ -277,6 +279,7 @@ impl<'a> Cx<'a> {
             addr_vars: Vec::new(),
             dead: HashSet::new(),
             arm_vars: 0,
+            flag_vars: std::collections::BTreeSet::new(),
             split_shares: 0,
         };
         cx.find_readers();
@@ -609,6 +612,9 @@ impl<'a> Cx<'a> {
         }
         for i in 0..self.arm_vars {
             lines.push(format!("bool c{i} = false;"));
+        }
+        for b in &self.flag_vars {
+            lines.push(format!("bool j{b} = false;"));
         }
         if self.split_shares > 0 {
             lines.push("uint vi_sv = 0u;".into());

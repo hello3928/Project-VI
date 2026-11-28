@@ -65,6 +65,8 @@ enum Task {
     ReopenIf(String),
     /// A line that opens a block.
     Open(String),
+    /// An arm on a variable that opens a block ([`super::text::Arm`]).
+    OpenArm(super::text::Arm),
     PopLoop,
     /// The hoisted block is written next: arms no longer flag it.
     Unpend(BlockId),
@@ -153,6 +155,7 @@ fn run(cx: &mut Cx<'_>, w: &mut Walk, task: Task) -> Result<(), Refusal> {
         Task::Reopen => cx.out.reopen("} else {"),
         Task::ReopenIf(cond) => cx.out.reopen_other(&format!("}} else if ({cond}) {{")),
         Task::Open(line) => cx.out.open(&line),
+        Task::OpenArm(arm) => cx.out.open_arm("", arm),
         Task::PopLoop => {
             w.ctx.pop();
             Ok(())
@@ -432,7 +435,8 @@ fn hoist(
         return Ok(());
     };
     for &b in &blocks {
-        cx.out.line(&format!("bool j{} = false;", b.0))?;
+        cx.flag_vars.insert(b.0);
+        cx.out.line(&format!("j{} = false;", b.0))?;
         w.pending.push(Pending {
             block: b,
             stop: join,
@@ -447,7 +451,19 @@ fn hoist(
             fresh: false,
         });
         w.tasks.push(Task::Unpend(b));
-        w.tasks.push(Task::Open(format!("if (j{}) {{", b.0)));
+        // Every lane that reaches `b` passes the flag's test where `cur`'s
+        // arms end, and `cur` dominates `b`.
+        let outer =
+            cx.p.structured
+                .blocks()
+                .get(b.index())
+                .map_or(Bool::FALSE, |l| l.reach);
+        w.tasks.push(Task::OpenArm(super::text::Arm {
+            var: format!("j{}", b.0),
+            negated: false,
+            block: cur,
+            outer,
+        }));
     }
     Ok(())
 }
