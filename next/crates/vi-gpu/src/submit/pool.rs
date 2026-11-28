@@ -13,14 +13,17 @@
 //! **Epochs.** Every recording gets the next number of the pool's epoch
 //! count when it is handed out ([`Recording::epoch`]). Whatever a
 //! recording references (a descriptor slot, a host resource) is stamped
-//! with an epoch no lower than its own; [`CommandPool::retired_epoch`] is
-//! the highest epoch whose every recording has completed on the GPU or
-//! been discarded, so a stamp at or below it is no longer read by any
-//! list, on any queue. This is what lets descriptor slots and released
-//! resources be reused without knowing which queue will run a list. One
-//! recording held open for long holds that epoch down for everything
-//! stamped after it, so memory each recording takes for itself asks for
-//! the epochs still held instead ([`CommandPool::held_epochs`]).
+//! with an epoch no lower than its own and its list's bit
+//! ([`Recording::stamp`]); [`CommandPool::holders`] says which lists hold
+//! which recordings, being recorded or not yet complete on the GPU, and
+//! an item is free once none of its lists holds a recording at or below
+//! its epoch (`crate::submit::reclaim`). This is what lets descriptor
+//! slots and released resources be reused without knowing which queue
+//! will run a list, and what keeps one recording held open from holding
+//! back what the recordings after it used.
+//! [`CommandPool::retired_epoch`] is the older rule, every stamp at or
+//! below the oldest held recording's epoch, which such a recording holds
+//! down for good.
 //!
 //! **Threads.** Title threads record at once, so the pool is shared by
 //! reference and takes no lock: a list is claimed by an atomic exchange,
@@ -41,6 +44,7 @@ use windows::core::{HSTRING, Interface};
 use crate::breadcrumbs::{BreadcrumbBuffer, CommandKind, MarkerLog, ShaderHashes};
 use crate::device::HostDevice;
 use crate::error::{GpuError, Result};
+use crate::submit::reclaim::{Holders, Lists, Stamp};
 
 /// The most command lists one pool makes.
 pub const MAX_COMMAND_LISTS: u32 = 64;
@@ -232,6 +236,33 @@ impl CommandPool {
         &out[..n]
     }
 
+    /// Which lists hold which recordings now: being recorded, or
+    /// submitted and not yet complete (a list whose submission could not
+    /// be tracked is not counted, as in [`CommandPool::retired_epoch`]).
+    /// The last epoch handed out is read before the lists, so a list
+    /// handed out meanwhile has a higher epoch than the snapshot's
+    /// (`crate::submit::reclaim`, "Snapshots").
+    #[must_use]
+    pub fn holders(&self) -> Holders {
+        let mut holders = Holders::at(self.epoch.load(Ordering::SeqCst));
+        for shared in self.entries().map(|e| &e.shared) {
+            let busy = shared.busy.load(Ordering::SeqCst);
+            let pending = shared.pending.load(Ordering::SeqCst);
+            if (busy || pending) && shared.retire_at.load(Ordering::SeqCst) != u64::MAX {
+                let epoch = shared.epoch.load(Ordering::SeqCst);
+                holders.hold(shared.slot, epoch, pending);
+            }
+        }
+        holders
+    }
+
+    /// The lists submitted and not yet complete: what an item the title
+    /// releases now waits for, besides the lists that used it.
+    #[must_use]
+    pub fn in_flight(&self) -> Lists {
+        self.holders().in_flight()
+    }
+
     /// A list to record into, reset, whose last submission has completed.
     ///
     /// # Errors
@@ -388,6 +419,13 @@ impl Recording {
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// What it stamps the items it references with: its epoch and its
+    /// list (`crate::submit::reclaim`).
+    #[must_use]
+    pub fn stamp(&self) -> Stamp {
+        Stamp::new(self.epoch, Lists::of(self.shared.slot))
     }
 
     /// The list, for commands that need no marker (state, barriers).
