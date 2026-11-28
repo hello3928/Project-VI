@@ -513,6 +513,12 @@ impl Tasks {
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
             }
+            let finished = *done;
+            drop(done);
+            drop(call);
+            if !finished {
+                crate::threads::end_if_shutting_down(rt);
+            }
         }
         block.status()
     }
