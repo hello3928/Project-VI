@@ -41,7 +41,7 @@ impl<'a> TitleViews<'a> {
         dest: D3D12_CPU_DESCRIPTOR_HANDLE,
     ) -> Option<ResourceId> {
         let (key, offset) = self.gpu.resources().at_address(view.base)?;
-        let host = self.gpu.host_buffer(key)?;
+        let host = self.gpu.buffer(key)?;
         let mut srv = buffer_srv_desc(view)?;
         let element = if view.stride == 0 {
             4
@@ -49,10 +49,11 @@ impl<'a> TitleViews<'a> {
             u64::from(view.stride)
         };
         let end = offset.checked_add(buffer_bytes(view))?;
-        if !offset.is_multiple_of(element) || end > host.bytes() {
+        let first = host.offset() + offset;
+        if !first.is_multiple_of(element) || end > host.bytes() {
             return None;
         }
-        srv.Anonymous.Buffer.FirstElement = offset / element;
+        srv.Anonymous.Buffer.FirstElement = first / element;
         // SAFETY: a view of a live host buffer into a slot of the cache's
         // live heap, which no submission in flight reads (the cache hands
         // out only such slots).

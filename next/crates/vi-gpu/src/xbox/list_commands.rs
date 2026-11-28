@@ -34,6 +34,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use crate::breadcrumbs::{CommandKind, ShaderHashes};
+use crate::buffer::BufferHome;
 use crate::submit::Recording;
 use crate::xbox::list::with_recording;
 use crate::xbox::object::{Held, This, guard};
@@ -73,6 +74,15 @@ impl DrawState {
         self.heaps = [None, None];
         self.touched.clear();
         self.untouched = 0;
+    }
+
+    /// Notes that the list uses buffer `key`, whose home is `home`: a
+    /// copied home is copied in when the list is submitted; a section home
+    /// needs nothing.
+    pub(crate) fn touch_copied(&mut self, key: ResourceKey, home: &BufferHome) {
+        if !home.is_zero_copy() {
+            self.touch(key);
+        }
     }
 
     /// Notes that the list uses resource `key`.
@@ -346,21 +356,30 @@ extern "system" fn copy_buffer_region(
         // SAFETY: as above.
         let list = unsafe { crate::xbox::list::body(this) };
         let gpu = list.device().gpu();
-        let (Some(to_host), Some(from_host)) = (gpu.host_buffer(to), gpu.host_buffer(from)) else {
+        let (Some(to_host), Some(from_host)) = (gpu.buffer(to), gpu.buffer(from)) else {
             return;
         };
+        let fits = |home: &BufferHome, offset: u64| {
+            offset
+                .checked_add(bytes)
+                .is_some_and(|end| end <= home.bytes())
+        };
+        if !fits(&to_host, dst_offset) || !fits(&from_host, src_offset) {
+            tracing::debug!(bytes, "a buffer copy past its buffers was dropped");
+            return;
+        }
         with_recording(this, |recording, draw| {
-            draw.touch(to);
-            draw.touch(from);
+            draw.touch_copied(to, &to_host);
+            draw.touch_copied(from, &from_host);
             recording.command(CommandKind::Copy, ShaderHashes::default(), |l| {
-                // SAFETY: a copy between live host buffers; D3D12 checks the
-                // ranges.
+                // SAFETY: a copy between live host buffers, inside both
+                // title buffers (checked above).
                 unsafe {
                     l.CopyBufferRegion(
                         to_host.resource(),
-                        dst_offset,
+                        to_host.offset() + dst_offset,
                         from_host.resource(),
-                        src_offset,
+                        from_host.offset() + src_offset,
                         bytes,
                     );
                 }

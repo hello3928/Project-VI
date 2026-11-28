@@ -8,8 +8,9 @@
 //! - [`submit`]: pooled command lists and a queue that never waits.
 //! - [`breadcrumbs`]: per-command markers that survive a device removal,
 //!   and [`dred`] what D3D12 itself says then.
-//! - [`buffer`]: host buffers standing for title buffer memory until
-//!   section heaps open, behind one seam.
+//! - [`section`]: title memory opened as heaps, where title buffers live
+//!   with no copy; [`buffer`]: the seam that names a buffer's home, and
+//!   the copied home where a section cannot be opened.
 //! - [`shader`]: the translator seam pipelines are built through.
 //! - [`xbox`]: the D3D12.X objects the title holds (`d3d12_xs.dll`):
 //!   device, fences, queues, allocators, lists, descriptor heaps in title
@@ -28,6 +29,7 @@ pub mod device;
 pub mod dred;
 mod error;
 mod os;
+pub mod section;
 pub mod shader;
 pub mod submit;
 pub mod xbox;

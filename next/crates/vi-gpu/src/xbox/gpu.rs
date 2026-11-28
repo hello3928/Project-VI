@@ -13,18 +13,22 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use vi_core::RateLimited;
 
 use crate::breadcrumbs::ShaderHashes;
-use crate::buffer::HostBuffer;
+use crate::buffer::{BufferHome, HostBuffer};
 use crate::descriptor::{CacheKind, DescriptorCache, MAX_HOST_SAMPLER_SLOTS, SlotCounts};
 use crate::device::HostDevice;
 use crate::error::Result;
+use crate::section::{SectionCounts, SectionHeaps};
 use crate::submit::{CommandPool, MAX_COMMAND_LISTS, PoolCounts, Recording};
 use crate::xbox::fence_watch::FenceWatch;
 use crate::xbox::pipeline::{Builder, Shaders};
-use crate::xbox::resources::{MAX_RESOURCES, ResourceKey, Resources};
+use crate::xbox::resources::{Home, MAX_RESOURCES, ResourceKey, Resources};
 
 /// Host view slots: well above what a frame references, and a sixteenth
 /// of NVIDIA's cap.
 pub(crate) const DEVICE_VIEW_SLOTS: u32 = 65_536;
+
+/// The most released host objects one submission lets go of.
+const BURY_BATCH: usize = 256;
 
 /// What the device's host state holds, for the diagnostics line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +39,8 @@ pub struct GpuDiagnostics {
     pub resources: usize,
     /// Host objects of released resources kept for the GPU.
     pub kept_for_gpu: usize,
+    /// Title memory opened as heaps.
+    pub sections: SectionCounts,
     /// Shader containers alive.
     pub shaders: usize,
     /// Title events waiting for fences.
@@ -53,6 +59,7 @@ pub(crate) struct Gpu {
     pool: CommandPool,
     fences: FenceWatch,
     resources: Mutex<Resources>,
+    sections: SectionHeaps,
     views: Mutex<DescriptorCache>,
     samplers: Mutex<DescriptorCache>,
     shaders: Mutex<Shaders>,
@@ -64,6 +71,8 @@ pub(crate) struct Gpu {
     skipped_log: RateLimited,
     /// A host buffer could not be made.
     no_buffer: RateLimited,
+    /// A title buffer got a copied home.
+    copied: RateLimited,
 }
 
 impl Gpu {
@@ -77,6 +86,7 @@ impl Gpu {
             pool: CommandPool::new(host, MAX_COMMAND_LISTS)?,
             fences: FenceWatch::new()?,
             resources: Mutex::new(Resources::default()),
+            sections: SectionHeaps::new(host.device())?,
             views: Mutex::new(DescriptorCache::new(
                 host,
                 CacheKind::Views,
@@ -100,6 +110,9 @@ impl Gpu {
             ),
             no_buffer: RateLimited::new(
                 "a title buffer got no host buffer; its commands were dropped",
+            ),
+            copied: RateLimited::new(
+                "a title buffer is not in memory that opens as a heap; it is copied in",
             ),
         })
     }
@@ -143,15 +156,27 @@ impl Gpu {
     /// may read it: its host home is kept for them, and the host views of
     /// it are named by nothing from now on.
     pub(crate) fn forget_resource(&self, key: ResourceKey, epoch: u64) {
-        self.resources().remove(key, epoch);
+        let home = self.resources().remove(key, epoch);
         self.cache(CacheKind::Views).release_resource(key.id);
+        if let Some(Home::Buffer(BufferHome::Section { buffer, .. })) = &home {
+            self.sections.release(buffer);
+        }
+        // The graveyard holds its own reference; this one goes unlocked.
+        drop(home);
     }
 
     /// Lets go of host objects and descriptor slots no list reads any
     /// more; called with each submission.
     pub(crate) fn retire(&self) {
         let retired = self.pool().retired_epoch();
-        self.resources().bury(retired);
+        let mut buried: [Option<Home>; BURY_BATCH] = [const { None }; BURY_BATCH];
+        let count = self.resources().bury(retired, &mut buried);
+        // Released after the table's lock: the last reference releases
+        // D3D12 objects.
+        drop(buried);
+        if count == BURY_BATCH {
+            tracing::trace!("more released resources wait for the next submission");
+        }
         self.cache(CacheKind::Views).set_completed(retired);
         self.cache(CacheKind::Samplers).set_completed(retired);
     }
@@ -177,18 +202,36 @@ impl Gpu {
         self.skipped.load(Ordering::Relaxed)
     }
 
-    /// The host home of buffer `key`, made the first time; `None` (logged)
-    /// for a stale key, a texture, or a buffer the host refuses.
-    pub(crate) fn host_buffer(&self, key: ResourceKey) -> Option<Arc<HostBuffer>> {
-        let device = self.pool().device().clone();
-        let made = self.resources().host_buffer(key, |start, bytes| {
-            let start = usize::try_from(start).unwrap_or(0);
-            // SAFETY: the table keeps the resource's title memory alive
-            // while its entry is live, and copies in only then.
-            unsafe { HostBuffer::new(&device, start, bytes) }
+    /// The host home of a new title buffer of `bytes` at title address
+    /// `start`: the title's own memory opened as a heap, else a copied
+    /// buffer; `None` (logged) when neither can be made. Called when the
+    /// resource is made, with no lock held: it calls D3D12.
+    pub(crate) fn make_buffer_home(&self, start: u64, bytes: u64) -> Option<BufferHome> {
+        match self.sections.open(start, bytes) {
+            Ok(buffer) => {
+                let offset = start - buffer.base();
+                return Some(BufferHome::Section {
+                    buffer,
+                    offset,
+                    bytes,
+                });
+            }
+            Err(error) => {
+                if let Some(count) = self.copied.tick() {
+                    tracing::debug!(%error, start, count, "{}", self.copied.message());
+                }
+            }
+        }
+        let made = usize::try_from(start).map_err(|_| crate::GpuError::OutOfRange {
+            what: "title address",
+            value: start,
+            bound: u64::MAX,
         });
+        // SAFETY: the resource being made keeps its title memory alive
+        // while its table entry is live, and copies in only then.
+        let made = made.and_then(|at| unsafe { HostBuffer::new(self.pool.device(), at, bytes) });
         match made {
-            Ok(host) => Some(host),
+            Ok(host) => Some(BufferHome::Copied(Arc::new(host))),
             Err(error) => {
                 if let Some(count) = self.no_buffer.tick() {
                     tracing::warn!(%error, count, "{}", self.no_buffer.message());
@@ -198,13 +241,24 @@ impl Gpu {
         }
     }
 
-    /// Copies the title's bytes of `keys` into their host homes, before a
-    /// submission that reads them.
+    /// The host home of live buffer `key`; `None` for a stale key, a
+    /// texture, or a buffer that got none.
+    pub(crate) fn buffer(&self, key: ResourceKey) -> Option<BufferHome> {
+        self.resources().buffer(key)
+    }
+
+    /// Copies the title's bytes of `keys` into their homes, for those that
+    /// are copies, before a submission that reads them.
     pub(crate) fn copy_in(&self, keys: &[ResourceKey]) {
         let resources = self.resources();
         for &key in keys {
             resources.copy_in(key);
         }
+    }
+
+    /// The title memory opened as heaps.
+    pub(crate) fn sections(&self) -> &SectionHeaps {
+        &self.sections
     }
 
     /// What it holds now, for the diagnostics line.
@@ -214,6 +268,7 @@ impl Gpu {
             lists: self.pool().counts(),
             resources,
             kept_for_gpu: kept,
+            sections: self.sections.counts(),
             shaders: self.shaders().count(),
             fence_waits: self.fences.waiting(),
             skipped_draws: self.skipped(),
