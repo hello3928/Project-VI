@@ -704,7 +704,15 @@ fn copies(cx: &mut Cx<'_>, from: BlockId, to: BlockId) -> Result<Vec<String>, Re
         if cx.is_mask(phi.value) || !cx.is_read(phi.value) {
             continue;
         }
-        let src = if cx.is_mask(arg) {
+        let address = cx
+            .sampler_phis
+            .addresses
+            .get(&phi.value)
+            .and_then(|a| a.get(k))
+            .cloned();
+        let src = if let Some(a) = address {
+            a
+        } else if cx.is_mask(arg) {
             edge_ballot(cx, from, arg)?
         } else {
             cx.val(arg)?

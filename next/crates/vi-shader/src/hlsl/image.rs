@@ -19,6 +19,8 @@
 //! when the descriptor is in registers; through a typed view when it is a
 //! table entry.
 
+use std::collections::HashMap;
+
 use super::Refusal;
 use super::emit::{Cx, OpOut, op_reg};
 use super::interface::{HostConstant, TextureDim, ViewKind};
@@ -151,26 +153,215 @@ fn sampler_slot(cx: &mut Cx<'_>, at: OpRef) -> Result<String, Refusal> {
             cx.iface.add_sampler(table, fixed);
             Ok(format!("vi_sampler_slot({i})"))
         }
-        // A fixed sampler takes a free host constant, else an entry of
-        // the fixed-sampler table (always, where the constants are needed
-        // for other values).
-        Desc::Constant(words) => {
-            let constant = if cx.p.samplers_in_table {
-                None
-            } else {
-                cx.iface
-                    .host_constant(HostConstant::ImmediateSampler(words))
-            };
-            if let Some(k) = constant {
-                return Ok(format!("vi_hc({k})"));
+        Desc::Constant(words) => fixed_sampler_slot(cx, words),
+        Desc::Words(words) => {
+            if let Some(&(first, table)) = cx.sampler_phis.samplers.get(&at) {
+                let address = cx.val(first)?;
+                let (i, fixed) = view_index(cx, &address, table, None, true)?;
+                cx.iface.add_sampler(table, fixed);
+                return Ok(format!("vi_sampler_slot({i})"));
             }
-            let k = cx.iface.fixed_sampler(words).ok_or(Refusal::Descriptor(
-                "more fixed samplers than the table holds",
-            ))?;
-            Ok(format!("vi_fixed_samplers[{k}]"))
+            chosen_sampler(cx, &words)?.ok_or(Refusal::Descriptor("a sampler built in code"))
         }
-        Desc::Words(_) => Err(Refusal::Descriptor("a sampler built in code")),
     }
+}
+
+/// A fixed sampler takes a free host constant, else an entry of the
+/// fixed-sampler table (always, where the constants are needed for other
+/// values).
+fn fixed_sampler_slot(cx: &mut Cx<'_>, words: [u32; 4]) -> Result<String, Refusal> {
+    let constant = if cx.p.samplers_in_table {
+        None
+    } else {
+        cx.iface
+            .host_constant(HostConstant::ImmediateSampler(words))
+    };
+    if let Some(k) = constant {
+        return Ok(format!("vi_hc({k})"));
+    }
+    let k = cx.iface.fixed_sampler(words).ok_or(Refusal::Descriptor(
+        "more fixed samplers than the table holds",
+    ))?;
+    Ok(format!("vi_fixed_samplers[{k}]"))
+}
+
+/// Samplers a path takes from one of several table entries.
+#[derive(Debug, Default)]
+pub(super) struct SamplerPhis {
+    /// Phis of their dwords, assigned on each edge (by predecessor) the
+    /// heap address of the dword the edge brings, not its value.
+    pub addresses: HashMap<ValueId, Vec<String>>,
+    /// The samplers: the phi of the first dword, and the table.
+    pub samplers: HashMap<OpRef, (ValueId, u8)>,
+}
+
+/// A sampler table, and per phi of its dwords the address each edge
+/// brings.
+type PhiAddresses = (u8, Vec<Vec<String>>);
+
+/// Samplers the code takes from one of several table entries by path:
+/// each dword merged by a phi of one block, whose argument on each edge is
+/// the same dword of a sampler loaded from one table (consecutive dwords
+/// of one load, from a multiple of 4). The phis then carry the heap
+/// address of the dword each edge brings, and the sampler is the table's
+/// at the first's ([`SamplerPhis`]), as a
+/// sampler loaded on one path is. The phis are scalars, the same in the
+/// lanes that read them (the structuring stage sees to that).
+pub(super) fn find_sampler_phis(cx: &mut Cx<'_>) -> Result<(), Refusal> {
+    let res = cx.p.resources;
+    for u in res.uses() {
+        if u.role != Role::Sampler || u.source != crate::resource::Source::Mixed {
+            continue;
+        }
+        let phis: Option<Vec<ValueId>> = u
+            .words
+            .iter()
+            .map(|&w| match res.origin(w) {
+                Some(crate::resource::Origin::Joined { value }) => Some(value),
+                _ => None,
+            })
+            .collect();
+        let Some(phis) = phis.filter(|p| p.len() == 4) else {
+            continue;
+        };
+        if let Some((table, addresses)) = sampler_phi_addresses(cx, &phis)? {
+            for (p, a) in phis.iter().zip(addresses) {
+                cx.sampler_phis.addresses.insert(*p, a);
+            }
+            cx.sampler_phis.samplers.insert(u.at, (phis[0], table));
+        }
+    }
+    Ok(())
+}
+
+/// For [`find_sampler_phis`]: the table, and per phi the address of the
+/// dword each edge brings; `None` where the phis do not merge table
+/// samplers so.
+fn sampler_phi_addresses(cx: &Cx<'_>, phis: &[ValueId]) -> Result<Option<PhiAddresses>, Refusal> {
+    let ir = cx.p.ir;
+    let mut args: Vec<Vec<ValueId>> = Vec::new();
+    let mut block = None;
+    for &p in phis {
+        let Some(crate::ir::Def::Phi { block: b, index }) = ir.value(p).map(|i| i.def) else {
+            return Ok(None);
+        };
+        let phi = ir
+            .block(b)
+            .and_then(|x| x.phis.get(usize::try_from(index).ok()?))
+            .ok_or(Refusal::Inconsistent("a phi"))?;
+        if block.is_some_and(|x| x != b) {
+            return Ok(None);
+        }
+        block = Some(b);
+        args.push(ir.args(phi).iter().map(|a| a.value).collect());
+    }
+    let edges = args.first().map_or(0, Vec::len);
+    let mut table = None;
+    let mut out = vec![Vec::with_capacity(edges); phis.len()];
+    for e in 0..edges {
+        let Some((t, base, first)) = loaded_dword(cx, args[0][e])? else {
+            return Ok(None);
+        };
+        if first % 4 != 0 || table.is_some_and(|x| x != t) {
+            return Ok(None);
+        }
+        table = Some(t);
+        for (k, list) in args.iter().enumerate() {
+            let at = loaded_dword(cx, list[e])?;
+            if at
+                != Some((
+                    t,
+                    base,
+                    first + u32::try_from(k).map_err(|_| Refusal::TooLarge)?,
+                ))
+            {
+                return Ok(None);
+            }
+            out[k].push(format!(
+                "(d{} + {}u)",
+                base.0,
+                4 * (first + u32::try_from(k).map_err(|_| Refusal::TooLarge)?)
+            ));
+        }
+    }
+    Ok(table.map(|t| (t, out)))
+}
+
+/// Where `v` is dword `n` of a descriptor load from a table: the table,
+/// the load's dword 0 (which names its address variable) and `n`.
+fn loaded_dword(cx: &Cx<'_>, v: ValueId) -> Result<Option<(u8, ValueId, u32)>, Refusal> {
+    let Some(crate::ir::Def::Op(at)) = cx.p.ir.value(v).map(|i| i.def) else {
+        return Ok(None);
+    };
+    let Some(&table) = cx.desc_loads.get(&at) else {
+        return Ok(None);
+    };
+    if cx.desc_data.contains(&at) {
+        return Ok(None);
+    }
+    let op = cx.op_at(at)?;
+    let Fields::Smem(s) = cx.inst(op)?.fields else {
+        return Ok(None);
+    };
+    let Some(data) = s.data else {
+        return Ok(None);
+    };
+    let Some(base) = cx.dst(op, data, 0)? else {
+        return Ok(None);
+    };
+    for n in 0..data.count() {
+        if cx.dst(op, data, n)? == Some(v) {
+            return Ok(Some((table, base, u32::from(n))));
+        }
+    }
+    Ok(None)
+}
+
+/// The fixed samplers one sampler's code chooses from.
+const MAX_CHOSEN_SAMPLERS: usize = 4;
+
+/// A sampler the code picks from a few fixed ones: its first dword merged
+/// by a phi from constants (a filter chosen on each path), the others
+/// constants. Each choice is a fixed sampler, and the slot is that of the
+/// one whose first dword the phi holds; the phi is a scalar, the same in
+/// the lanes that read it (the structuring stage sees to that). `None`
+/// for any other sampler built in code.
+fn chosen_sampler(cx: &mut Cx<'_>, words: &[ValueId]) -> Result<Option<String>, Refusal> {
+    let [first, rest @ ..] = words else {
+        return Ok(None);
+    };
+    let rest: Option<Vec<u32>> = rest.iter().map(|&w| cx.constant_of(w)).collect();
+    let (Some(&[w1, w2, w3]), Some(choices)) = (rest.as_deref(), phi_constants(cx, *first)) else {
+        return Ok(None);
+    };
+    let x = cx.val(*first)?;
+    let mut slot: Option<String> = None;
+    for &c in choices.iter().rev() {
+        let s = fixed_sampler_slot(cx, [c, w1, w2, w3])?;
+        slot = Some(match slot {
+            None => s,
+            Some(other) => format!("({x} == {} ? {s} : {other})", hex(c)),
+        });
+    }
+    Ok(slot)
+}
+
+/// The distinct constants a phi `v` merges, if it merges only constants,
+/// and at most [`MAX_CHOSEN_SAMPLERS`].
+fn phi_constants(cx: &Cx<'_>, v: ValueId) -> Option<Vec<u32>> {
+    let ir = cx.p.ir;
+    let crate::ir::Def::Phi { block, index } = ir.value(v)?.def else {
+        return None;
+    };
+    let phi = ir.block(block)?.phis.get(usize::try_from(index).ok()?)?;
+    let mut out = Vec::new();
+    for a in ir.args(phi) {
+        let c = cx.constant_of(a.value)?;
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    (out.len() > 1 && out.len() <= MAX_CHOSEN_SAMPLERS).then_some(out)
 }
 
 fn texture_slot(

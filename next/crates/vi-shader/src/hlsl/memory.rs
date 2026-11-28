@@ -51,11 +51,8 @@ pub(super) enum Desc {
 fn descriptor_loads(cx: &Cx<'_>) -> HashMap<OpRef, u8> {
     let res = cx.p.resources;
     let mut out = HashMap::new();
-    for u in res.uses() {
-        let Source::Loaded { load, .. } = u.source else {
-            continue;
-        };
-        if u.role == Role::GlobalBase {
+    for (load, role) in loaded_descriptors(cx) {
+        if role == Role::GlobalBase {
             continue;
         }
         let Some(l) = res.scalar_loads().iter().find(|l| l.at == load) else {
@@ -72,6 +69,45 @@ fn descriptor_loads(cx: &Cx<'_>) -> HashMap<OpRef, u8> {
             && let Some(d) = user_dword(cx, sgpr)
         {
             out.insert(load, d);
+        }
+    }
+    out
+}
+
+/// The loads descriptors come from, with what each is for: a use's own
+/// load, and the loads a sampler's dwords are merged from by phis
+/// ([`super::image::find_sampler_phis`]).
+fn loaded_descriptors(cx: &Cx<'_>) -> Vec<(OpRef, Role)> {
+    let res = cx.p.resources;
+    let ir = cx.p.ir;
+    let mut out = Vec::new();
+    for u in res.uses() {
+        match u.source {
+            Source::Loaded { load, .. } => out.push((load, u.role)),
+            Source::Mixed if u.role == Role::Sampler => {
+                for &w in &u.words {
+                    let Some(crate::resource::Origin::Joined { value }) = res.origin(w) else {
+                        continue;
+                    };
+                    let Some(crate::ir::Def::Phi { block, index }) = ir.value(value).map(|i| i.def)
+                    else {
+                        continue;
+                    };
+                    let phi = ir
+                        .block(block)
+                        .and_then(|b| b.phis.get(usize::try_from(index).ok()?));
+                    for a in phi.map(|p| ir.args(p)).unwrap_or_default() {
+                        if let Some(crate::ir::Def::Op(at)) = ir.value(a.value).map(|i| i.def)
+                            && cx
+                                .op_at(at)
+                                .is_ok_and(|op| op.class == OpClass::ScalarMemory)
+                        {
+                            out.push((at, u.role));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     out

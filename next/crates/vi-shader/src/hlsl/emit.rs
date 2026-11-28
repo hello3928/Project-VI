@@ -105,6 +105,9 @@ pub(super) struct Cx<'a> {
     pub desc_data: HashSet<OpRef>,
     /// Descriptor address variables (`d<n>`).
     pub addr_vars: Vec<u32>,
+    /// Samplers a path takes from one of several table entries
+    /// ([`super::image::find_sampler_phis`]).
+    pub sampler_phis: super::image::SamplerPhis,
     /// Ops with no effect whose results only dead ops read ([`find_dead`]).
     pub dead: HashSet<OpRef>,
     /// Branch conditions held in variables (`c<n>`, [`flow`]).
@@ -159,6 +162,7 @@ pub(super) fn emit(parts: &Parts<'_>, bools: Bools) -> Result<Translation, Refus
     let mut cx = Cx::new(parts, bools)?;
     stage::prepare(&mut cx)?;
     memory::check_descriptor_values(&mut cx)?;
+    image::find_sampler_phis(&mut cx)?;
     bools::plan_atoms(&mut cx);
     find_dead(&mut cx)?;
     stage::entry_values(&mut cx)?;
@@ -224,19 +228,34 @@ fn halves(parts: &Parts<'_>, stage: Stage) -> Halves {
     }
 }
 
+/// The structuring stage's masks, by either dword, and its lane ops, by op.
+#[allow(
+    clippy::type_complexity,
+    reason = "the two maps are spelled as the fields they fill"
+)]
+fn lane_maps(
+    st: &crate::structure::Structured,
+) -> (
+    HashMap<ValueId, (ValueId, ValueId, Bool)>,
+    HashMap<OpRef, Vec<LaneOpKind>>,
+) {
+    let masks = st
+        .masks()
+        .iter()
+        .flat_map(|&(lo, hi, bits)| [(lo, (lo, hi, bits)), (hi, (lo, hi, bits))])
+        .collect();
+    let mut lane_ops: HashMap<OpRef, Vec<LaneOpKind>> = HashMap::new();
+    for l in st.lane_ops() {
+        lane_ops.entry(l.at).or_default().push(l.kind);
+    }
+    (masks, lane_ops)
+}
+
 impl<'a> Cx<'a> {
     fn new(p: &'a Parts<'a>, bools: Bools) -> Result<Cx<'a>, Refusal> {
         let stage = hw_stage(p.native)?;
         let st = p.structured;
-        let mut masks = HashMap::new();
-        for &(lo, hi, bits) in st.masks() {
-            masks.insert(lo, (lo, hi, bits));
-            masks.insert(hi, (lo, hi, bits));
-        }
-        let mut lane_ops: HashMap<OpRef, Vec<LaneOpKind>> = HashMap::new();
-        for l in st.lane_ops() {
-            lane_ops.entry(l.at).or_default().push(l.kind);
-        }
+        let (masks, lane_ops) = lane_maps(st);
         let waterfall_reads = st
             .waterfalls()
             .iter()
@@ -277,6 +296,7 @@ impl<'a> Cx<'a> {
             desc_loads: HashMap::new(),
             desc_data: HashSet::new(),
             addr_vars: Vec::new(),
+            sampler_phis: super::image::SamplerPhis::default(),
             dead: HashSet::new(),
             arm_vars: 0,
             flag_vars: std::collections::BTreeSet::new(),
