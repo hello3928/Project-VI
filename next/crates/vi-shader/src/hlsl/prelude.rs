@@ -14,6 +14,7 @@ StructuredBuffer<uint> vi_view_slots : register(t0, space1);
 StructuredBuffer<uint> vi_sampler_slots : register(t1, space1);
 StructuredBuffer<uint2> vi_pages : register(t2, space1);
 StructuredBuffer<uint> vi_view_strides : register(t3, space1);
+StructuredBuffer<uint> vi_fixed_samplers : register(t4, space1);
 static uint vi_lane;
 uint vi_ud(uint d) { return vi_user[d >> 2][d & 3u]; }
 uint vi_hc(uint d) { return vi_host[d >> 2][d & 3u]; }

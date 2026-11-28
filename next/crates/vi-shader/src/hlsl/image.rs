@@ -131,14 +131,19 @@ fn sampler_slot(cx: &mut Cx<'_>, at: OpRef) -> Result<String, Refusal> {
             cx.iface.add_sampler(table, fixed);
             Ok(format!("vi_sampler_slot({i})"))
         }
+        // A fixed sampler takes a free host constant, else an entry of
+        // the fixed-sampler table.
         Desc::Constant(words) => {
-            let k = cx
+            if let Some(k) = cx
                 .iface
                 .host_constant(HostConstant::ImmediateSampler(words))
-                .ok_or(Refusal::Descriptor(
-                    "more fixed samplers than host constants",
-                ))?;
-            Ok(format!("vi_hc({k})"))
+            {
+                return Ok(format!("vi_hc({k})"));
+            }
+            let k = cx.iface.fixed_sampler(words).ok_or(Refusal::Descriptor(
+                "more fixed samplers than the table holds",
+            ))?;
+            Ok(format!("vi_fixed_samplers[{k}]"))
         }
         Desc::Words(_) => Err(Refusal::Descriptor("a sampler built in code")),
     }

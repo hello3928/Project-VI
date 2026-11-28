@@ -522,6 +522,63 @@ fn mesh_clip_and_cull_distances_follow_the_clip_control_register() {
         Err(Refusal::Output("an edge flag, layer or viewport export"))
     );
 }
+
+#[test]
+fn fixed_samplers_past_the_host_constants_come_from_the_sampler_table() {
+    // A texture from the table at user data 0, sampled at (v0, v1) with
+    // six samplers the code fixes (s[16:19] = k, 0, 0, 0).
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20));
+    for k in 0..6 {
+        a.w(asm::sop1(op::S_MOV_B32, 16, int(k + 1)))
+            .w(asm::sop1(op::S_MOV_B32, 17, int(0)))
+            .w(asm::sop1(op::S_MOV_B32, 18, int(0)))
+            .w(asm::sop1(op::S_MOV_B32, 19, int(0)))
+            .i(&asm::mimg(op::IMAGE_SAMPLE, 4, 0, 8, 16));
+    }
+    a.i(&asm::exp_mrt0(4)).end();
+    let p = NativeProgram {
+        stage: HwStage::Ps,
+        wave: WaveSize::Wave32,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: vec![RootParam {
+            kind: RootKind::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        resources: Vec::new(),
+        io: StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 2,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+    };
+    let outputs = [signature("SV_Target", 0, 64, 3)];
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    let t = translate(&p, sigs, &Options::default()).expect("translates");
+    let in_constants = t
+        .interface
+        .host_constants
+        .iter()
+        .filter(|(_, c)| matches!(c, HostConstant::ImmediateSampler(_)))
+        .count();
+    assert_eq!(in_constants, 4);
+    assert_eq!(t.interface.fixed_samplers, vec![[5, 0, 0, 0], [6, 0, 0, 0]]);
+    assert!(t.source.contains("vi_fixed_samplers[1]"), "{}", t.source);
+    compile(&t);
+}
+
 #[test]
 fn an_unset_vgpr_that_lanes_only_keep_reads_as_zero() {
     // v_cmpx_eq_u32 0, v2; v_mov_b32 v9, v2; v_mov_b32 v5, v9: the lanes

@@ -51,8 +51,8 @@ mod tests;
 
 pub use interface::{
     ABI_VERSION, FIRST_PROGRAM_CONSTANT, HOST_CONSTANT_DWORDS, HostConstant, Interface,
-    MAX_USER_DATA, MeshLimits, PixelOutput, SamplerUse, Stage, TextureDim, UserData, UserSource,
-    VertexInput, ViewKind, ViewUse, program_hash,
+    MAX_FIXED_SAMPLERS, MAX_USER_DATA, MeshLimits, PixelOutput, SamplerUse, Stage, TextureDim,
+    UserData, UserSource, VertexInput, ViewKind, ViewUse, program_hash,
 };
 pub use refusal::Refusal;
 

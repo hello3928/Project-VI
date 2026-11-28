@@ -10,8 +10,10 @@
 /// The binding contract's version: in every [`Interface`] and in the
 /// cache key. Version 2 adds the view-stride table (`t3, space1`), fixed
 /// samplers and heap addresses in host constants 4-7, the sampler-table
-/// entry size and the stage-to-stage parameter layout.
-pub const ABI_VERSION: u32 = 2;
+/// entry size and the stage-to-stage parameter layout. Version 3 adds the
+/// fixed-sampler table (`t4, space1`) for fixed samplers past the host
+/// constants.
+pub const ABI_VERSION: u32 = 3;
 
 /// The most user-data dwords a stage has (`b0`).
 pub const MAX_USER_DATA: usize = 32;
@@ -19,6 +21,8 @@ pub const MAX_USER_DATA: usize = 32;
 pub const HOST_CONSTANT_DWORDS: usize = 8;
 /// The first host constant a program's own values may take.
 pub const FIRST_PROGRAM_CONSTANT: u8 = 4;
+/// Entries of the fixed-sampler table (`t4, space1`) one program may use.
+pub const MAX_FIXED_SAMPLERS: usize = 64;
 
 /// The host pipeline stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -264,6 +268,11 @@ pub struct Interface {
     pub view_strides: bool,
     /// Host constants read, with their dwords, sorted.
     pub host_constants: Vec<(u8, HostConstant)>,
+    /// Fixed samplers past the host constants, as their console sampler
+    /// words: entry `k` of the fixed-sampler table (`t4, space1`) holds
+    /// the host sampler heap slot of `fixed_samplers[k]`. Empty when the
+    /// program does not read the table.
+    pub fixed_samplers: Vec<[u32; 4]>,
     /// Vertex inputs.
     pub vertex_inputs: Vec<VertexInput>,
     /// Stage-to-stage parameters written (vertex, mesh) or read (pixel):
@@ -295,6 +304,7 @@ impl Interface {
             sampler_slots: false,
             page_table: false,
             page_writes: false,
+            fixed_samplers: Vec::new(),
             view_strides: false,
             host_constants: Vec::new(),
             vertex_inputs: Vec::new(),
@@ -367,6 +377,20 @@ impl Interface {
         self.host_constants.push((dword, c));
         self.host_constants.sort_unstable_by_key(|(d, _)| *d);
         Some(dword)
+    }
+
+    /// The fixed-sampler table entry of the sampler `words`, added if
+    /// new; `None` past [`MAX_FIXED_SAMPLERS`].
+    pub(crate) fn fixed_sampler(&mut self, words: [u32; 4]) -> Option<u32> {
+        let k = match self.fixed_samplers.iter().position(|w| *w == words) {
+            Some(k) => k,
+            None if self.fixed_samplers.len() < MAX_FIXED_SAMPLERS => {
+                self.fixed_samplers.push(words);
+                self.fixed_samplers.len() - 1
+            }
+            None => return None,
+        };
+        u32::try_from(k).ok()
     }
 }
 

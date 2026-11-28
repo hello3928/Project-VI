@@ -2,7 +2,7 @@
 
 How a translated program (HLSL from `vi-shader`, compiled by DXC) expects the host to bind what the console program reads, and what `vi-gpu` binds. Both sides follow this document. A change to it is one commit that changes this file, the HLSL output and the GPU binding together, or a version bump both check.
 
-This is version 2 (`vi_shader::ABI_VERSION`). Version 2 adds the view-stride table, the program's own host constants in dwords 4-7 (fixed samplers, the title heap addresses), the sampler-table entry size, and decides the stage-to-stage parameter layout and how 64-lane programs run on 32-lane hosts.
+This is version 3 (`vi_shader::ABI_VERSION`). Version 2 adds the view-stride table, the program's own host constants in dwords 4-7 (fixed samplers, the title heap addresses), the sampler-table entry size, and decides the stage-to-stage parameter layout and how 64-lane programs run on 32-lane hosts. Version 3 adds the fixed-sampler table (`t4, space1`) for the fixed samplers that do not fit in the host constants.
 
 ## Principles
 
@@ -22,6 +22,7 @@ All in `space0` unless named.
 | Sampler slot table | root SRV `t1, space1`: `StructuredBuffer<uint>` | Title sampler index → host sampler heap slot, same rule. |
 | Page table | root SRV `t2, space1`: `StructuredBuffer<uint2>` | Per 64 KiB title page, indexed by `(address - base) >> 16` with `base` in the host constants: `x` = host heap slot of a raw view (`RWByteAddressBuffer`) of the memory holding it, `y` = the page's byte offset in that view. A raw view holds at most 2^27 dwords, so a section is viewed in windows of 256 MiB, and `y` is the offset in the section only for sections up to 256 MiB. `x = 0xFFFFFFFF`: unmapped, reads 0, writes dropped. The table covers 64 GiB of title addresses from `base`; the program treats addresses outside as unmapped. |
 | View-stride table | root SRV `t3, space1`: `StructuredBuffer<uint>` | Title view index → the buffer view's stride in bytes, as the console descriptor says (dword 1, bits 16-29). Read only by programs whose `Interface` sets `view_strides` (indexed buffer accesses through table views). |
+| Fixed-sampler table | root SRV `t4, space1`: `StructuredBuffer<uint>` | Entry `k`: the host sampler heap slot of `Interface::fixed_samplers[k]`, a sampler the program's code fixes (its four console dwords) that found no free host constant. Read only by programs whose `fixed_samplers` is not empty; per program, at most `vi_shader::MAX_FIXED_SAMPLERS` entries. |
 | Constants the host adds | root constants `b1, space1` (8 dwords) | At fixed dwords: 0 and 1, the page table's `base` (low, high); 2, the draw's first vertex (base vertex for indexed draws); 3, its first instance. Dwords 4 to 7 hold the program's own values, as its `Interface` lists them (below). |
 
 A console descriptor loaded from a table (`s_load` at the table base plus a constant or computed offset, traced by `vi-shader`'s resource stage) becomes `ResourceDescriptorHeap[ViewSlots[i]]`, with `i` the table's title heap index plus the byte offset / 32 for views (8-dword entries), / 16 for samplers (4-dword entries). The program does not load the descriptor: its dwords hold their own heap byte addresses, so the code's own address arithmetic (a constant entry, or a computed index into the dynamic-resource heap) finds the entry. A descriptor the program builds or reads from memory as data is read through the page table as words, and only buffer descriptors built that way are supported (the access goes through the page table at the descriptor's base address, bounds checked against its records); an image or sampler descriptor built in code is a refusal with a reason.
@@ -41,7 +42,7 @@ The vertex program's vertex index (the console's v0) is `SV_VertexID` plus host 
 | `ImmediateSampler(words)` | The host sampler heap slot of a sampler the program's code fixes (the console sampler's four dwords, which the GPU side turns into a host sampler). |
 | `HeapAddress { samplers, high }` | The low or high dword of the title GPU address of the title's view (or sampler) descriptor heap. A program that reads descriptor dwords as data (a texture's size from its descriptor, a null test) loads them through the page table at this address plus the entry's byte offset. |
 
-A program needing more than four is refused.
+A program's values take dwords 4-7 in the order its code first needs them. Fixed samplers that find no free dword go to the fixed-sampler table (above); a heap address that finds none is refused.
 
 ## Stage to stage
 
@@ -62,7 +63,7 @@ A mesh program's `exp pos1`-`pos3` are, in this order, the vectors `PA_CL_VS_OUT
 - the stage and its HLSL entry point and profile (`vs_6_6`, `ps_6_6`, `cs_6_6`, `ms_6_6`);
 - the wave size the program needs (`[WaveSize]`), if any; the thread-group size;
 - user-data dwords read, and for each the root argument it holds (dword `o` of root constants `p`, the table base of descriptor table `p` and whether it holds samplers, or the low or high half of root descriptor `p`'s address), since the console's root signature lays them out in SGPRs and only the program's metadata says how;
-- whether it uses the view slots, the sampler slots, the page table (and writes through it), the view strides, and which host constants at which dwords;
+- whether it uses the view slots, the sampler slots, the page table (and writes through it), the view strides, which host constants at which dwords, and the fixed samplers in the fixed-sampler table;
 - each view it reads by table, index within the table (or "computed"), kind (raw, typed, texture dimension, unsigned texture) and whether it writes it; each sampler by table and index;
 - vertex inputs (semantic, signature register, component type), the parameters it writes or reads (`ATTR<r>`), pixel outputs and their component types; mesh output limits; group-shared memory;
 - the source program's hash, for breadcrumbs and the cache.
