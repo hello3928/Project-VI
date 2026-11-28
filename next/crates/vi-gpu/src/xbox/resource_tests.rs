@@ -434,6 +434,9 @@ fn every_texture_the_console_makes_gets_a_host_texture() {
         let target = flags & 0x5 != 0;
         let (expected, _) =
             crate::xbox::formats::texture_format(format, false, target, &gpu.caps().textures);
+        // An sRGB texture written through views is held typeless.
+        let written = crate::xbox::formats::written_srgb(expected).filter(|_| flags & 0x4 != 0);
+        let expected = written.map_or(expected, |(typeless, _, _)| typeless);
         assert_eq!(
             host.desc().Format.0,
             expected.cast_signed(),
