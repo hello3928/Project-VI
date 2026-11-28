@@ -1,0 +1,432 @@
+//! Tests of the HLSL stage on synthetic programs: instruction words built
+//! here, translated, and (where DXC is installed) compiled and validated.
+//! [`gpu_tests`](super::gpu_tests) runs some of them on the GPU.
+
+use super::{
+    HostConstant, HostWave, Interface, Options, Refusal, Signatures, Stage, Translation,
+    UserSource, translate,
+};
+use crate::asm::{self, Asm, EXEC, NULL, VCC, int, op, v};
+use crate::container::{
+    ComputeIo, HwStage, NativeProgram, PsInput, RootKind, RootParam, SignatureElement, StageIo,
+    Usage, VsOutput,
+};
+use crate::isa::WaveSize;
+
+pub(super) const GLOBAL_LOAD_DWORD: u32 = 0x0c;
+pub(super) const GLOBAL_STORE_DWORD: u32 = 0x1c;
+pub(super) const V_LSHLREV_B32: u32 = 0x1a;
+pub(super) const S_BARRIER: u32 = 0x0a;
+pub(super) const DS_WRITE_B32: u32 = 0x0d;
+pub(super) const DS_READ_B32: u32 = 0x36;
+pub(super) const DS_SWIZZLE_B32: u32 = 0x35;
+
+/// `global_load_dword vdst, vaddr, s[saddr:saddr+1] offset:off`.
+pub(super) fn global_load(vdst: u32, vaddr: u32, saddr: u32, off: u32) -> [u32; 2] {
+    [
+        0x37 << 26 | GLOBAL_LOAD_DWORD << 18 | 2 << 14 | (off & 0xFFF),
+        vdst << 24 | saddr << 16 | vaddr,
+    ]
+}
+
+/// `global_store_dword vaddr, vdata, s[saddr:saddr+1] offset:off`.
+pub(super) fn global_store(vaddr: u32, vdata: u32, saddr: u32, off: u32) -> [u32; 2] {
+    [
+        0x37 << 26 | GLOBAL_STORE_DWORD << 18 | 2 << 14 | (off & 0xFFF),
+        saddr << 16 | vdata << 8 | vaddr,
+    ]
+}
+
+/// A DS op with a 16-bit offset: `vdst`, `addr`, `data0`.
+pub(super) fn ds(opcode: u32, vdst: u32, addr: u32, data0: u32, offset: u32) -> [u32; 2] {
+    [
+        0x36 << 26 | opcode << 18 | (offset & 0xFFFF),
+        vdst << 24 | data0 << 8 | addr,
+    ]
+}
+
+/// A VOP1 op with DPP16 on its source VGPR.
+pub(super) fn vop1_dpp(opcode: u32, vdst: u32, src: u32, ctrl: u32, bound_ctrl: bool) -> [u32; 2] {
+    [
+        asm::vop1(opcode, vdst, 250),
+        src | ctrl << 8 | u32::from(bound_ctrl) << 19 | 0xF << 24 | 0xF << 28,
+    ]
+}
+
+/// The words of a compute program that loads `a`, `b`, `c` per lane from
+/// title memory at the root descriptor in s[0:1] (offsets 0, 256, 512)
+/// into v2, v3, v4, runs `body`, and stores v5 at offset 768.
+pub(super) fn lanes_program(body: &[u32]) -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::vop2(V_LSHLREV_B32, 1, int(2), 0))
+        .i(&global_load(2, 1, 0, 0))
+        .i(&global_load(3, 1, 0, 256))
+        .i(&global_load(4, 1, 0, 512))
+        .w(asm::vop1(op::V_MOV_B32, 5, v(4)))
+        .i(body)
+        .i(&global_store(1, 5, 0, 768))
+        .end();
+    a.words()
+}
+
+/// A compute program of `threads` lanes with a root descriptor in user
+/// data 0-1.
+pub(super) fn compute(
+    words: Vec<u32>,
+    wave: WaveSize,
+    threads: u32,
+    lds_bytes: u32,
+) -> NativeProgram {
+    let rsrc2 = 2 << 1 | (lds_bytes.div_ceil(512) & 0x1FF) << 15;
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave,
+        code: words,
+        vgprs: 16,
+        sgprs: Some(16),
+        lds_bytes: Some(lds_bytes),
+        user_data: vec![RootParam {
+            kind: RootKind::Descriptor,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        resources: Vec::new(),
+        io: StageIo::Cs(ComputeIo {
+            rsrc2,
+            threads: [threads, 1, 1],
+        }),
+    }
+}
+
+pub(super) fn ok(p: &NativeProgram, options: Options) -> Translation {
+    translate(p, Signatures::default(), &options).expect("the program translates")
+}
+
+/// Compiles and validates `t` when DXC is installed; `None` when not.
+pub(super) fn compile(t: &Translation) -> Option<Vec<u8>> {
+    let dxc = match crate::dxc::Dxc::shared() {
+        Ok(d) => d,
+        Err(crate::dxc::DxcError::NotFound) => {
+            assert!(
+                crate::dxc::find().is_err(),
+                "DXC is installed but did not load"
+            );
+            return None;
+        }
+        Err(e) => {
+            let loaded: Result<(), _> = Err(e);
+            assert!(loaded.is_ok(), "DXC does not load: {loaded:?}");
+            return None;
+        }
+    };
+    let job = crate::dxc::Job {
+        source: &t.source,
+        entry: t.interface.entry,
+        profile: t.interface.profile,
+        arguments: Translation::compile_arguments(),
+    };
+    let r = dxc.compile(&job);
+    assert!(r.is_ok(), "{r:?}\n{}", t.source);
+    r.ok().map(|c| c.dxil)
+}
+
+fn has_user(i: &Interface, dword: u8, source: UserSource) -> bool {
+    i.user_data
+        .iter()
+        .any(|u| u.dword == dword && u.source == source)
+}
+
+#[test]
+fn a_compute_program_becomes_hlsl_that_dxc_validates() {
+    let words = lanes_program(&[asm::vop2(op::V_ADD_F32, 5, v(2), 3)]);
+    let t = ok(&compute(words, WaveSize::Wave32, 64, 0), Options::default());
+    let i = &t.interface;
+    assert_eq!(
+        (i.stage, i.profile, i.entry),
+        (Stage::Compute, "cs_6_6", "main")
+    );
+    assert_eq!(i.threads, [64, 1, 1]);
+    assert_eq!(i.wave_size, Some(32));
+    assert!(i.page_table && i.page_writes && !i.view_slots);
+    assert!(has_user(
+        i,
+        0,
+        UserSource::Address {
+            parameter: 0,
+            high: false
+        }
+    ));
+    assert!(has_user(
+        i,
+        1,
+        UserSource::Address {
+            parameter: 0,
+            high: true
+        }
+    ));
+    assert_eq!(i.abi_version, super::ABI_VERSION);
+    let hc: Vec<(u8, HostConstant)> = vec![
+        (0, HostConstant::PageBaseLow),
+        (1, HostConstant::PageBaseHigh),
+    ];
+    assert_eq!(i.host_constants, hc);
+    assert!(t.source.contains("[WaveSize(32)]"));
+    if let Some(dxil) = compile(&t) {
+        assert_eq!(dxil.get(..4), Some(&b"DXBC"[..]));
+    }
+}
+
+/// `if (v2 < v3) v5 = 1 else v5 = 2`, through EXEC as compilers emit it.
+fn if_else_body() -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 6, VCC))
+        .w(asm::sop2(op::S_XOR_B64, 6, EXEC, 6))
+        .branch(op::S_CBRANCH_EXECZ, "else")
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)))
+        .label("else")
+        .w(asm::sop1(op::S_OR_SAVEEXEC_B64, 6, 6))
+        .w(asm::sop2(op::S_XOR_B64, EXEC, EXEC, 6))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::vop1(op::V_MOV_B32, 5, int(2)))
+        .label("end")
+        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 6));
+    a.words()
+}
+
+#[test]
+fn an_exec_mask_if_else_becomes_lane_branches() {
+    let p = compute(lanes_program(&if_else_body()), WaveSize::Wave64, 64, 0);
+    let t = ok(
+        &p,
+        Options {
+            host_wave: HostWave::Lanes64,
+            ..Options::default()
+        },
+    );
+    assert!(t.source.contains("if ("), "{}", t.source);
+    assert!(t.source.contains("[WaveSize(64)]"));
+    compile(&t);
+    // On a 32-lane host the same program runs as two halves: exact here,
+    // since nothing exchanges values between lanes.
+    let t = ok(&p, Options::default());
+    assert_eq!(t.interface.wave_size, Some(32));
+    compile(&t);
+}
+
+#[test]
+fn a_ballot_across_halves_is_refused_unless_approximated() {
+    // v_mov_b32 v5, vcc_lo after a compare: the low dword of a ballot.
+    let body = [
+        asm::vopc(op::V_CMP_LT_F32, v(2), 3),
+        asm::vop1(op::V_MOV_B32, 5, VCC),
+    ];
+    let p = compute(lanes_program(&body), WaveSize::Wave64, 64, 0);
+    let r = translate(&p, Signatures::default(), &Options::default());
+    assert!(matches!(r, Err(Refusal::CrossHalf(_))), "{r:?}");
+    let approx = Options {
+        approximate_halves: true,
+        ..Options::default()
+    };
+    compile(&ok(&p, approx));
+    let whole = Options {
+        host_wave: HostWave::Lanes64,
+        ..Options::default()
+    };
+    let t = ok(&p, whole);
+    assert!(t.source.contains("WaveActiveBallot"));
+    compile(&t);
+    // Thirty-two threads fill only the first half: exact on any host.
+    compile(&ok(
+        &compute(lanes_program(&body), WaveSize::Wave64, 32, 0),
+        Options::default(),
+    ));
+}
+
+#[test]
+fn lane_ops_lower_to_wave_reads() {
+    let body = [
+        asm::vop1(op::V_MOV_B32, 6, v(2)),
+        vop1_dpp(op::V_MOV_B32, 5, 6, 0xB1, true)[0],
+        vop1_dpp(op::V_MOV_B32, 5, 6, 0xB1, true)[1],
+    ];
+    let t = ok(
+        &compute(lanes_program(&body), WaveSize::Wave32, 64, 0),
+        Options::default(),
+    );
+    assert!(t.source.contains("WaveReadLaneAt"));
+    compile(&t);
+    let swz = ds(DS_SWIZZLE_B32, 5, 2, 0, 0x1F | 1 << 10);
+    compile(&ok(
+        &compute(lanes_program(&swz), WaveSize::Wave32, 64, 0),
+        Options::default(),
+    ));
+}
+
+#[test]
+fn lds_becomes_group_shared_memory() {
+    let body = [
+        ds(DS_WRITE_B32, 0, 1, 2, 0)[0],
+        ds(DS_WRITE_B32, 0, 1, 2, 0)[1],
+        asm::sopp(S_BARRIER, 0),
+        ds(DS_READ_B32, 5, 1, 0, 4)[0],
+        ds(DS_READ_B32, 5, 1, 0, 4)[1],
+    ];
+    let t = ok(
+        &compute(lanes_program(&body), WaveSize::Wave32, 64, 512),
+        Options::default(),
+    );
+    assert!(t.source.contains("groupshared uint vi_lds[128];"));
+    assert!(t.source.contains("GroupMemoryBarrierWithGroupSync"));
+    assert_eq!(t.interface.lds_bytes, 512);
+    compile(&t);
+}
+
+fn signature(
+    name: &str,
+    register: u32,
+    system_value: u32,
+    component_type: u32,
+) -> SignatureElement {
+    SignatureElement {
+        name: name.into(),
+        index: 0,
+        system_value,
+        component_type,
+        register,
+        mask: 0xF,
+        rw_mask: 0xF,
+        stream: 0,
+        min_precision: 0,
+    }
+}
+
+#[test]
+fn a_pixel_program_interpolates_and_exports() {
+    // v_interp_p1_f32 v2, v0, attr0.x; v_interp_p2_f32 v2, v1, attr0.x;
+    // the same for .y into v3; exp mrt0 v2, v3, v2, v3.
+    let p1 = |dst: u32, chan: u32| 0x32 << 26 | dst << 18 | chan << 8;
+    let p2 = |dst: u32, chan: u32| 0x32 << 26 | dst << 18 | 1 << 16 | chan << 8 | 1;
+    let mut a = Asm::new();
+    a.w(p1(2, 0))
+        .w(p2(2, 0))
+        .w(p1(3, 1))
+        .w(p2(3, 1))
+        .w(asm::vop1(op::V_MOV_B32, 4, v(2)))
+        .w(asm::vop1(op::V_MOV_B32, 5, v(3)))
+        .i(&asm::exp_mrt0(2))
+        .end();
+    let p = NativeProgram {
+        stage: HwStage::Ps,
+        wave: WaveSize::Wave32,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: Vec::new(),
+        resources: Vec::new(),
+        io: StageIo::Ps {
+            inputs: vec![PsInput {
+                usage: Usage::Generic,
+                row: 1,
+                mask: 3,
+                attr: 0,
+                flat: false,
+                fp16: false,
+                pack2: false,
+                row2: 0,
+            }],
+            input_addr: 2,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+    };
+    let outputs = [signature("SV_Target", 0, 64, 3)];
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    let t = translate(&p, sigs, &Options::default()).expect("translates");
+    assert_eq!(t.interface.parameters, vec![1]);
+    assert!(t.source.contains("GetAttributeAtVertex(vi_a1"));
+    assert!(t.source.contains("SV_Barycentrics"));
+    compile(&t);
+}
+
+#[test]
+fn a_vertex_program_exports_position_and_parameters() {
+    let mut a = Asm::new();
+    a.w(asm::vop1(op::V_MOV_B32, 1, int(0)))
+        .w(asm::vop1(0x06, 2, v(0)))
+        .w(asm::vop1(op::V_MOV_B32, 3, int(1)))
+        .w(asm::vop1(op::V_MOV_B32, 4, 242))
+        // exp pos0 v1, v2, v3, v4 done
+        .i(&[
+            0x3E << 26 | 1 << 11 | 12 << 4 | 0xF,
+            1 | 2 << 8 | 3 << 16 | 4 << 24,
+        ])
+        // exp param0 v2, v2, v2, v2
+        .i(&[0x3E << 26 | 32 << 4 | 0xF, 2 | 2 << 8 | 2 << 16 | 2 << 24])
+        .end();
+    let p = NativeProgram {
+        stage: HwStage::Vs,
+        wave: WaveSize::Wave64,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: Vec::new(),
+        resources: Vec::new(),
+        io: StageIo::Vs {
+            inputs: Vec::new(),
+            outputs: vec![VsOutput {
+                usage: Usage::Generic,
+                row: 1,
+                param: 0,
+                fp16: false,
+                pack2: false,
+            }],
+        },
+    };
+    let t = ok(&p, Options::default());
+    assert_eq!(t.interface.stage, Stage::Vertex);
+    assert_eq!(t.interface.parameters, vec![1]);
+    assert!(t.source.contains("SV_VertexID") && t.source.contains("ATTR1"));
+    compile(&t);
+}
+
+#[test]
+fn refusals_are_typed() {
+    let mut es = compute(lanes_program(&[]), WaveSize::Wave64, 64, 0);
+    es.stage = HwStage::Es;
+    es.io = StageIo::None;
+    assert_eq!(
+        translate(&es, Signatures::default(), &Options::default()),
+        Err(Refusal::Stage(HwStage::Es))
+    );
+    // v_movrels_b32 v5, v2.
+    let p = compute(
+        lanes_program(&[asm::vop1(0x43, 5, v(2))]),
+        WaveSize::Wave32,
+        64,
+        0,
+    );
+    let r = translate(&p, Signatures::default(), &Options::default());
+    assert!(
+        matches!(r, Err(Refusal::Opcode("v_movrels_b32") | Refusal::Ir(_))),
+        "{r:?}"
+    );
+    // A VGPR the hardware does not set on entry, read.
+    let p = compute(
+        lanes_program(&[asm::vop1(op::V_MOV_B32, 5, v(9))]),
+        WaveSize::Wave32,
+        64,
+        0,
+    );
+    let r = translate(&p, Signatures::default(), &Options::default());
+    assert_eq!(r.map(|_| ()), Err(Refusal::Entry(crate::ir::Reg::vgpr(9))));
+    let _ = NULL;
+}

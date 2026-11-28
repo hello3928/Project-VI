@@ -1,0 +1,836 @@
+//! Stage inputs and outputs: what each register holds on entry, the
+//! exports, interpolation, the mesh output counts, and the entry point.
+//!
+//! - User SGPRs are user-data dwords (`b0`). A table base arrives as a
+//!   title heap index and is turned back into the byte address the code
+//!   computes with (index × 32 for views, × 16 for samplers), so the
+//!   program's own arithmetic finds the entry; [`super::memory`] divides
+//!   again.
+//! - Compute: thread ids in v0-v2, group ids in the SGPRs after the user
+//!   data as `COMPUTE_PGM_RSRC2` enables them.
+//! - Pixel: the VGPRs `SPI_PS_INPUT_ADDR` enables, in hardware order.
+//!   Barycentrics come from `SV_Barycentrics` (i, j = its y, z) and every
+//!   attribute is a `nointerpolation uint4 : ATTR<row>` read per vertex
+//!   (`GetAttributeAtVertex`), so `v_interp_*` computes `P0 + i·P10 +
+//!   j·P20` as the console does, 16-bit halves included.
+//! - Vertex: v0 the vertex id, v3 the instance id, fetched attributes
+//!   where the stage data puts them; `exp pos0` is `SV_Position`, `exp
+//!   param<n>` the `ATTR<row>` its output row names, raw dwords.
+//! - Mesh: v5 the group id times the group size, s3 the wave index in
+//!   bits 24-27; lane n exports vertex n and primitive n; `GS_ALLOC_REQ`
+//!   (`m0 = vertices | primitives << 12`) sets the output counts.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::emit::{Cx, OpOut};
+use super::interface::{HostConstant, MeshLimits, PixelOutput, Stage, UserSource, VertexInput};
+use super::text::hex;
+use super::{MAX_USER_DWORDS, Refusal, bools, valu};
+use crate::container::{HwStage, ResourceClass, RootKind, StageIo};
+use crate::ir::{Op, Reg, RegFile, ValueId};
+use crate::isa::{Fields, Instruction, Operand, Valu, WaveSize};
+use crate::structure::Bool;
+
+/// `s_sendmsg` id of the output allocation request.
+const GS_ALLOC_REQ: u16 = 9;
+
+/// The barycentric inputs, in `SPI_PS_INPUT_ADDR` order, with the HLSL
+/// interpolation modifiers of each.
+const BARYCENTRICS: [&str; 7] = [
+    "sample",
+    "",
+    "centroid",
+    "",
+    "noperspective sample",
+    "noperspective",
+    "noperspective centroid",
+];
+
+/// What the stage's entry point needs, found while lowering.
+#[derive(Debug, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag says whether one input is used"
+)]
+pub(super) struct StageState {
+    pub barycentrics: [bool; 7],
+    pub position: bool,
+    pub front_face: bool,
+    pub vertex_id: bool,
+    pub instance_id: bool,
+    pub group_id: bool,
+    pub attrs: BTreeSet<u32>,
+    pub prim_attrs: BTreeSet<u32>,
+    pub targets: BTreeMap<u8, u32>,
+    pub depth: bool,
+    pub out_position: bool,
+    pub inputs: BTreeMap<u32, (String, u32, u32)>,
+    pub lds_dwords: u32,
+    pub code: bool,
+}
+
+pub(super) fn prepare(cx: &mut Cx<'_>) -> Result<(), Refusal> {
+    let native = cx.p.native;
+    match &native.io {
+        StageIo::Cs(c) => {
+            cx.iface.threads = c.threads;
+            cx.iface.lds_bytes = c.lds_bytes().max(native.lds_bytes.unwrap_or(0));
+        }
+        StageIo::Ms(m) => {
+            cx.iface.threads = [m.threads.max(1), 1, 1];
+            cx.iface.lds_bytes = native.lds_bytes.unwrap_or(0);
+            cx.iface.mesh = Some(MeshLimits {
+                vertices: m.max_vertices,
+                primitives: m.max_primitives,
+                topology: m.topology,
+            });
+            if m.topology != 2 && m.topology != 1 {
+                return Err(Refusal::Output(
+                    "a mesh topology other than lines or triangles",
+                ));
+            }
+        }
+        _ => {}
+    }
+    if matches!(cx.stage, Stage::Compute | Stage::Mesh) {
+        let lanes = if cx.halves == super::Halves::Whole {
+            if cx.wave64 { 64 } else { 32 }
+        } else {
+            32
+        };
+        cx.iface.wave_size = Some(lanes);
+    }
+    let bytes = cx.iface.lds_bytes.min(64 << 10);
+    cx.st.lds_dwords = bytes.div_ceil(4);
+    Ok(())
+}
+
+/// How many user-data dwords the stage has, and the SGPR of dword 0.
+fn user_range(cx: &Cx<'_>) -> (u16, u16) {
+    let native = cx.p.native;
+    let first = native.stage.user_sgpr(0);
+    let count = match &native.io {
+        StageIo::Cs(c) => u16::from(c.user_sgprs()),
+        _ => native
+            .user_data
+            .iter()
+            .map(|r| u16::from(r.user_data) + u16::try_from(r.sgprs).unwrap_or(0))
+            .max()
+            .unwrap_or(0),
+    };
+    (first, count)
+}
+
+/// The root argument user-data dword `dword` holds; `None` where no root
+/// parameter covers it.
+fn user_source(cx: &Cx<'_>, dword: u8) -> Option<UserSource> {
+    let native = cx.p.native;
+    let r = native
+        .user_data
+        .iter()
+        .find(|r| dword >= r.user_data && u32::from(dword - r.user_data) < r.sgprs.max(1))?;
+    let sampler = native
+        .resources
+        .iter()
+        .any(|u| u.user_data == dword && u.class == ResourceClass::Sampler);
+    let parameter = r.slot;
+    let offset = dword - r.user_data;
+    Some(match r.kind {
+        RootKind::Table => UserSource::TableBase {
+            parameter,
+            samplers: sampler,
+        },
+        RootKind::ResourceHeap => UserSource::TableBase {
+            parameter,
+            samplers: false,
+        },
+        RootKind::SamplerHeap => UserSource::TableBase {
+            parameter,
+            samplers: true,
+        },
+        RootKind::Descriptor => UserSource::Address {
+            parameter,
+            high: offset == 1,
+        },
+        _ => UserSource::Constant { parameter, offset },
+    })
+}
+
+fn user_dword(cx: &mut Cx<'_>, dword: u8) -> Option<String> {
+    if dword >= MAX_USER_DWORDS {
+        return None;
+    }
+    let source = user_source(cx, dword)?;
+    cx.iface.add_user(dword, source);
+    let raw = format!("vi_ud({dword})");
+    Some(match source {
+        UserSource::TableBase {
+            samplers: false, ..
+        } => format!("({raw} << 5)"),
+        UserSource::TableBase { samplers: true, .. } => format!("({raw} << 4)"),
+        UserSource::Constant { .. } | UserSource::Address { .. } => raw,
+    })
+}
+
+/// The expression an SGPR holds on entry.
+fn sgpr_entry(cx: &mut Cx<'_>, n: u16) -> Option<String> {
+    let (first, count) = user_range(cx);
+    if n >= first && n - first < count {
+        return user_dword(cx, u8::try_from(n - first).ok()?);
+    }
+    match (&cx.p.native.io, cx.stage) {
+        (StageIo::Cs(c), _) => {
+            let mut next = u16::from(c.user_sgprs());
+            for (bit, comp) in [(7, "x"), (8, "y"), (9, "z")] {
+                if c.rsrc2 >> bit & 1 != 0 {
+                    if n == next {
+                        cx.st.group_id = true;
+                        return Some(format!("vi_gid.{comp}"));
+                    }
+                    next += 1;
+                }
+            }
+            None
+        }
+        (_, Stage::Pixel) => Some("0u".into()),
+        (_, Stage::Mesh) if n == 3 => {
+            let shift = if cx.wave64 { 6 } else { 5 };
+            Some(format!("((vi_gi >> {shift}) << 24)"))
+        }
+        _ => None,
+    }
+}
+
+/// The expression a VGPR holds on entry.
+fn vgpr_entry(cx: &mut Cx<'_>, n: u8) -> Option<String> {
+    match &cx.p.native.io {
+        StageIo::Cs(c) => (n < c.thread_id_vgprs())
+            .then(|| ["vi_tid.x", "vi_tid.y", "vi_tid.z"][usize::from(n.min(2))].to_owned()),
+        StageIo::Ps { input_addr, .. } => ps_vgpr(cx, *input_addr, n),
+        StageIo::Vs { inputs, .. } => {
+            let inputs = inputs.clone();
+            vs_vgpr(cx, &inputs, n)
+        }
+        StageIo::Ms(m) if n == 5 => {
+            cx.st.group_id = true;
+            Some(format!("(vi_gid.x * {}u)", m.threads))
+        }
+        _ => None,
+    }
+}
+
+fn ps_vgpr(cx: &mut Cx<'_>, addr: u32, n: u8) -> Option<String> {
+    const SIZES: [u8; 16] = [2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+    let mut at = 0u8;
+    for (bit, &size) in SIZES.iter().enumerate() {
+        if addr >> bit & 1 == 0 {
+            continue;
+        }
+        if n < at + size {
+            let k = n - at;
+            return ps_system(cx, bit, k);
+        }
+        at += size;
+    }
+    None
+}
+
+fn ps_system(cx: &mut Cx<'_>, bit: usize, k: u8) -> Option<String> {
+    match bit {
+        0..=2 | 4..=6 => {
+            cx.st.barycentrics[bit] = true;
+            let c = if k == 0 { "y" } else { "z" };
+            Some(format!("asuint(vi_bary{bit}.{c})"))
+        }
+        8..=11 => {
+            cx.st.position = true;
+            Some(format!("asuint(vi_pos.{})", ["x", "y", "z", "w"][bit - 8]))
+        }
+        12 => {
+            cx.st.front_face = true;
+            Some("(vi_front ? 1u : 0u)".into())
+        }
+        _ => None,
+    }
+}
+
+fn vs_vgpr(cx: &mut Cx<'_>, inputs: &[crate::container::VsInput], n: u8) -> Option<String> {
+    if n == 0 {
+        // The console's vertex index includes the base vertex.
+        cx.st.vertex_id = true;
+        let k = cx.iface.host_constant(HostConstant::VertexBase)?;
+        return Some(format!("(vi_vid + vi_hc({k}))"));
+    }
+    if n == 3 {
+        cx.st.instance_id = true;
+        return Some("vi_iid".into());
+    }
+    let i = inputs
+        .iter()
+        .find(|i| n >= i.vgpr && n - i.vgpr < 4 && i.mask >> (n - i.vgpr) & 1 != 0)?;
+    let row = u32::from(i.row);
+    let el = cx.p.signatures.inputs.iter().find(|e| e.register == row)?;
+    let entry = (el.name.clone(), el.index, el.component_type);
+    cx.st.inputs.insert(row, entry);
+    Some(format!(
+        "asuint(vi_in{row}.{})",
+        ["x", "y", "z", "w"][usize::from(n - i.vgpr)]
+    ))
+}
+
+/// Assigns every value read on entry from its host source.
+pub(super) fn entry_values(cx: &mut Cx<'_>) -> Result<(), Refusal> {
+    let inputs = cx.p.ir.inputs().to_vec();
+    for u in inputs {
+        if cx.is_mask(u.value) || !cx.is_read(u.value) {
+            continue;
+        }
+        let expr = match u.reg.file() {
+            RegFile::Scc => Some("0u".to_owned()),
+            RegFile::Scalar => u
+                .reg
+                .sgpr_number()
+                .and_then(|n| sgpr_entry(cx, u16::from(n))),
+            RegFile::Vector => u.reg.vgpr_number().and_then(|n| vgpr_entry(cx, n)),
+        };
+        if let Some(e) = expr {
+            let name = cx.name_def(u.value)?;
+            cx.out.line(&format!("{name} = {e};"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The attribute row an interpolation attribute index reads.
+fn attr_row(cx: &mut Cx<'_>, attr: u8) -> Result<u32, Refusal> {
+    let StageIo::Ps { inputs, .. } = &cx.p.native.io else {
+        return Err(Refusal::Input("interpolation outside a pixel program"));
+    };
+    let row = inputs
+        .iter()
+        .find(|i| i.attr == attr)
+        .map(|i| u32::from(i.row))
+        .ok_or(Refusal::Input("an attribute the stage data does not list"))?;
+    cx.st.attrs.insert(row);
+    Ok(row)
+}
+
+/// Vertex `k`'s dword of attribute channel `chan`, as a float (or the
+/// 16-bit half `high`).
+fn vertex_value(row: u32, chan: u8, high: Option<bool>, k: u8) -> String {
+    let c = ["x", "y", "z", "w"][usize::from(chan & 3)];
+    let raw = format!("GetAttributeAtVertex(vi_a{row}, {k}).{c}");
+    match high {
+        None => format!("asfloat({raw})"),
+        Some(h) => format!("f16tof32({raw} >> {}u)", if h { 16 } else { 0 }),
+    }
+}
+
+/// `P0`, `P10` or `P20` of an attribute channel.
+fn param(row: u32, chan: u8, high: Option<bool>, which: u8) -> String {
+    let p0 = vertex_value(row, chan, high, 0);
+    match which {
+        0 => p0,
+        k => format!("({} - {p0})", vertex_value(row, chan, high, k)),
+    }
+}
+
+pub(super) fn interp(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<OpOut, Refusal> {
+    match inst.fields {
+        Fields::Vintrp(v) => interp32(cx, op, inst, v),
+        Fields::Valu(v) => interp16(cx, op, inst, &v),
+        _ => Err(Refusal::Opcode(inst.name())),
+    }
+}
+
+fn attr_of(o: Operand) -> Result<(u8, u8, bool), Refusal> {
+    match o {
+        Operand::Attr { index, chan, high } => Ok((index, chan, high)),
+        _ => Err(Refusal::Form {
+            op: "v_interp",
+            what: "an operand that is not an attribute",
+        }),
+    }
+}
+
+fn vgpr_value(cx: &mut Cx<'_>, op: &Op, o: Operand) -> Result<String, Refusal> {
+    let Operand::Vgpr(r) = o else {
+        return Err(Refusal::Form {
+            op: "v_interp",
+            what: "a barycentric outside a VGPR",
+        });
+    };
+    let v =
+        cx.p.ir
+            .read(op, Reg::vgpr(r.first))
+            .ok_or(Refusal::Inconsistent("an interpolation read"))?;
+    cx.val(v)
+}
+
+fn dst_value(cx: &Cx<'_>, op: &Op, o: Operand) -> Result<ValueId, Refusal> {
+    let Operand::Vgpr(r) = o else {
+        return Err(Refusal::Inconsistent(
+            "an interpolation without a VGPR destination",
+        ));
+    };
+    cx.p.ir
+        .write(op, Reg::vgpr(r.first))
+        .ok_or(Refusal::Inconsistent("an interpolation write"))
+}
+
+fn interp32(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    inst: &Instruction,
+    v: crate::isa::Vintrp,
+) -> Result<OpOut, Refusal> {
+    let (attr, chan, _) = attr_of(v.attr)?;
+    let row = attr_row(cx, attr)?;
+    let dst = dst_value(cx, op, v.dst)?;
+    let mut out = OpOut::default();
+    let e = match inst.name() {
+        "v_interp_p1_f32" => {
+            let i = vgpr_value(cx, op, v.src)?;
+            format!(
+                "mad(asfloat({i}), {}, {})",
+                param(row, chan, None, 1),
+                param(row, chan, None, 0)
+            )
+        }
+        "v_interp_p2_f32" => {
+            let j = vgpr_value(cx, op, v.src)?;
+            let d = vgpr_value(cx, op, v.dst)?;
+            format!(
+                "mad(asfloat({j}), {}, asfloat({d}))",
+                param(row, chan, None, 2)
+            )
+        }
+        "v_interp_mov_f32" => match v.src {
+            Operand::InterpParam(p) if p <= 2 => param(row, chan, None, [1, 2, 0][usize::from(p)]),
+            _ => {
+                return Err(Refusal::Form {
+                    op: "v_interp_mov_f32",
+                    what: "a parameter",
+                });
+            }
+        },
+        name => return Err(Refusal::Opcode(name)),
+    };
+    out.def(dst, format!("asuint({e})"));
+    Ok(out)
+}
+
+fn interp16(cx: &mut Cx<'_>, op: &Op, inst: &Instruction, v: &Valu) -> Result<OpOut, Refusal> {
+    let (attr, chan, high) = attr_of(v.src[0].ok_or(Refusal::Inconsistent("v_interp source"))?)?;
+    let high = high || v.mods.opsel & 1 != 0;
+    let row = attr_row(cx, attr)?;
+    let dst = v.dst.ok_or(Refusal::Inconsistent("v_interp destination"))?;
+    let dst = dst_value(cx, op, dst)?;
+    let bary = vgpr_value(
+        cx,
+        op,
+        v.src[1].ok_or(Refusal::Inconsistent("v_interp source"))?,
+    )?;
+    let mut out = OpOut::default();
+    match inst.name() {
+        "v_interp_p1ll_f16" => {
+            let e = format!(
+                "mad(asfloat({bary}), {}, {})",
+                param(row, chan, Some(high), 1),
+                param(row, chan, Some(high), 0)
+            );
+            out.def(dst, format!("asuint({e})"));
+        }
+        "v_interp_p2_f16" => {
+            let s2 = v.src[2].ok_or(Refusal::Inconsistent("v_interp source"))?;
+            let d = vgpr_value(cx, op, s2)?;
+            let e = format!(
+                "mad(asfloat({bary}), {}, asfloat({d}))",
+                param(row, chan, Some(high), 2)
+            );
+            let half = format!("f32tof16({e})");
+            let merged = valu::merge_half(cx, op, dst, &half, v.mods.opsel & 8 != 0)?;
+            out.def(dst, merged);
+        }
+        name => return Err(Refusal::Opcode(name)),
+    }
+    Ok(out)
+}
+
+fn export_value(cx: &mut Cx<'_>, op: &Op, o: Option<Operand>) -> Result<String, Refusal> {
+    match o {
+        Some(Operand::Vgpr(r)) => {
+            let v =
+                cx.p.ir
+                    .read(op, Reg::vgpr(r.first))
+                    .ok_or(Refusal::Inconsistent("an export read"))?;
+            cx.val(v)
+        }
+        _ => Ok("0u".into()),
+    }
+}
+
+/// The four channels of an export as `uint` expressions.
+fn channels(cx: &mut Cx<'_>, op: &Op, e: &crate::isa::Exp) -> Result<[String; 4], Refusal> {
+    let mut out: [String; 4] = Default::default();
+    for (c, slot) in out.iter_mut().enumerate() {
+        if e.en >> c & 1 == 0 {
+            "0u".clone_into(slot);
+            continue;
+        }
+        let v = export_value(cx, op, e.src[c])?;
+        *slot = if e.compr {
+            format!(
+                "asuint(f16tof32({v} >> {}u))",
+                if c & 1 == 1 { 16 } else { 0 }
+            )
+        } else {
+            v
+        };
+    }
+    Ok(out)
+}
+
+pub(super) fn export(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<OpOut, Refusal> {
+    let Fields::Exp(e) = inst.fields else {
+        return Err(Refusal::Inconsistent("an export without export fields"));
+    };
+    let ch = channels(cx, op, &e)?;
+    let mut out = OpOut::default();
+    let assign = |name: &str, ch: &[String; 4], en: u8| -> Vec<String> {
+        (0..4)
+            .filter(|c| en >> c & 1 != 0)
+            .map(|c| format!("{name}.{} = {};", ["x", "y", "z", "w"][c], ch[c]))
+            .collect()
+    };
+    match (cx.stage, e.target) {
+        (Stage::Pixel, t @ 0..=7) => {
+            let ty =
+                cx.p.signatures
+                    .outputs
+                    .iter()
+                    .find(|s| s.system_value == 64 && s.index == u32::from(t))
+                    .map_or(3, |s| s.component_type);
+            cx.st.targets.insert(t, ty);
+            out.effects.extend(assign(&format!("vi_o{t}"), &ch, e.en));
+        }
+        (Stage::Pixel, 8) => {
+            if e.en & !1 != 0 {
+                return Err(Refusal::Output("stencil or sample-mask export"));
+            }
+            cx.st.depth = true;
+            out.effects.push(format!("vi_depth = asfloat({});", ch[0]));
+        }
+        (_, 9) => {}
+        (Stage::Vertex | Stage::Mesh, 12) => {
+            cx.st.out_position = true;
+            let name = if cx.stage == Stage::Mesh {
+                "vi_verts[vi_gi].pos"
+            } else {
+                "vi_opos"
+            };
+            out.effects.extend(assign(name, &ch, e.en));
+            if cx.stage == Stage::Mesh {
+                wrap_vertex(cx, &mut out.effects);
+            }
+        }
+        (Stage::Vertex | Stage::Mesh, 13..=15) if e.en == 0 => {}
+        (Stage::Vertex | Stage::Mesh, 32..=63) => {
+            param_export(cx, e.target - 32, &ch, e.en, &mut out)?;
+        }
+        (Stage::Mesh, 20) => prim_export(cx, &ch[0], &mut out),
+        _ => return Err(Refusal::Output("an export target of this stage")),
+    }
+    Ok(out)
+}
+
+fn wrap_vertex(cx: &Cx<'_>, effects: &mut Vec<String>) {
+    let max = cx.iface.mesh.map_or(0, |m| m.vertices);
+    let body = std::mem::take(effects);
+    effects.push(format!("if (vi_gi < {max}u) {{"));
+    effects.extend(body);
+    effects.push("}".into());
+}
+
+fn param_export(
+    cx: &mut Cx<'_>,
+    param: u8,
+    ch: &[String; 4],
+    en: u8,
+    out: &mut OpOut,
+) -> Result<(), Refusal> {
+    let outputs = match &cx.p.native.io {
+        StageIo::Vs { outputs, .. } => outputs.clone(),
+        StageIo::Ms(m) => m.outputs.clone(),
+        _ => Vec::new(),
+    };
+    let o = outputs
+        .iter()
+        .find(|o| o.param == param || o.param == param | 0x80)
+        .ok_or(Refusal::Output("a parameter the stage data does not list"))?;
+    let row = u32::from(o.row);
+    let per_prim = o.param & 0x80 != 0;
+    let name = match (cx.stage, per_prim) {
+        (Stage::Mesh, true) => format!("vi_prims[vi_gi].a{row}"),
+        (Stage::Mesh, false) => format!("vi_verts[vi_gi].a{row}"),
+        _ => format!("vi_oa{row}"),
+    };
+    if per_prim {
+        cx.st.prim_attrs.insert(row);
+    } else {
+        cx.st.attrs.insert(row);
+    }
+    for c in (0..4).filter(|c| en >> c & 1 != 0) {
+        out.effects
+            .push(format!("{name}.{} = {};", ["x", "y", "z", "w"][c], ch[c]));
+    }
+    if cx.stage == Stage::Mesh {
+        let max = cx
+            .iface
+            .mesh
+            .map_or(0, |m| if per_prim { m.primitives } else { m.vertices });
+        let body = std::mem::take(&mut out.effects);
+        out.effects.push(format!("if (vi_gi < {max}u) {{"));
+        out.effects.extend(body);
+        out.effects.push("}".into());
+    }
+    Ok(())
+}
+
+fn prim_export(cx: &mut Cx<'_>, data: &str, out: &mut OpOut) {
+    let m = cx.iface.mesh.unwrap_or(MeshLimits {
+        vertices: 0,
+        primitives: 0,
+        topology: 2,
+    });
+    let idx = if m.topology == 1 {
+        format!("uint2({data} & 0x1FFu, ({data} >> 10) & 0x1FFu)")
+    } else {
+        format!("uint3({data} & 0x1FFu, ({data} >> 10) & 0x1FFu, ({data} >> 20) & 0x1FFu)")
+    };
+    out.effects
+        .push(format!("if (vi_gi < {}u) {{", m.primitives));
+    out.effects.push(format!("vi_tris[vi_gi] = {idx};"));
+    out.effects
+        .push(format!("vi_prims[vi_gi].cull = ({data} >> 31) != 0u;"));
+    out.effects.push("}".into());
+}
+
+pub(super) fn message(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<OpOut, Refusal> {
+    let Fields::Sopp(s) = inst.fields else {
+        return Ok(OpOut::default());
+    };
+    let mut out = OpOut::default();
+    if inst.name() != "s_sendmsg" || s.imm & 0xF != GS_ALLOC_REQ {
+        return Ok(out);
+    }
+    if cx.stage != Stage::Mesh {
+        return Err(Refusal::Output(
+            "an output allocation outside a mesh program",
+        ));
+    }
+    let m0 =
+        cx.p.ir
+            .read(op, Reg::M0)
+            .ok_or(Refusal::Inconsistent("GS_ALLOC_REQ without m0"))?;
+    let m0 = cx.val(m0)?;
+    let lim = cx.iface.mesh.unwrap_or(MeshLimits {
+        vertices: 0,
+        primitives: 0,
+        topology: 2,
+    });
+    out.pure.push(format!(
+        "SetMeshOutputCounts(min({m0} & 0xFFFu, {}u), min(({m0} >> 12) & 0xFFFu, {}u));",
+        lim.vertices, lim.primitives
+    ));
+    Ok(out)
+}
+
+pub(super) fn discard(cx: &mut Cx<'_>, lanes: Bool) -> Result<(), Refusal> {
+    if cx.stage != Stage::Pixel {
+        return Err(Refusal::Output("a discard outside a pixel program"));
+    }
+    let c = bools::expr(cx, lanes)?;
+    cx.out.line(&format!("if ({c}) discard;"))
+}
+
+fn type_of(component_type: u32) -> &'static str {
+    match component_type {
+        1 => "uint4",
+        2 => "int4",
+        _ => "float4",
+    }
+}
+
+/// The attribute lines before the entry point and its signature.
+pub(super) fn entry_open(cx: &mut Cx<'_>) -> Result<Vec<String>, Refusal> {
+    let mut lines = Vec::new();
+    let mut params: Vec<String> = Vec::new();
+    match cx.stage {
+        Stage::Compute => {
+            let [x, y, z] = cx.iface.threads;
+            lines.push(format!("[numthreads({x}, {y}, {z})]"));
+            if let Some(w) = cx.iface.wave_size {
+                lines.push(format!("[WaveSize({w})]"));
+            }
+            params.push("uint3 vi_tid : SV_GroupThreadID".into());
+            params.push("uint3 vi_gid : SV_GroupID".into());
+            params.push("uint vi_gi : SV_GroupIndex".into());
+        }
+        Stage::Mesh => mesh_open(cx, &mut lines, &mut params)?,
+        Stage::Pixel => pixel_params(cx, &mut params),
+        Stage::Vertex => vertex_params(cx, &mut params),
+    }
+    lines.push(format!("void main({}) {{", params.join(", ")));
+    Ok(lines)
+}
+
+fn mesh_open(
+    cx: &mut Cx<'_>,
+    lines: &mut Vec<String>,
+    params: &mut Vec<String>,
+) -> Result<(), Refusal> {
+    let m = cx
+        .iface
+        .mesh
+        .ok_or(Refusal::Inconsistent("a mesh program without limits"))?;
+    let mut vert = vec!["float4 pos : SV_Position;".to_owned()];
+    vert.extend(cx.st.attrs.iter().map(|r| format!("uint4 a{r} : ATTR{r};")));
+    let mut prim = vec!["bool cull : SV_CullPrimitive;".to_owned()];
+    prim.extend(
+        cx.st
+            .prim_attrs
+            .iter()
+            .map(|r| format!("uint4 a{r} : ATTR{r};")),
+    );
+    cx.globals
+        .push(format!("struct VIVertex {{ {} }};", vert.join(" ")));
+    cx.globals
+        .push(format!("struct VIPrimitive {{ {} }};", prim.join(" ")));
+    cx.iface.parameters = cx
+        .st
+        .attrs
+        .iter()
+        .chain(&cx.st.prim_attrs)
+        .copied()
+        .collect();
+    let topo = if m.topology == 1 { "line" } else { "triangle" };
+    lines.push(format!("[numthreads({}, 1, 1)]", cx.iface.threads[0]));
+    lines.push(format!("[outputtopology(\"{topo}\")]"));
+    if let Some(w) = cx.iface.wave_size {
+        lines.push(format!("[WaveSize({w})]"));
+    }
+    params.push("uint3 vi_tid : SV_GroupThreadID".into());
+    params.push("uint3 vi_gid : SV_GroupID".into());
+    params.push("uint vi_gi : SV_GroupIndex".into());
+    params.push(format!(
+        "out vertices VIVertex vi_verts[{}]",
+        m.vertices.max(1)
+    ));
+    let idx = if m.topology == 1 { "uint2" } else { "uint3" };
+    params.push(format!(
+        "out indices {idx} vi_tris[{}]",
+        m.primitives.max(1)
+    ));
+    params.push(format!(
+        "out primitives VIPrimitive vi_prims[{}]",
+        m.primitives.max(1)
+    ));
+    Ok(())
+}
+
+fn pixel_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
+    for (bit, used) in cx.st.barycentrics.iter().enumerate() {
+        if *used {
+            let m = BARYCENTRICS[bit];
+            params.push(
+                format!("{m} float3 vi_bary{bit} : SV_Barycentrics{bit}")
+                    .trim()
+                    .to_owned(),
+            );
+        }
+    }
+    if cx.st.position {
+        params.push("float4 vi_pos : SV_Position".into());
+    }
+    if cx.st.front_face {
+        params.push("bool vi_front : SV_IsFrontFace".into());
+    }
+    for r in &cx.st.attrs {
+        params.push(format!("nointerpolation uint4 vi_a{r} : ATTR{r}"));
+    }
+    cx.iface.parameters = cx.st.attrs.iter().copied().collect();
+    for (&t, &ty) in &cx.st.targets {
+        params.push(format!("out {} vi_o{t} : SV_Target{t}", type_of(ty)));
+        cx.iface.pixel_outputs.push(PixelOutput::Target {
+            index: t,
+            component_type: ty,
+        });
+    }
+    if cx.st.depth {
+        params.push("out float vi_depth : SV_Depth".into());
+        cx.iface.pixel_outputs.push(PixelOutput::Depth);
+    }
+}
+
+fn vertex_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
+    if cx.st.vertex_id {
+        params.push("uint vi_vid : SV_VertexID".into());
+    }
+    if cx.st.instance_id {
+        params.push("uint vi_iid : SV_InstanceID".into());
+    }
+    for (row, (name, index, ty)) in &cx.st.inputs {
+        params.push(format!("{} vi_in{row} : {name}{index}", type_of(*ty)));
+        cx.iface.vertex_inputs.push(VertexInput {
+            register: *row,
+            semantic: name.clone(),
+            index: *index,
+            component_type: *ty,
+        });
+    }
+    params.push("out float4 vi_opos : SV_Position".into());
+    for r in &cx.st.attrs {
+        params.push(format!("out uint4 vi_oa{r} : ATTR{r}"));
+    }
+    cx.iface.parameters = cx.st.attrs.iter().copied().collect();
+}
+
+/// Lines at the top of the entry point: outputs cleared, the console
+/// lane index.
+pub(super) fn entry_init(cx: &Cx<'_>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (&t, &ty) in &cx.st.targets {
+        lines.push(format!("vi_o{t} = ({})0;", type_of(ty)));
+    }
+    if cx.st.depth {
+        lines.push("vi_depth = 0.0f;".into());
+    }
+    if cx.stage == Stage::Vertex {
+        lines.push("vi_opos = (float4)0;".into());
+        for r in &cx.st.attrs {
+            lines.push(format!("vi_oa{r} = (uint4)0;"));
+        }
+    }
+    let lane = match (cx.stage, cx.p.native.wave) {
+        (Stage::Compute | Stage::Mesh, WaveSize::Wave64) => "vi_gi & 63u",
+        (Stage::Compute | Stage::Mesh, WaveSize::Wave32) => "vi_gi & 31u",
+        _ => "WaveGetLaneIndex()",
+    };
+    lines.push(format!("vi_lane = {lane};"));
+    let _ = (HwStage::Cs, hex(0));
+    lines
+}
+
+/// Whether implicit derivatives exist: pixel programs, and compute
+/// groups whose threads form quads.
+pub(super) fn shader_has_derivatives(cx: &Cx<'_>) -> bool {
+    match cx.stage {
+        Stage::Pixel => true,
+        Stage::Compute => {
+            let [x, y, _] = cx.iface.threads;
+            x % 4 == 0 || (x * y) % 4 == 0
+        }
+        _ => false,
+    }
+}

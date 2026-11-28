@@ -29,6 +29,7 @@ pub mod container;
     reason = "loads the DXC DLLs and calls their COM interfaces"
 )]
 pub mod dxc;
+pub mod hlsl;
 pub mod ir;
 pub mod isa;
 pub mod resource;

@@ -22,7 +22,7 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -173,6 +173,12 @@ pub struct Dxc {
     path: PathBuf,
     slots: Slots,
 }
+
+/// The process's compiler, loaded on first use: the crate's one global.
+/// A static is never dropped, so the DLLs stay loaded for the process's
+/// life; DXC keeps per-thread state, and unloading it after many threads
+/// compiled with it can hang the loader.
+static SHARED: OnceLock<Result<Dxc, DxcError>> = OnceLock::new();
 
 impl std::fmt::Debug for Dxc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -343,6 +349,15 @@ impl Dxc {
     /// [`DxcError`] when there is none or it does not load.
     pub fn load() -> Result<Dxc, DxcError> {
         Dxc::load_from(&find()?)
+    }
+
+    /// The process's compiler ([`Dxc::load`] once, kept loaded).
+    ///
+    /// # Errors
+    ///
+    /// The error of the first load, on every call.
+    pub fn shared() -> Result<&'static Dxc, DxcError> {
+        SHARED.get_or_init(Dxc::load).as_ref().map_err(Clone::clone)
     }
 
     /// Loads `dxcompiler.dll` at `path` and the `dxil.dll` beside it.
