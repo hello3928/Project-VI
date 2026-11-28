@@ -533,7 +533,10 @@ impl<'a> Cx<'a> {
             line.push(';');
             lines.push(line);
         }
-        for d in &self.addr_vars {
+        let mut addr_vars = self.addr_vars.clone();
+        addr_vars.sort_unstable();
+        addr_vars.dedup();
+        for d in &addr_vars {
             lines.push(format!("uint d{d} = 0u;"));
         }
         for (i, &s) in self.stored.iter().enumerate() {
