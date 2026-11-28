@@ -12,7 +12,7 @@
 
 /// One address bit of a pattern: the X, Y and Z coordinate bits whose XOR
 /// it is, as masks.
-pub(super) type Pattern = [u16; 3];
+pub(crate) type Pattern = [u16; 3];
 
 /// The coordinate axis a pattern letter names.
 const fn axis(letter: u8) -> usize {
@@ -94,6 +94,19 @@ pub(super) const MICRO_D: [Micro; 5] = [
     bits("0  0  0  0  X0 Y0 X1 Y1"),
 ];
 
+/// Thin render (`_R`) micro tiles by log2 element size: standard for 1-
+/// and 2-byte elements, display for the rest.
+pub(super) const MICRO_R: [Micro; 5] = [MICRO_S[0], MICRO_S[1], MICRO_D[2], MICRO_D[3], MICRO_D[4]];
+
+/// Thin depth (`_Z`) micro tiles by log2 element size: X and Y in turn.
+pub(super) const MICRO_Z: [Micro; 5] = [
+    bits("X0 Y0 X1 Y1 X2 Y2 X3 Y3"),
+    bits("0  X0 Y0 X1 Y1 X2 Y2 X3"),
+    bits("0  0  X0 Y0 X1 Y1 X2 Y2"),
+    bits("0  0  0  X0 Y0 X1 Y1 X2"),
+    bits("0  0  0  0  X0 Y0 X1 Y1"),
+];
+
 /// Thick (3D) standard micro tiles by log2 element size.
 pub(super) const MICRO_THICK: [Micro; 5] = [
     bits("X0 X1 Z0 Y0 Z1 Y1 X2 Z2"),
@@ -101,6 +114,16 @@ pub(super) const MICRO_THICK: [Micro; 5] = [
     bits("0  0  X0 Y0 Z0 Y1 X1 Z1"),
     bits("0  0  0  X0 Z0 Y0 X1 Z1"),
     bits("0  0  0  0  Z0 Y0 X0 Z1"),
+];
+
+/// Thick (3D) display micro tiles by log2 element size (`64KB_D_X` on a
+/// volume).
+pub(super) const MICRO_THICK_D: [Micro; 5] = [
+    bits("X0 X1 Z0 Y0 Y1 Z1 X2 Z2"),
+    bits("0  X0 Z0 Y0 X1 Z1 Y1 Z2"),
+    bits("0  0  X0 Y0 X1 Z0 Y1 Z1"),
+    bits("0  0  0  X0 Y0 Z0 X1 Z1"),
+    bits("0  0  0  0  X0 Z0 Y0 Z1"),
 ];
 
 #[cfg(test)]
@@ -118,7 +141,15 @@ mod tests {
     /// used from 0 up.
     #[test]
     fn every_micro_tile_covers_256_bytes_once() {
-        for tables in [&MICRO_S, &MICRO_D, &MICRO_THICK] {
+        let all = [
+            &MICRO_S,
+            &MICRO_D,
+            &MICRO_R,
+            &MICRO_Z,
+            &MICRO_THICK,
+            &MICRO_THICK_D,
+        ];
+        for tables in all {
             for (e, micro) in tables.iter().enumerate() {
                 for (bit, term) in micro.iter().enumerate() {
                     let ones: u32 = term.iter().map(|m| m.count_ones()).sum();

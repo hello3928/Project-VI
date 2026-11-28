@@ -255,10 +255,11 @@ impl Layout {
             c.tail_y = tail.y;
         }
         (c.xy_bits, c.z_bits) = packed(eq);
+        c.xor_in = self.pipe_bank_xor();
         if self.desc().dimension != Dimension::D3 {
             // One array slice: its Z bits are the same for every thread.
             c.bd_log2 = 0;
-            c.xor_in = eq.axes[2].deposit(sub.slice);
+            c.xor_in ^= eq.axes[2].deposit(sub.slice);
         }
         Ok(c)
     }

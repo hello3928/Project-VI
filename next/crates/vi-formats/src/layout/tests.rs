@@ -227,13 +227,15 @@ fn multisampled_surfaces_are_sized_but_not_addressed() {
     }
 }
 
-/// 4-byte depth in 128x128 blocks; the XOR modes have a size but no
-/// addresses.
+/// 4-byte depth in 128x128 blocks; the XOR modes are sized as the plain
+/// ones are.
 #[test]
 fn xor_modes_are_sized_like_their_plain_counterparts() {
     let l = Layout::new(&desc(1920, 1080, 1, 4, SwizzleMode::Sw64kbZX)).unwrap();
     assert_eq!(l.size(), 1920 * 1152 * 4);
-    assert!(!l.is_addressable());
+    assert!(l.is_addressable());
+    let none = Layout::new(&desc(1920, 1080, 1, 4, SwizzleMode::Sw4kbRX)).unwrap();
+    assert!(!none.is_addressable(), "no GFX10 pattern for 4KB_R_X");
     for (plain, xor) in [
         (SwizzleMode::Sw4kbS, SwizzleMode::Sw4kbSX),
         (SwizzleMode::Sw4kbD, SwizzleMode::Sw4kbDX),

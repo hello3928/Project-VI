@@ -13,12 +13,17 @@
 //! `ComputeSurfaceAddrFromCoordMacroTiled`). addrlib is Copyright (C)
 //! 2007-2026 Advanced Micro Devices, Inc., MIT licence.
 //!
+//! Addresses in the pipe and bank XOR modes follow the console GPU's
+//! configuration ([`AddrConfig`]: Series X unless a caller names another)
+//! and the surface's own pipe and bank XOR ([`Layout::with_pipe_bank_xor`],
+//! 0 unless a caller gives one).
+//!
 //! Not here: compression metadata planes (HTILE, CMASK, FMASK, DCC),
-//! separate stencil planes, and addresses in the pipe and bank XOR modes
-//! (see [`crate::swizzle`]).
+//! separate stencil planes, and addresses of multisampled surfaces and of
+//! `4KB_R_X` (see [`crate::swizzle`]).
 
 use crate::desc::MAX_MIPS;
-use crate::swizzle::{Equation, MicroOrder, equation};
+use crate::swizzle::{AddrConfig, Equation, MicroOrder, PIPE_INTERLEAVE_LOG2, equation};
 use crate::{DescError, Dimension, SurfaceDesc, SwizzleMode};
 
 /// Where a mip in the mip tail sits inside the tail block.
@@ -66,6 +71,10 @@ pub struct Layout {
     first_tail_mip: u32,
     mips: [MipLayout; MAX_MIPS as usize],
     equation: Option<Equation>,
+    config: AddrConfig,
+    /// The surface's pipe and bank XOR, as the bits inside a block it
+    /// toggles in every address (0 outside the XOR modes).
+    pipe_bank_xor: u32,
 }
 
 /// 256-byte micro tile extents in elements by log2 element size: thin 2D,
@@ -107,21 +116,57 @@ struct TailRule {
 }
 
 impl Layout {
-    /// The layout of `desc`.
+    /// The layout of `desc` on Xbox Series X ([`AddrConfig::SERIES_X`]).
     ///
     /// # Errors
     ///
     /// The [`DescError`] of a description that makes no surface.
     pub fn new(desc: &SurfaceDesc) -> Result<Layout, DescError> {
+        Layout::for_config(desc, AddrConfig::SERIES_X)
+    }
+
+    /// The layout of `desc` on a GPU of configuration `config` (only the
+    /// XOR modes' addresses depend on it).
+    ///
+    /// # Errors
+    ///
+    /// The [`DescError`] of a description that makes no surface.
+    pub fn for_config(desc: &SurfaceDesc, config: AddrConfig) -> Result<Layout, DescError> {
         desc.validate()?;
         if desc.mode == SwizzleMode::Linear {
-            Layout::linear(desc)
+            Layout::linear(desc, config)
         } else {
-            Layout::tiled(desc)
+            Layout::tiled(desc, config)
         }
     }
 
-    fn empty(desc: SurfaceDesc, block: [u32; 3], thick: bool, alignment: u64) -> Layout {
+    /// The layout with the surface's pipe and bank XOR `value` (addrlib's
+    /// `pipeBankXor`: the pipe bits, then the bank bits above two column
+    /// bits), as the low bits of an image view's base address field (the
+    /// address over 256) carry it on a block-aligned surface. It toggles
+    /// the bits inside every block from bit 8 up, masked as the
+    /// block size allows; a mode without XOR ignores it. The console's
+    /// runtime is not known to give a placed texture one; [`Layout::new`]
+    /// takes 0.
+    #[must_use]
+    pub fn with_pipe_bank_xor(mut self, value: u32) -> Layout {
+        let block_log2 = self.desc.mode.block_log2();
+        self.pipe_bank_xor = if self.desc.mode.is_xor() {
+            let kept = value & self.config.pipe_bank_mask(block_log2);
+            (kept << PIPE_INTERLEAVE_LOG2) & ((1 << block_log2) - 1)
+        } else {
+            0
+        };
+        self
+    }
+
+    fn empty(
+        desc: SurfaceDesc,
+        block: [u32; 3],
+        thick: bool,
+        alignment: u64,
+        config: AddrConfig,
+    ) -> Layout {
         Layout {
             desc,
             block,
@@ -133,18 +178,20 @@ impl Layout {
             first_tail_mip: desc.mips,
             mips: [MipLayout::default(); MAX_MIPS as usize],
             equation: None,
+            config,
+            pipe_bank_xor: 0,
         }
     }
 
     /// `HwlComputeSurfaceInfoLinear`: rows aligned to 256 bytes, mips
     /// packed smallest first; each depth slice of a 3D surface holds the
     /// whole chain.
-    fn linear(d: &SurfaceDesc) -> Result<Layout, DescError> {
+    fn linear(d: &SurfaceDesc, config: AddrConfig) -> Result<Layout, DescError> {
         let bpe = u64::from(d.element.bytes());
         let align = 256 / d.element.bytes();
         let side = d.texels.side();
         let volume = d.dimension == Dimension::D3;
-        let mut layout = Layout::empty(*d, [align, 1, 1], false, 256);
+        let mut layout = Layout::empty(*d, [align, 1, 1], false, 256, config);
         let mut offset = 0u64;
         for i in (0..d.mips).rev() {
             let rows = padded_elements(d.height, i, side);
@@ -171,7 +218,7 @@ impl Layout {
         Ok(layout)
     }
 
-    fn tiled(d: &SurfaceDesc) -> Result<Layout, DescError> {
+    fn tiled(d: &SurfaceDesc, config: AddrConfig) -> Result<Layout, DescError> {
         let block_log2 = d.mode.block_log2();
         let thick = d.dimension == Dimension::D3
             && matches!(
@@ -179,7 +226,7 @@ impl Layout {
                 MicroOrder::Standard | MicroOrder::Display
             );
         let block = block_extent(d, block_log2, thick);
-        let mut layout = Layout::empty(*d, block, thick, 1 << block_log2);
+        let mut layout = Layout::empty(*d, block, thick, 1 << block_log2, config);
         let per_slab_slice = if d.mips == 1 {
             layout.place_single()?
         } else {
@@ -190,7 +237,16 @@ impl Layout {
         layout.slices = d.depth_or_array.div_ceil(block[2]);
         layout.size = mul(layout.slice_size, u64::from(layout.slices))?;
         if d.samples.count() == 1 {
-            layout.equation = equation(d.mode, d.element.log2(), thick);
+            layout.equation = equation(d.mode, d.element.log2(), thick, config);
+        }
+        if d.mode.is_xor() && layout.equation.is_some() {
+            // The configuration and the surface's pipe and bank XOR are not
+            // known for certain (`swizzle/xor.rs`); say which are assumed.
+            tracing::debug!(
+                mode = ?d.mode,
+                config = config.name(),
+                "an XOR-mode layout assumes this GPU configuration, and no pipe and bank XOR unless given one"
+            );
         }
         Ok(layout)
     }
@@ -442,8 +498,8 @@ pub enum AccessError {
         /// The slices a copy may name.
         slices: u32,
     },
-    /// The layout has no address equation here: a pipe and bank XOR mode
-    /// or a multisampled surface.
+    /// The layout has no address equation here: a multisampled surface,
+    /// or `4KB_R_X` (no GFX10 pattern is known for it).
     #[error("{0:?} surfaces are not addressed here")]
     Unaddressable(SwizzleMode),
     /// The tiled buffer is smaller than the surface.
@@ -544,15 +600,28 @@ impl Layout {
         })
     }
 
-    /// The address equation of a block; `None` for linear, XOR and
-    /// multisampled layouts.
+    /// The address equation of a block; `None` for linear, multisampled
+    /// and `4KB_R_X` layouts.
     #[must_use]
     pub fn equation(&self) -> Option<&Equation> {
         self.equation.as_ref()
     }
 
+    /// The GPU configuration the XOR modes' addresses follow.
+    #[must_use]
+    pub fn config(&self) -> AddrConfig {
+        self.config
+    }
+
+    /// The bits inside a block the surface's pipe and bank XOR toggles in
+    /// every address ([`Layout::with_pipe_bank_xor`]).
+    #[must_use]
+    pub fn pipe_bank_xor(&self) -> u32 {
+        self.pipe_bank_xor
+    }
+
     /// Whether [`Layout::element_offset`] and the copies work: linear, and
-    /// the single-sampled modes without pipe or bank XOR.
+    /// every single-sampled tiled mode but `4KB_R_X`.
     #[must_use]
     pub fn is_addressable(&self) -> bool {
         self.desc.mode == SwizzleMode::Linear || self.equation.is_some()
@@ -626,12 +695,17 @@ impl Layout {
     }
 
     /// A tiled address inside a slice from its row and column parts: the
-    /// block offsets add, the bits inside the block XOR.
+    /// block offsets add, the bits inside the block XOR, with the
+    /// surface's pipe and bank XOR.
     pub(crate) fn combine(&self, row: u64, column: u64) -> u64 {
         let inside = self.alignment - 1;
-        (row & !inside) + (column & !inside) + ((row ^ column) & inside)
+        let xor = u64::from(self.pipe_bank_xor);
+        (row & !inside) + (column & !inside) + ((row ^ column ^ xor) & inside)
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod xor_tests;

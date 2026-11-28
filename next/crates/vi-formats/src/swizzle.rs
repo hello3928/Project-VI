@@ -13,14 +13,18 @@
 //! MIT licence; it is the interoperability reference here, not a source
 //! of code.
 //!
-//! The pipe and bank XOR modes (`_X`, `_T`) have a layout here but no
-//! equation: their addresses depend on the GPU's pipe and bank
-//! configuration, which differs between Series X and Series S.
+//! The pipe and bank XOR modes (`_X`, `_T`) take their patterns from the
+//! GPU's pipe and packer configuration (`swizzle/xor.rs`, [`AddrConfig`]). Every
+//! single-sampled mode has an equation but `4KB_R_X`, for which addrlib
+//! has no GFX10 pattern.
 
 mod pattern;
+mod xor;
 
 use crate::DescError;
-use pattern::{MICRO_D, MICRO_S, MICRO_THICK, Pattern};
+pub(crate) use pattern::Pattern;
+use pattern::{MICRO_D, MICRO_S, MICRO_THICK};
+pub use xor::{AddrConfig, PIPE_INTERLEAVE_LOG2};
 
 /// A GFX10 swizzle mode, as the hardware numbers it (addrlib's `ADDR_SW_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -320,10 +324,43 @@ impl Equation {
 const THIN_ORDER: [usize; 2] = [1, 0];
 const THICK_ORDER: [usize; 3] = [1, 0, 2];
 
-/// The equation of a non-XOR tiled mode for elements of 2^`element_log2`
-/// bytes, thin or thick; `None` for linear and the XOR modes.
+/// The equation of tiled mode `mode` for elements of 2^`element_log2`
+/// bytes, thin or thick, under `config` (which only the XOR modes read);
+/// `None` for linear, `4KB_R_X`, and element sizes past 16 bytes.
 #[must_use]
-pub fn equation(mode: SwizzleMode, element_log2: u32, thick: bool) -> Option<Equation> {
+pub fn equation(
+    mode: SwizzleMode,
+    element_log2: u32,
+    thick: bool,
+    config: AddrConfig,
+) -> Option<Equation> {
+    Some(Equation::from_pattern(&pattern_of(
+        mode,
+        element_log2,
+        thick,
+        config,
+    )?))
+}
+
+/// The pattern [`equation`] is made from: address bit `i` is the XOR of
+/// the coordinate bits `pattern[i]` names (the bits past the block are
+/// empty).
+pub(crate) fn pattern_of(
+    mode: SwizzleMode,
+    element_log2: u32,
+    thick: bool,
+    config: AddrConfig,
+) -> Option<[Pattern; 16]> {
+    if mode.is_xor() {
+        xor::pattern(mode, element_log2, thick, config)
+    } else {
+        plain_pattern(mode, element_log2, thick)
+    }
+}
+
+/// The pattern of a tiled mode without XOR: its micro tile, then Y, X (and
+/// Z) bits in turn up to the block's size.
+fn plain_pattern(mode: SwizzleMode, element_log2: u32, thick: bool) -> Option<[Pattern; 16]> {
     let info = mode.info();
     if info.xor || info.block_log2 == 0 {
         return None;
@@ -347,7 +384,7 @@ pub fn equation(mode: SwizzleMode, element_log2: u32, thick: bool) -> Option<Equ
         term[axis] = 1 << next[axis];
         next[axis] += 1;
     }
-    Some(Equation::from_pattern(&terms[..block_log2]))
+    Some(terms)
 }
 
 #[cfg(test)]
@@ -388,7 +425,7 @@ mod tests {
     /// 2, 3, 6, 9, 11, 13, 15 and y bits to 4, 5, 7, 8, 10, 12, 14.
     #[test]
     fn a_64k_display_equation_spot_check() {
-        let eq = equation(SwizzleMode::Sw64kbD, 2, false).unwrap();
+        let eq = equation(SwizzleMode::Sw64kbD, 2, false, AddrConfig::SERIES_X).unwrap();
         let bits = |axis: &AxisBits| -> Vec<u32> {
             let used = axis.masks().iter().take_while(|&&m| m != 0);
             used.map(|m| m.trailing_zeros()).collect()
@@ -418,15 +455,32 @@ mod tests {
     }
 
     #[test]
-    fn xor_and_linear_modes_have_no_equation() {
-        for mode in SwizzleMode::ALL {
-            let has = equation(mode, 2, false).is_some();
-            assert_eq!(
-                has,
-                !mode.is_xor() && mode != SwizzleMode::Linear,
-                "{mode:?}"
-            );
+    fn every_tiled_mode_but_4k_render_has_an_equation() {
+        for config in [AddrConfig::SERIES_X, AddrConfig::SERIES_S] {
+            for mode in SwizzleMode::ALL {
+                let has = equation(mode, 2, false, config).is_some();
+                let none = [SwizzleMode::Linear, SwizzleMode::Sw4kbRX];
+                assert_eq!(has, !none.contains(&mode), "{mode:?}");
+            }
+            assert!(equation(SwizzleMode::Sw4kbS, 5, false, config).is_none());
+            assert!(equation(SwizzleMode::Sw64kbRX, 5, false, config).is_none());
         }
-        assert!(equation(SwizzleMode::Sw4kbS, 5, false).is_none());
+    }
+
+    /// A 128x128 block of 4-byte elements in `64KB_R_X` on Series X: X7
+    /// (the next block's first column) toggles address bits 8 and 15
+    /// (`Y4^X7^Y7`, `Y6^X7`), and an array slice's Z0 toggles bit 11
+    /// (`Z0^X5^Y6`).
+    #[test]
+    fn a_64k_render_xor_spot_check() {
+        let eq = equation(SwizzleMode::Sw64kbRX, 2, false, AddrConfig::SERIES_X).unwrap();
+        assert_eq!(eq.offset(128, 0, 0), (1 << 8) | (1 << 15));
+        assert_eq!(eq.offset(0, 0, 1), 1 << 11);
+        assert_eq!(eq.offset(1, 0, 0), 1 << 2);
+        assert_eq!(eq.address_bit(8), [1 << 7, (1 << 4) | (1 << 7), 0]);
+        assert_eq!(eq.contiguous_log2(2), 2);
+        // Series S XORs other bits.
+        let s = equation(SwizzleMode::Sw64kbRX, 2, false, AddrConfig::SERIES_S).unwrap();
+        assert_eq!(s.offset(128, 0, 0), (1 << 11) | (1 << 15));
     }
 }
