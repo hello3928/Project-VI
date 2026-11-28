@@ -227,6 +227,15 @@ impl SectionHeaps {
         }
     }
 
+    /// The mapping holding title memory `at..at + len` if it is open
+    /// already, counted once more; never opens one. Give it back with
+    /// [`SectionHeaps::release`].
+    #[must_use]
+    pub fn use_existing(&self, at: u64, len: u64) -> Option<Arc<SectionBuffer>> {
+        let (base, bytes) = mapping(at, len).ok()?;
+        self.use_open(base, bytes)
+    }
+
     /// The open mapping at `base`, `bytes` long, counted once more.
     fn use_open(&self, base: u64, bytes: u64) -> Option<Arc<SectionBuffer>> {
         use_in(&mut self.lock(), base, bytes)

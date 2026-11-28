@@ -136,6 +136,9 @@ pub fn execute(
     println!("started        main thread, {} KiB of stack", stack >> 10);
     let code = wait_for_end(rt);
     println!("title ended    code {code:#x}");
+    if vi_gpu::xbox::write_exit_capture() {
+        println!("captured       the last frame read back");
+    }
     let clean = tear_down(rt, images, &crash);
     drop((main, timers, crash));
     Ok(Ending { code, clean })
