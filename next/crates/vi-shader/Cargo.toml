@@ -13,6 +13,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# The old translator: the oracle the decoder is compared with.
+pvi-shader = { path = "../../../crates/pvi-shader" }
 
 [lints]
 workspace = true
