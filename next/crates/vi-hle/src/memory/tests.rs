@@ -270,7 +270,7 @@ fn scattered_mappings_group_consecutive_addresses_and_unmap_on_page_0() {
     let addresses = [at, at + PAGE, at + 4 * PAGE, at + 5 * PAGE];
     // SAFETY: our own arrays of four.
     unsafe { map_scatter(&memory, addresses.as_ptr(), 4, pages.as_ptr()) }.unwrap();
-    assert_eq!(memory.stats().console.views, 2, "two runs");
+    assert_eq!(memory.stats().console.views, 4, "one view per page");
     poke(at + 5 * PAGE, 9);
     let clear = [0, pages[1], 0, 0];
     // SAFETY: as above.

@@ -96,7 +96,7 @@ fn a_physical_page_mapped_at_two_addresses_shows_one_write_at_both() {
     );
     assert_eq!(memory.lookup(page(a, 2)), memory.lookup(page(b, 1)));
     let stats = memory.stats();
-    assert_eq!(stats.views, 2, "consecutive pages map as one view");
+    assert_eq!(stats.views, 4, "one view per page");
     assert_eq!((stats.sections, stats.physical_pages), (1, 3));
     memory.free_pages(&numbers).unwrap();
     memory.release(a).unwrap();
@@ -123,6 +123,47 @@ fn unmapping_the_middle_of_a_view_keeps_its_ends() {
     assert_eq!((first, offset.get()), (last, 3 * PAGE_SIZE));
     assert_eq!((memory.stats().views, memory.stats().sections), (2, 1));
     memory.release(at).unwrap();
+    assert_empty(&memory);
+}
+
+#[test]
+fn physical_pages_are_one_view_each_and_change_alone() {
+    let (mut memory, _arenas) = memory();
+    let numbers = pages(&mut memory, 4);
+    let at = reserve(&mut memory, 3);
+    memory.map_pages(at, &numbers[..3]).unwrap();
+    memory.write(page(at, 0), &[1]).unwrap();
+    memory.write(page(at, 2), &[3]).unwrap();
+    // The same pages again keep their views.
+    memory.map_pages(at, &numbers[..3]).unwrap();
+    // Another page in the middle: that view alone goes and comes.
+    memory.map_pages(page(at, 1), &numbers[3..]).unwrap();
+    let stats = memory.stats();
+    assert_eq!((stats.views, stats.peak_views), (3, 3), "no view cut");
+    write_physical(&resolve(&memory, &numbers[3..]), 0, &[9]).unwrap();
+    assert_eq!(byte_at(&memory, page(at, 1)), 9, "the new page shows");
+    memory.unmap(page(at, 1), PAGE_SIZE).unwrap();
+    assert_eq!(
+        (byte_at(&memory, at), byte_at(&memory, page(at, 2))),
+        (1, 3)
+    );
+    assert_eq!((memory.stats().views, memory.stats().peak_views), (2, 3));
+    memory.release(at).unwrap();
+    memory.free_pages(&numbers).unwrap();
+    assert_empty(&memory);
+}
+
+#[test]
+fn physical_pages_over_a_whole_committed_view_replace_it_without_a_cut() {
+    let (mut memory, _arenas) = memory();
+    let at = reserve(&mut memory, 4);
+    memory.commit(page(at, 1), 2 * PAGE_SIZE).unwrap();
+    let numbers = pages(&mut memory, 4);
+    memory.map_pages(at, &numbers).unwrap();
+    let stats = memory.stats();
+    assert_eq!((stats.views, stats.peak_views, stats.sections), (4, 4, 1));
+    memory.release(at).unwrap();
+    memory.free_pages(&numbers).unwrap();
     assert_empty(&memory);
 }
 

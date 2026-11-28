@@ -194,6 +194,42 @@ impl Arena {
         Ok(())
     }
 
+    /// Unmaps the views of more than one page (committed memory) that
+    /// overlap `[at, at + len)`, cutting those that reach outside it; the
+    /// one-page views in it stay.
+    ///
+    /// # Errors
+    /// As [`Arena::unmap`].
+    pub(crate) fn unmap_wide(
+        &mut self,
+        sections: &mut Sections,
+        at: TitleAddress,
+        len: u64,
+    ) -> Result<()> {
+        let end = at.get() + len;
+        let mut from = at;
+        // Each pass moves past one view; at most one per page of the range.
+        for _ in 0..=len / PAGE_SIZE {
+            if from.get() >= end {
+                break;
+            }
+            let Some(view) = self.space.first_view_in(from, end - from.get()) else {
+                break;
+            };
+            let view_end = view.at.get() + view.len;
+            if view.len > PAGE_SIZE {
+                let start = view.at.get().max(at.get());
+                self.unmap(
+                    sections,
+                    TitleAddress::new(start),
+                    view_end.min(end) - start,
+                )?;
+            }
+            from = TitleAddress::new(view_end);
+        }
+        Ok(())
+    }
+
     /// Unmaps `view`, which overlaps `[at, at + len)`, and maps its parts
     /// outside the range again.
     fn unmap_view(
@@ -207,7 +243,11 @@ impl Arena {
         // The parts of a view reaching outside the range show nothing
         // until they are mapped again (`gaps`).
         let outside = view.at.get() < at.get() || view.at.get() + view.len > at.get() + len;
-        let gap = outside.then(|| Gap::open(view.at, view.len));
+        let gap = if outside {
+            Some(Gap::open(view.at, view.len)?)
+        } else {
+            None
+        };
         self.space.unmap(view.at)?;
         sections.view_unmapped();
         let kept = match section {
