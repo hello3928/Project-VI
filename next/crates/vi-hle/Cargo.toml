@@ -9,6 +9,16 @@ publish.workspace = true
 
 [dependencies]
 vi-core.workspace = true
+vi-image.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Globalization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_Performance",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

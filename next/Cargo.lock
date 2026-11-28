@@ -604,7 +604,11 @@ name = "vi-hle"
 version = "0.1.0"
 dependencies = [
  "tempfile",
+ "thiserror",
+ "tracing",
  "vi-core",
+ "vi-image",
+ "windows-sys",
 ]
 
 [[package]]
