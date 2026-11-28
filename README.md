@@ -8,7 +8,7 @@ Started from [Marvisak/VIctory](https://github.com/Marvisak/VIctory), and going 
 
 [![Status](https://img.shields.io/badge/status-pre--alpha-orange?style=for-the-badge)](#-status)
 [![World FPS](https://img.shields.io/badge/world-~1%E2%80%934.5%20fps-red?style=for-the-badge)](#-performance)
-[![Shaders](https://img.shields.io/badge/shaders-99.7%25%20translated-brightgreen?style=for-the-badge)](#-translation-coverage)
+[![Shaders](https://img.shields.io/badge/shaders-98.6%25%20on%20NVIDIA-brightgreen?style=for-the-badge)](#-translation-coverage)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=for-the-badge)](LICENSE)
 
 [![Rust](https://img.shields.io/badge/rust-1.98.1-dea584?logo=rust&logoColor=white)](rust-toolchain.toml)
@@ -87,18 +87,22 @@ Shaders are the part most likely to break a picture: a program that doesn't tran
 
 ### On a 32-lane GPU (NVIDIA, Intel)
 
-NVIDIA and Intel GPUs run 32 lanes per wave. Some console compute programs assume 64, and those need extra translation work.
+NVIDIA and Intel GPUs run 32 lanes per wave. Console compute programs that need 64 run as two 32-lane halves (the wave64 PRs, merged); vertex, pixel and mesh waves are sized by the driver.
 
-| Stage | `main`-based stack | With the wave64 PRs | Coverage with the PRs |
-|---|---:|---:|---|
-| Vertex + pixel | 14,246 / 14,247 | 14,246 / 14,247 | `████████████████████` 99.99 % |
-| Mesh | 8,765 / 8,765 | 8,765 / 8,765 | `████████████████████` 100 % |
-| Compute | 2,597 / 2,682 (96.8 %) | 2,657 / 2,682 | `████████████████████` 99.1 % |
-| **All programs** | **25,608 / 25,694 (99.67 %)** | **25,668 / 25,694** | `████████████████████` **99.90 %** |
+Measured on an RTX 3060 (driver 616.92, Windows 11, title 1.0.2.1): `pvi translate --validate --pipelines` over `shaders.rpf`, the executable and the title DLLs, every program checked by the validator and created as a pipeline on the GPU.
 
-- 50 programs are refused in the world on a 32-lane GPU. With the wave64 PRs ([#2176](https://github.com/Marvisak/VIctory/issues/2176) → [#2711](https://github.com/Marvisak/VIctory/issues/2711) → [#2925](https://github.com/Marvisak/VIctory/issues/2925), plus [#2999](https://github.com/Marvisak/VIctory/issues/2999) and [#2363](https://github.com/Marvisak/VIctory/issues/2363)), 6 remain. Each of those has open PRs.
-- These numbers were emitted but **not validated**, measured on a Linux/Wine test stack. [Upstream #3502](https://github.com/Marvisak/VIctory/issues/3502) tracks them.
-- A **validated** census on native Windows with an RTX 3060 is on the [roadmap](#-roadmap).
+| Stage | Before the wave64 PRs | Now: validated | Now: pipelines | Coverage (pipelines) |
+|---|---:|---:|---:|---|
+| Vertex + pixel | 14,258 | 14,258 | 14,258 / 14,259 | `████████████████████` 99.99 % |
+| Mesh | 8,765 | 8,694 | 8,765 / 8,765 | `████████████████████` 100 % |
+| Compute | 2,328 | 2,398 | 2,398 / 2,763 | `█████████████████░░░` 86.8 % |
+| **All programs** | **25,351 (98.31 %)** | **25,350 (98.31 %)** | **25,421 / 25,787** | `████████████████████` **98.58 %** |
+
+- **Compute:** +70 pipelines over `main` before the merge, program by program, and none lost. Every compute program that emits now also validates (1,985 did before).
+- **Still refused, compute:** 345 programs exchange data across the two halves (149 one-wave LDS without a barrier point, 114 64-bit masks read as data, 82 cross-half operations). `PVI_WAVE32_APPROX=1` translates them approximately (a ballot counts 32 lanes, not 64), so it stays off by default. 20 more need other translation work.
+- **Mesh:** 71 programs fail validation (vertex plus primitive output over 32 KB, a D3D12 limit), though the driver creates their pipelines.
+- 195 geometry programs (not counted above) address a resource through an SGPR that is no root parameter.
+- The validator is the Windows SDK's (10.0.26100). Upstream's emitted-only census is in [#3502](https://github.com/Marvisak/VIctory/issues/3502).
 
 ---
 
@@ -158,15 +162,16 @@ Source: [#3425](https://github.com/Marvisak/VIctory/issues/3425). That issue als
 - [x] `cargo xtask pgo`: profile-guided builds trained on your own machine ([details](#-profile-guided-builds-pgo))
 - [x] **NVIDIA heap cap.** NVIDIA allows 1,000,000 descriptors, and VIctory asked for 2,097,152. Six candidate fixes were tested on an RTX 3060; [#2461](https://github.com/Marvisak/VIctory/issues/2461) is merged, plus [#2937](https://github.com/Marvisak/VIctory/issues/2937)'s test-crash fix
 - [ ] **Two NVIDIA shader-test failures** no PR fixes: the stride read by element, and gathers at a level
-- [ ] **Validated 32-lane shader census** on native Windows: `translate --validate --pipelines`
+- [x] **Validated 32-lane shader census** on native Windows: `translate --validate --pipelines` (see [Translation coverage](#-translation-coverage))
+- [x] **Wave64 compute on 32-lane GPUs** ([#2176](https://github.com/Marvisak/VIctory/issues/2176) → [#2711](https://github.com/Marvisak/VIctory/issues/2711) → [#2925](https://github.com/Marvisak/VIctory/issues/2925), with [#2118](https://github.com/Marvisak/VIctory/issues/2118), [#2999](https://github.com/Marvisak/VIctory/issues/2999) and [#2363](https://github.com/Marvisak/VIctory/issues/2363)): +70 compute pipelines, none lost
 - [ ] **Native Windows frame budget** on the RTX 3060, in the same form as [#3425](https://github.com/Marvisak/VIctory/issues/3425)
 - [x] **PGO trained on game runs:** the profile is written before the title's process ends
 
 ### Project VI: next
 
-- [ ] **Wave64 compute on 32-lane GPUs** ([#2176](https://github.com/Marvisak/VIctory/issues/2176) → [#2711](https://github.com/Marvisak/VIctory/issues/2711) → [#2925](https://github.com/Marvisak/VIctory/issues/2925))
+- [ ] **Exact cross-half compute on 32-lane GPUs:** the 345 programs that exchange across the halves, translated exactly instead of refused or approximated
 - [ ] **Video memory growth** over long sessions ([#3505](https://github.com/Marvisak/VIctory/issues/3505)): find what grows and fix it
-- [ ] **Our own shader translation:** the 6 programs still refused on 32-lane GPUs (`v_cvt_f32_f64`, lane masks read as data, `v_permlanex16_b32`, barycentrics read directly)
+- [ ] **Our own shader translation:** the 21 programs refused for other reasons (lane-mask joins of untracked masks, lane masks read as data, `v_permlanex16_b32`, a partial-channel image store, barycentrics read directly), and the 71 mesh programs over the 32 KB output limit
 - [ ] **Rewrite the CPU hot paths** (copy-back, change checks, heap mirroring, lock contention), measured against today's code
 - [ ] Merge upstream perf PRs where they measure best on our hardware
 
