@@ -113,10 +113,12 @@ fn the_stand_in_title_runs_to_its_exit_code_and_everything_is_released() {
         crashes.is_file(),
         "the crash log is made in the title's data"
     );
-    assert_eq!(
-        std::fs::metadata(&crashes).unwrap().len(),
-        0,
-        "and stays empty"
+    let log = std::fs::read_to_string(&crashes).unwrap();
+    assert!(!log.contains(" exception "), "and records no fault: {log}");
+    assert!(
+        log.contains(" s] reporting from ")
+            && log.contains(" s] title ended with code 0x2a; teardown follows"),
+        "only when reporting began and when the title ended: {log}"
     );
 }
 

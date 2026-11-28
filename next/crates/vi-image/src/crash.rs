@@ -8,6 +8,10 @@
 //! instructions, division by zero, stack overflow, breakpoints), always
 //! continues the search, and stops after [`MAX_REPORTS`] reports.
 //!
+//! Several runs may append to one log, so every line the reporter writes
+//! starts with the process id and the time since installation, and an
+//! installation starts with a line saying when it began.
+//!
 //! The handler does not allocate: it formats into a buffer made at install
 //! time, guarded by a lock it only tries for a bounded time, and writes the
 //! report with one append to a file opened at install time. Modules are
@@ -37,7 +41,10 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetCurrentThreadStackLimits};
+use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, GetCurrentThreadId, GetCurrentThreadStackLimits,
+};
 
 use crate::{ImageError, MappedImage};
 
@@ -103,6 +110,8 @@ struct Aligned(CONTEXT);
 /// The process-wide reporter state.
 struct State {
     installed: AtomicBool,
+    /// `GetTickCount64` at installation.
+    started_ms: AtomicU64,
     reports: AtomicU64,
     dropped: AtomicU64,
     modules: [ModuleSlot; MAX_MODULES],
@@ -113,6 +122,7 @@ struct State {
 
 static STATE: State = State {
     installed: AtomicBool::new(false),
+    started_ms: AtomicU64::new(0),
     reports: AtomicU64::new(0),
     dropped: AtomicU64::new(0),
     modules: [const { ModuleSlot::new() }; MAX_MODULES],
@@ -158,6 +168,11 @@ impl CrashReporter {
         writer().file = Some(file);
         STATE.reports.store(0, Ordering::Relaxed);
         STATE.dropped.store(0, Ordering::Relaxed);
+        // SAFETY: no preconditions.
+        STATE
+            .started_ms
+            .store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+        write_started();
         // SAFETY: registers a handler that only reads the exception it is given.
         let handle = unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
         if handle.is_null() {
@@ -222,6 +237,21 @@ impl CrashReporter {
         }
     }
 
+    /// Appends `event` to the log as one line, with the process id and the
+    /// time, so the faults around it can be placed (the title ending, say).
+    pub fn note(&self, event: &str) {
+        let mut writer = writer();
+        let Writer { file, report, .. } = &mut *writer;
+        let mut out = Report::new(report);
+        write_prefix(&mut out);
+        let _ = writeln!(out, "{event}");
+        let len = out.len;
+        if let (Some(file), Some(bytes)) = (file.as_mut(), report.get(..len)) {
+            // A failed write has nowhere to be reported.
+            let _ = file.write(bytes);
+        }
+    }
+
     /// Reports written so far, and faults seen but not written.
     #[must_use]
     pub fn counts(&self) -> (u64, u64) {
@@ -248,6 +278,45 @@ impl Drop for CrashReporter {
         }
         STATE.installed.store(false, Ordering::Release);
     }
+}
+
+/// Writes the line that starts an installation: the process and the local
+/// time.
+fn write_started() {
+    // SAFETY: SYSTEMTIME is plain data, for which all zeroes is valid.
+    let mut now = unsafe { std::mem::zeroed() };
+    // SAFETY: writes the local time into `now`.
+    unsafe { GetLocalTime(&raw mut now) };
+    let mut writer = writer();
+    let Writer { file, report, .. } = &mut *writer;
+    let mut out = Report::new(report);
+    write_prefix(&mut out);
+    let _ = writeln!(
+        out,
+        "reporting from {:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
+    );
+    let len = out.len;
+    if let (Some(file), Some(bytes)) = (file.as_mut(), report.get(..len)) {
+        // A failed write has nowhere to be reported.
+        let _ = file.write(bytes);
+    }
+}
+
+/// Writes `vi-image: [pid P, S s] `: the process, and the seconds since
+/// installation to a tenth.
+fn write_prefix(out: &mut Report<'_>) {
+    // SAFETY: no preconditions.
+    let pid = unsafe { GetCurrentProcessId() };
+    // SAFETY: no preconditions.
+    let now = unsafe { GetTickCount64() };
+    let ms = now.saturating_sub(STATE.started_ms.load(Ordering::Relaxed));
+    let _ = write!(
+        out,
+        "vi-image: [pid {pid}, {}.{} s] ",
+        ms / 1000,
+        ms % 1000 / 100
+    );
 }
 
 /// The writer, waiting for it.
@@ -314,9 +383,10 @@ fn write_report(
     let at = record.ExceptionAddress as usize;
     // SAFETY: no preconditions.
     let thread = unsafe { GetCurrentThreadId() };
+    write_prefix(out);
     let _ = write!(
         out,
-        "vi-image: exception {:#010x} on thread {thread} at ",
+        "exception {:#010x} on thread {thread} at ",
         code.cast_unsigned()
     );
     locate(out, at);

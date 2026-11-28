@@ -37,6 +37,28 @@ unsafe extern "system" fn step_over(info: *mut EXCEPTION_POINTERS) -> i32 {
     0
 }
 
+/// Checks that every line the reporter wrote to `text` starts with this
+/// process and a time, that the log starts with the installation's line
+/// and ends with the test's note.
+fn assert_lines_name_this_process(text: &str) {
+    let pid = std::process::id();
+    let prefix = format!("vi-image: [pid {pid}, ");
+    assert!(
+        text.lines()
+            .all(|line| line.starts_with("  ") || line.starts_with(&prefix)),
+        "every line of a report names the process: {text}"
+    );
+    let first = text.lines().next().unwrap();
+    assert!(
+        first.contains(" s] reporting from 20"),
+        "an installation starts with its time: {text}"
+    );
+    assert!(
+        text.ends_with(" s] the test notes this\n"),
+        "a note is one line: {text}"
+    );
+}
+
 #[test]
 fn a_fault_in_a_mapped_image_is_logged_with_module_rva_and_registers() {
     let folder = tempfile::tempdir().unwrap();
@@ -57,6 +79,7 @@ fn a_fault_in_a_mapped_image_is_logged_with_module_rva_and_registers() {
     // SAFETY: removes the handler registered above.
     unsafe { RemoveVectoredExceptionHandler(fixer) };
     assert_eq!(reporter.counts(), (1, 0));
+    reporter.note("the test notes this");
     drop(reporter);
 
     let text = std::fs::read_to_string(&log).unwrap();
@@ -66,6 +89,7 @@ fn a_fault_in_a_mapped_image_is_logged_with_module_rva_and_registers() {
         "{text}"
     );
     assert!(text.contains("exception 0xc0000005"), "{text}");
+    assert_lines_name_this_process(&text);
     assert!(
         text.contains(" rip 0x") && text.contains(" r15 0x"),
         "{text}"
