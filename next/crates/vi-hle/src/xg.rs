@@ -15,8 +15,9 @@
 //! after it. The suggestion is linear for 1D, the XOR depth mode for depth
 //! targets, the XOR render mode for render targets, and 4 KiB standard
 //! otherwise. Copies and element offsets work where `vi-formats` has an
-//! address equation (linear and the modes without pipe and bank XOR);
-//! elsewhere they fail with `E_NOTIMPL`, logged rate-limited.
+//! address equation (linear, the plain modes and the pipe and bank XOR
+//! modes); elsewhere (`4KB_R_X`, multisampled surfaces) they fail with
+//! `E_NOTIMPL`, logged rate-limited.
 //!
 //! **What is unknown.** Compression metadata planes (HTILE, CMASK, FMASK,
 //! DCC) are not made, so render targets and depth buffers are smaller than
