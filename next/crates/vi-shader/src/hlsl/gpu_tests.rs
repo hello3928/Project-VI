@@ -10,7 +10,7 @@
 use super::gpu_host::{TITLE_BASE, TITLE_BYTES, host};
 use super::tests::{
     DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, compile, compute, ds, lanes_program, ok,
-    vop1_dpp,
+    shared_tail_body, vop1_dpp,
 };
 use super::{HostWave, Options, Signatures, translate};
 use crate::asm::{self, Asm, EXEC, LITERAL, VCC, int, op, v};
@@ -96,15 +96,28 @@ fn same(got: u32, want: u32) -> bool {
 }
 
 /// Runs `body` on the GPU over inputs and compares with `model`.
-#[allow(
-    clippy::many_single_char_names,
-    reason = "a, b, c are the sources, as the programs name them"
-)]
 fn check(
     name: &str,
     body: &[u32],
     wave: WaveSize,
     inputs: &[Vec<u32>; 3],
+    model: Model,
+    options: Options,
+) {
+    check_with(name, body, wave, (inputs, &[]), model, options);
+}
+
+/// [`check`], with `more` title memory dwords set (index, value) beside
+/// the inputs.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "a, b, c are the sources, as the programs name them"
+)]
+fn check_with(
+    name: &str,
+    body: &[u32],
+    wave: WaveSize,
+    (inputs, more): (&[Vec<u32>; 3], &[(usize, u32)]),
     model: Model,
     options: Options,
 ) {
@@ -126,6 +139,9 @@ fn check(
     let mut memory = vec![0u32; TITLE_BYTES / 4];
     for (k, input) in inputs.iter().enumerate() {
         memory[64 * k..64 * k + LANES].copy_from_slice(input);
+    }
+    for &(at, value) in more {
+        memory[at] = value;
     }
     let mut h = host
         .lock()
@@ -817,6 +833,60 @@ fn a_scalar_left_by_a_divergent_loop_is_the_waves_last_iteration() {
         model,
         Options::default(),
     );
+}
+
+/// The low dword of the ballot of `a < b` over the 32 lanes from `first`.
+fn less_ballot(first: usize) -> u32 {
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    (0..32)
+        .filter(|&k| f(fa[first + k]) < f(fb[first + k]))
+        .map(|k| 1u32 << k)
+        .sum()
+}
+
+#[test]
+fn a_shared_block_reached_by_two_early_exits_matches_the_console_on_the_gpu() {
+    let body = shared_tail_body(false);
+    let ins = [floats(), floats().into_iter().rev().collect(), ints(91)];
+    // (k1, k2): the shared block from the first arm, from the second, and
+    // each arm's own code.
+    let cases: [(u32, u32, Model, Model); 4] = [
+        (
+            0,
+            0,
+            |_, _, _, i| Some(less_ballot(i & !31)),
+            |_, _, _, _| Some(less_ballot(0)),
+        ),
+        (
+            1,
+            1,
+            |_, _, _, i| Some(less_ballot(i & !31)),
+            |_, _, _, _| Some(less_ballot(0)),
+        ),
+        (0, 1, |_, _, _, _| Some(1), |_, _, _, _| Some(1)),
+        (1, 0, |_, _, _, _| Some(2), |_, _, _, _| Some(2)),
+    ];
+    for (k1, k2, wave32, wave64) in cases {
+        let more = [(256, k1), (257, k2)];
+        check_with(
+            &format!("shared block, wave32, k {k1} {k2}"),
+            &body,
+            WaveSize::Wave32,
+            (&ins, &more),
+            wave32,
+            Options::default(),
+        );
+        // A split wave: the ballot's exchange waits for the group inside
+        // the flagged block, which every thread reaches together.
+        check_with(
+            &format!("shared block, split wave64, k {k1} {k2}"),
+            &body,
+            WaveSize::Wave64,
+            (&ins, &more),
+            wave64,
+            Options::default(),
+        );
+    }
 }
 
 #[test]

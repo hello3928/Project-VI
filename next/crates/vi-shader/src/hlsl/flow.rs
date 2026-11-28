@@ -8,11 +8,16 @@
 //! is `break`. A loop with several exit blocks records which one a lane
 //! leaves for (`ex<n>`) before it breaks, and after the loop an `if` per
 //! exit runs that exit's code up to where the exits meet again (their
-//! nearest common post-dominator). What these statements cannot say is
-//! refused: a jump out of more than one loop, a block with wave-wide
-//! operations reached twice. Phis are copies on the edges, written in two
-//! steps where one could read another. The walk is an explicit task
-//! stack; a block is written more than once only within a bound.
+//! nearest common post-dominator). A block that two arms reach without
+//! meeting there first is written in each arm, within a bound, unless it
+//! (or code only it leads to) holds wave-wide operations: then the arms
+//! set a flag (`j<n>`) and stop, and the block is written once after the
+//! branch whose arms reach it, under `if (j<n>)`, so its lanes meet there
+//! as they do on the console ([`hoisted_blocks`]). What these statements
+//! cannot say is refused: a jump out of more than one loop, a wave-wide
+//! block reached twice where its flag cannot carry the lanes to it. Phis
+//! are copies on the edges, written in two steps where one could read
+//! another. The walk is an explicit task stack.
 
 use std::collections::HashMap;
 
@@ -61,6 +66,18 @@ enum Task {
     /// A line that opens a block.
     Open(String),
     PopLoop,
+    /// The hoisted block is written next: arms no longer flag it.
+    Unpend(BlockId),
+}
+
+/// A hoisted block whose branch is open: arms that reach it set its
+/// flag, where nothing but the end of the branch lies between.
+struct Pending {
+    block: BlockId,
+    /// The arms' region end.
+    stop: Option<BlockId>,
+    /// The loops open around the branch.
+    loops: usize,
 }
 
 struct Walk {
@@ -72,6 +89,10 @@ struct Walk {
     /// Ops written a second time.
     duplicated: usize,
     tasks: Vec<Task>,
+    /// Per branch block, the blocks written once after it, in reverse
+    /// post-order ([`hoisted_blocks`]).
+    hoists: HashMap<BlockId, Vec<BlockId>>,
+    pending: Vec<Pending>,
 }
 
 pub(super) fn emit_body(cx: &mut Cx<'_>) -> Result<(), Refusal> {
@@ -83,6 +104,7 @@ pub(super) fn emit_body(cx: &mut Cx<'_>) -> Result<(), Refusal> {
         .enumerate()
         .map(|(i, l)| (l.header, i))
         .collect();
+    let hoists = hoisted_blocks(cx, &ipdom);
     let mut w = Walk {
         ipdom,
         loops,
@@ -95,6 +117,8 @@ pub(super) fn emit_body(cx: &mut Cx<'_>) -> Result<(), Refusal> {
             stop: None,
             fresh: false,
         }],
+        hoists,
+        pending: Vec::new(),
     };
     let bound = n.saturating_mul(TASKS_PER_BLOCK).saturating_add(16);
     for _ in 0..bound {
@@ -121,6 +145,10 @@ fn run(cx: &mut Cx<'_>, w: &mut Walk, task: Task) -> Result<(), Refusal> {
         Task::Open(line) => cx.out.open(&line),
         Task::PopLoop => {
             w.ctx.pop();
+            Ok(())
+        }
+        Task::Unpend(b) => {
+            w.pending.retain(|p| p.block != b);
             Ok(())
         }
     }
@@ -170,7 +198,7 @@ fn seq(
     let mut cur = at;
     let mut fresh = fresh;
     for _ in 0..=w.emitted.len() {
-        if stops_at(cx, w, cur, stop, fresh)? {
+        if stops_at(cx, w, cur, stop, fresh)? || flags(cx, w, cur, stop)? {
             return Ok(());
         }
         let entering = w
@@ -217,23 +245,35 @@ fn seq(
 
 /// Allows writing block `b` again (a join that two arms reach without
 /// sharing a post-dominator, as in `if (a) { if (b) goto out; } x; out:`):
-/// each lane runs one copy, so a block with nothing wave-wide in it means
-/// the same written twice. Per-lane work that only looks like a lane op
-/// (LDS accesses, the lane index, a lane write, a discard) is the same in
-/// either copy; what reads other lanes, tests the wave, waits for the
-/// group or sends a message (the mesh output counts) is not. Bounded by
+/// each lane runs one copy, so a block with nothing wave-wide in it
+/// ([`wave_wide`]) means the same written twice. Bounded by
 /// [`DUPLICATE_OPS`].
 fn duplicate(cx: &Cx<'_>, w: &mut Walk, b: BlockId) -> Result<(), Refusal> {
+    let ops = cx.p.ir.block(b).map_or(0, |x| x.ops.len());
+    w.duplicated = w.duplicated.saturating_add(ops.max(1));
+    if wave_wide(cx, b) {
+        return Err(Refusal::Flow("a block with wave-wide ops reached twice"));
+    }
+    if w.duplicated > DUPLICATE_OPS {
+        return Err(Refusal::Flow("more code reached twice than the bound"));
+    }
+    Ok(())
+}
+
+/// Whether block `b` means something else written twice, with each lane
+/// in one copy. Per-lane work that only looks like a lane op (LDS
+/// accesses, the lane index, a lane write, a discard) is the same in
+/// either copy; what reads other lanes, tests the wave, waits for the
+/// group or sends a message (the mesh output counts) is not.
+fn wave_wide(cx: &Cx<'_>, b: BlockId) -> bool {
     let block = cx.p.ir.block(b);
-    let ops = block.map_or(0, |x| x.ops.len());
     let per_lane = |k: &LaneOpKind| {
         matches!(
             k,
             LaneOpKind::Lds | LaneOpKind::LaneIndex | LaneOpKind::WriteLane
         )
     };
-    let wave_wide = cx
-        .lane_ops
+    cx.lane_ops
         .iter()
         .any(|(at, kinds)| at.block == b && !kinds.iter().all(per_lane))
         || matches!(
@@ -247,13 +287,108 @@ fn duplicate(cx: &Cx<'_>, w: &mut Walk, b: BlockId) -> Result<(), Refusal> {
             x.ops
                 .iter()
                 .any(|op| matches!(op.class, OpClass::Barrier | OpClass::Message))
-        });
-    w.duplicated = w.duplicated.saturating_add(ops.max(1));
-    if wave_wide {
-        return Err(Refusal::Flow("a block with wave-wide ops reached twice"));
+        })
+}
+
+/// The blocks written once, after a branch, under a flag its arms set:
+/// per branch block `d`, each block `b` it immediately dominates that has
+/// several forward predecessors, where the arms do not meet first (`d`'s
+/// immediate post-dominator is not `b`), and where `b` or a block it
+/// dominates is [`wave_wide`]. Every path from `d` to `b` stays inside
+/// `d`'s arms (`d`'s post-dominator, which then post-dominates `b`, lies
+/// after it), so running `b` where the arms end keeps the order of each
+/// lane's ops; and its lanes run it together, as the console's wave runs
+/// a block once with the lanes of every path into it. In reverse
+/// post-order, so one such block can flag the next.
+fn hoisted_blocks(cx: &Cx<'_>, ipdom: &[Option<BlockId>]) -> HashMap<BlockId, Vec<BlockId>> {
+    let cfg = cx.p.cfg;
+    let n = cfg.blocks().len();
+    let rpo = cfg.reverse_post_order();
+    let mut reached = vec![false; n];
+    for &b in rpo {
+        reached[b.index()] = true;
     }
-    if w.duplicated > DUPLICATE_OPS {
-        return Err(Refusal::Flow("more code reached twice than the bound"));
+    // Whether a block or one it dominates is wave-wide: a block comes
+    // after its dominator in reverse post-order.
+    let mut below: Vec<bool> = (0..n).map(|i| reached[i] && wave_wide(cx, id(i))).collect();
+    for &b in rpo.iter().rev() {
+        if let Some(d) = cfg.idom(b).filter(|&d| d != b) {
+            below[d.index()] |= below[b.index()];
+        }
+    }
+    let mut out: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+    for &b in rpo {
+        let Some(d) = cfg.idom(b).filter(|&d| d != b) else {
+            continue;
+        };
+        let forward = cfg.blocks()[b.index()]
+            .preds
+            .iter()
+            .filter(|&&p| reached[p.index()] && !cfg.dominates(b, p))
+            .count();
+        let branches = matches!(
+            cx.p.structured.blocks().get(d.index()).map(|l| l.exit),
+            Some(LaneExit::Branch { .. })
+        );
+        let meets = ipdom.get(d.index()).copied().flatten() == Some(b);
+        if forward > 1 && branches && !meets && below[b.index()] {
+            out.entry(d).or_default().push(b);
+        }
+    }
+    out
+}
+
+/// Block `i`.
+fn id(i: usize) -> BlockId {
+    BlockId(u32::try_from(i).unwrap_or(u32::MAX))
+}
+
+/// Whether the walk reaching `cur` is an arm reaching a hoisted block:
+/// it sets the block's flag and stops. That is exact only where the arm
+/// ends at the branch's own region end, in the same loop, so the lane
+/// runs nothing else before the flagged block; elsewhere it is refused.
+fn flags(cx: &mut Cx<'_>, w: &Walk, cur: BlockId, stop: Option<BlockId>) -> Result<bool, Refusal> {
+    let Some(p) = w.pending.iter().find(|p| p.block == cur) else {
+        return Ok(false);
+    };
+    if p.stop != stop || p.loops != w.ctx.len() {
+        return Err(Refusal::Flow(
+            "a shared wave-wide block reached from a nested region",
+        ));
+    }
+    cx.out.line(&format!("j{} = true;", cur.0))?;
+    Ok(true)
+}
+
+/// Opens the flags of the blocks hoisted after branch block `cur`, whose
+/// arms end at `join`, and queues the blocks, each under its flag, to run
+/// after the branch and before the code from `join`.
+fn hoist(
+    cx: &mut Cx<'_>,
+    w: &mut Walk,
+    cur: BlockId,
+    join: Option<BlockId>,
+) -> Result<(), Refusal> {
+    let Some(blocks) = w.hoists.get(&cur).cloned() else {
+        return Ok(());
+    };
+    for &b in &blocks {
+        cx.out.line(&format!("bool j{} = false;", b.0))?;
+        w.pending.push(Pending {
+            block: b,
+            stop: join,
+            loops: w.ctx.len(),
+        });
+    }
+    for &b in blocks.iter().rev() {
+        w.tasks.push(Task::Close);
+        w.tasks.push(Task::Seq {
+            at: b,
+            stop: join,
+            fresh: false,
+        });
+        w.tasks.push(Task::Unpend(b));
+        w.tasks.push(Task::Open(format!("if (j{}) {{", b.0)));
     }
     Ok(())
 }
@@ -389,6 +524,7 @@ fn branch(
             fresh: false,
         });
     }
+    hoist(cx, w, cur, join)?;
     let else_copies = copies(cx, cur, not_taken)?;
     let then_copies = copies(cx, cur, taken)?;
     w.tasks.push(Task::Close);
@@ -564,7 +700,6 @@ fn post_dominators(cx: &Cx<'_>) -> Vec<Option<BlockId>> {
     let cfg = cx.p.cfg;
     let n = cfg.blocks().len();
     let exit = n;
-    let id = |i: usize| BlockId(u32::try_from(i).unwrap_or(u32::MAX));
     // Forward edges without back edges, among reachable blocks.
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n + 1];

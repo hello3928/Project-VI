@@ -698,6 +698,97 @@ fn fixed_samplers_past_the_host_constants_come_from_the_sampler_table() {
     compile(&t);
 }
 
+/// `s_load_dword`.
+pub(super) const S_LOAD_DWORD: u32 = 0x00;
+
+/// Two early exits into one shared block, as uniform branches on k1 and
+/// k2 (dwords at title bytes 1024 and 1028):
+///
+/// ```text
+/// if (k1 == 0) { if (k2 == 0) goto shared; v5 = 1; }
+/// else { if (k2 == 1) goto shared; v5 = 2; }
+/// goto end;
+/// shared: v5 = ballot(a < b);
+/// end:
+/// ```
+///
+/// (the ballot's low dword). With `tail`, the first arm runs
+/// `v5 += 3` after its inner `if`, which the shared block also leads to.
+pub(super) fn shared_tail_body(tail: bool) -> Vec<u32> {
+    let mut a = Asm::new();
+    a.i(&asm::smem(S_LOAD_DWORD, 8, 0, 1024))
+        .i(&asm::smem(S_LOAD_DWORD, 9, 0, 1028))
+        .w(asm::sopp(op::S_WAITCNT, 0))
+        .w(asm::sopc(op::S_CMP_EQ_U32, 8, int(0)))
+        .branch(op::S_CBRANCH_SCC0, "else")
+        .w(asm::sopc(op::S_CMP_EQ_U32, 9, int(0)))
+        .branch(op::S_CBRANCH_SCC1, "shared")
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)));
+    if tail {
+        a.label("tail").w(asm::vop2(0x25, 5, int(3), 5));
+    }
+    a.branch(op::S_BRANCH, "end")
+        .label("else")
+        .w(asm::sopc(op::S_CMP_EQ_U32, 9, int(1)))
+        .branch(op::S_CBRANCH_SCC1, "shared")
+        .w(asm::vop1(op::V_MOV_B32, 5, int(2)))
+        .branch(op::S_BRANCH, "end")
+        .label("shared")
+        .w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::vop1(op::V_MOV_B32, 5, VCC));
+    if tail {
+        a.branch(op::S_BRANCH, "tail");
+    }
+    a.label("end");
+    a.words()
+}
+
+#[test]
+fn a_wave_wide_block_two_arms_reach_is_written_once_under_a_flag() {
+    let body = shared_tail_body(false);
+    for (wave, host_wave) in [
+        (WaveSize::Wave32, HostWave::Lanes32),
+        (WaveSize::Wave64, HostWave::Lanes32),
+        (WaveSize::Wave64, HostWave::Lanes64),
+    ] {
+        let p = compute(lanes_program(&body), wave, 64, 0);
+        let t = ok(
+            &p,
+            Options {
+                host_wave,
+                ..Options::default()
+            },
+        );
+        let body = t.source.split("void main(").nth(1).unwrap_or("");
+        let ballots = body.matches("vi_share(").count() + body.matches("WaveActiveBallot(").count();
+        assert_eq!(ballots, 1, "{}", t.source);
+        let flag = t
+            .source
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("bool j"))
+            .and_then(|l| l.strip_suffix(" = false;"))
+            .expect("a flag");
+        assert_eq!(t.source.matches(&format!("j{flag} = true;")).count(), 2);
+        assert!(t.source.contains(&format!("if (j{flag}) {{")));
+        compile(&t);
+    }
+    // When one arm runs more code after it, between the block and the
+    // arms' end, the flag cannot carry its lanes there.
+    let p = compute(
+        lanes_program(&shared_tail_body(true)),
+        WaveSize::Wave32,
+        64,
+        0,
+    );
+    let r = translate(&p, Signatures::default(), &Options::default());
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::Flow(
+            "a shared wave-wide block reached from a nested region"
+        ))
+    );
+}
+
 #[test]
 fn an_unset_vgpr_that_lanes_only_keep_reads_as_zero() {
     // v_cmpx_eq_u32 0, v2; v_mov_b32 v9, v2; v_mov_b32 v5, v9: the lanes
