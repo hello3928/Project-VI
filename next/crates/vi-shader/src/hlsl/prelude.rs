@@ -274,6 +274,34 @@ uint4 vi_swizzle(uint4 r, uint word3, uint fmt) {
 }
 ";
 
+/// The exchange of wave-wide values through group-shared memory, for a
+/// console wave that runs as several host waves: every lane stores its
+/// value in `vi_wx` (by its index in the group) and sets its bit of the
+/// console wave's lane mask in `vi_wb` where `g` holds. Three barriers
+/// keep each use apart: the previous readers are done before the stores,
+/// the mask is cleared before the bits are set, and all of it is written
+/// before anyone reads. It is written for any host wave size.
+fn wave_share(waves: u32) -> Vec<String> {
+    vec![
+        format!("groupshared uint vi_wx[{}];", 64 * waves),
+        format!("groupshared uint vi_wb[{}];", 2 * waves),
+        "static uint vi_gidx;".into(),
+        "uint vi_wave_base() { return vi_gidx & ~63u; }".into(),
+        "uint2 vi_share(uint v, bool g) {".into(),
+        "  uint w = (vi_gidx >> 6) * 2u;".into(),
+        "  GroupMemoryBarrierWithGroupSync();".into(),
+        "  if (vi_lane == 0u) { vi_wb[w] = 0u; vi_wb[w + 1u] = 0u; }".into(),
+        "  vi_wx[vi_gidx] = v;".into(),
+        "  GroupMemoryBarrierWithGroupSync();".into(),
+        "  if (g) InterlockedOr(vi_wb[w + (vi_lane >> 5)], 1u << (vi_lane & 31u));".into(),
+        "  GroupMemoryBarrierWithGroupSync();".into(),
+        "  return uint2(vi_wb[w], vi_wb[w + 1u]);".into(),
+        "}".into(),
+        "uint vi_first64(uint2 m) { return m.x != 0u ? firstbitlow(m.x) : (m.y != 0u ? 32u + firstbitlow(m.y) : 0u); }".into(),
+        "bool vi_bit2(uint2 m, uint l) { return (((l < 32u ? m.x : m.y) >> (l & 31u)) & 1u) != 0u; }".into(),
+    ]
+}
+
 /// The source lines the program starts with.
 pub(super) fn lines(cx: &Cx<'_>) -> Vec<String> {
     let mut out: Vec<String> = COMMON.lines().map(str::to_owned).collect();
@@ -288,6 +316,9 @@ pub(super) fn lines(cx: &Cx<'_>) -> Vec<String> {
             "uint vi_code_word(uint i) {{ return i < {}u ? vi_code[i] : 0u; }}",
             cx.p.code.len()
         ));
+    }
+    if cx.wave_share {
+        out.extend(wave_share(super::lanes::console_waves(cx)));
     }
     if cx.lds_used {
         let n = cx.st.lds_dwords.max(1);

@@ -587,6 +587,53 @@ fn a_loop_with_two_exit_blocks_matches_the_console_on_the_gpu() {
         Options::default(),
     );
 }
+
+#[test]
+fn wave_values_across_the_halves_of_a_split_wave_match_the_console_on_the_gpu() {
+    fn less(i: usize) -> bool {
+        f(floats()[i]) < f(floats()[LANES - 1 - i])
+    }
+    let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
+    let ins = || [fa.clone(), fb.clone(), ints(71)];
+    // v_cmp_lt_f32 vcc, v2, v3; v_mov_b32 v5, vcc_hi: the upper lanes'
+    // ballot, in every lane.
+    check(
+        "ballot high dword",
+        &[
+            asm::vopc(op::V_CMP_LT_F32, v(2), 3),
+            asm::vop1(op::V_MOV_B32, 5, VCC + 1),
+        ],
+        WaveSize::Wave64,
+        &ins(),
+        |_, _, _, _| {
+            Some(
+                (32..LANES)
+                    .filter(|&l| less(l))
+                    .map(|l| 1u32 << (l - 32))
+                    .sum(),
+            )
+        },
+        Options::default(),
+    );
+    // EXEC = lanes 36-39; v_readfirstlane_b32 s8, v2; EXEC = all;
+    // v_mov_b32 v5, s8: lane 36's a, in every lane.
+    let mut a = Asm::new();
+    // s_bfm_b64 s[10:11], 4, 36: four lanes from 36.
+    a.w(asm::sop2(0x25, 10, int(4), int(36)))
+        .w(asm::sop1(op::S_MOV_B64, EXEC, 10))
+        .w(asm::vop1(op::V_READFIRSTLANE_B32, 8, v(2)))
+        .w(asm::sop1(op::S_MOV_B64, EXEC, int(-1)))
+        .w(asm::vop1(op::V_MOV_B32, 5, 8));
+    check(
+        "first lane in the upper half",
+        &a.words(),
+        WaveSize::Wave64,
+        &ins(),
+        |_, _, _, _| Some(floats()[36]),
+        Options::default(),
+    );
+}
+
 /// The bit-length loop with a scalar counter (s8) read after the loop:
 /// the wave's count, its longest lane's.
 fn loop_counter() -> Vec<u32> {

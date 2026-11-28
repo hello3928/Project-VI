@@ -218,14 +218,26 @@ fn an_exec_mask_if_else_becomes_lane_branches() {
 }
 
 #[test]
-fn a_ballot_across_halves_is_refused_unless_approximated() {
+fn a_ballot_across_halves_goes_through_group_shared_memory() {
     // v_mov_b32 v5, vcc_lo after a compare: the low dword of a ballot.
     let body = [
         asm::vopc(op::V_CMP_LT_F32, v(2), 3),
         asm::vop1(op::V_MOV_B32, 5, VCC),
     ];
     let p = compute(lanes_program(&body), WaveSize::Wave64, 64, 0);
-    let r = translate(&p, Signatures::default(), &Options::default());
+    let t = ok(&p, Options::default());
+    assert!(t.source.contains("vi_share("), "{}", t.source);
+    compile(&t);
+    // Inside a lane branch not every thread reaches the exchange.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_GT_F32, v(2), 4))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 6, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .i(&body)
+        .label("end")
+        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 6));
+    let branchy = compute(lanes_program(&a.words()), WaveSize::Wave64, 64, 0);
+    let r = translate(&branchy, Signatures::default(), &Options::default());
     assert!(matches!(r, Err(Refusal::CrossHalf(_))), "{r:?}");
     let approx = Options {
         approximate_halves: true,

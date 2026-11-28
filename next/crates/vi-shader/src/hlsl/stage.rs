@@ -964,6 +964,9 @@ pub(super) fn entry_init(cx: &Cx<'_>) -> Vec<String> {
         _ => "WaveGetLaneIndex()",
     };
     lines.push(format!("vi_lane = {lane};"));
+    if cx.wave_share {
+        lines.push("vi_gidx = vi_gi;".into());
+    }
     let _ = (HwStage::Cs, hex(0));
     lines
 }

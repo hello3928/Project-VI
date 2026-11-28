@@ -434,7 +434,8 @@ fn block(cx: &mut Cx<'_>, b: BlockId) -> Result<(), Refusal> {
         let atom = bools::wave_any_atom(cx, b)
             .ok_or(Refusal::Inconsistent("a wave test without an atom"))?;
         let m = bools::expr(cx, mask)?;
-        cx.out.line(&format!("a{atom} = WaveActiveAnyTrue({m});"))?;
+        let any = super::lanes::branch_any(cx, &m)?;
+        cx.out.line(&format!("a{atom} = {any};"))?;
     }
     Ok(())
 }

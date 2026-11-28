@@ -73,6 +73,9 @@ pub(super) struct Cx<'a> {
     pub discards: HashMap<OpRef, Bool>,
     pub readers: HashMap<ValueId, Vec<Reader>>,
     pub uniform: Vec<bool>,
+    /// Values the same in every thread of the group (the same as
+    /// `uniform` for a group of one wave).
+    pub group_uniform: Vec<bool>,
     pub halves: Halves,
     pub stage: Stage,
     pub wave64: bool,
@@ -92,6 +95,8 @@ pub(super) struct Cx<'a> {
     pub cur: OpRef,
     pub guard: Option<Bool>,
     pub lds_used: bool,
+    /// Wave-wide values pass through group-shared memory (`vi_share`).
+    pub wave_share: bool,
     /// Descriptor loads from tables, with the table's user-data dword.
     pub desc_loads: HashMap<OpRef, u8>,
     /// Descriptor loads whose dwords are also read as data.
@@ -147,6 +152,7 @@ pub(super) fn emit(parts: &Parts<'_>, bools: Bools) -> Result<Translation, Refus
     stage::entry_values(&mut cx)?;
     flow::emit_body(&mut cx)?;
     cx.check_forms()?;
+    cx.check_group_shared()?;
     if cx.iface.page_table {
         // The page table is indexed from the base the host passes.
         cx.iface.host_constant(super::HostConstant::PageBaseLow);
@@ -221,6 +227,7 @@ impl<'a> Cx<'a> {
             discards,
             readers: HashMap::new(),
             uniform: vec![true; n],
+            group_uniform: Vec::new(),
             halves: halves(p, stage),
             stage,
             wave64: p.native.wave == WaveSize::Wave64,
@@ -239,6 +246,7 @@ impl<'a> Cx<'a> {
             },
             guard: None,
             lds_used: false,
+            wave_share: false,
             desc_loads: HashMap::new(),
             desc_data: HashSet::new(),
             addr_vars: Vec::new(),
@@ -514,6 +522,29 @@ impl<'a> Cx<'a> {
                     _ => Refusal::Inconsistent("a value read before it has a form"),
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// The group-shared memory the program declares fits the host's
+    /// 32 KiB: the console's LDS and the wave exchange together.
+    fn check_group_shared(&self) -> Result<(), Refusal> {
+        const HOST_BYTES: u32 = 32 << 10;
+        let lds = if self.lds_used {
+            self.st.lds_dwords.max(1)
+        } else {
+            0
+        };
+        let share = if self.wave_share {
+            66 * lanes::console_waves(self)
+        } else {
+            0
+        };
+        if (lds + share).saturating_mul(4) > HOST_BYTES {
+            return Err(Refusal::Form {
+                op: "group-shared memory",
+                what: "more than the host's 32 KiB with the wave exchange",
+            });
         }
         Ok(())
     }
