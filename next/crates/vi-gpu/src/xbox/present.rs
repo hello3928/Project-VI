@@ -310,7 +310,7 @@ fn copy_and_present(
     presenter.states.require(
         gpu,
         &list,
-        recording.epoch(),
+        recording.stamp(),
         texture,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
     )?;
@@ -360,4 +360,4 @@ fn copy_frame(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, frame: &I
 
 #[cfg(test)]
 #[path = "present_tests.rs"]
-mod tests;
+pub(crate) mod tests;

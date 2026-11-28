@@ -2,6 +2,7 @@
 //! every count back to zero.
 
 use super::*;
+use crate::submit::reclaim::{Holders, Lists, Stamp};
 
 /// Distinct descriptor words for `n`.
 fn words(n: u32) -> ViewWords {
@@ -16,7 +17,7 @@ fn reference(
     index: u32,
     w: &ViewWords,
     resource: Option<ResourceId>,
-    use_at: u64,
+    use_at: impl Into<Stamp> + Copy,
 ) -> Result<(HostSlot, bool)> {
     match book.lookup(heap, index, w, use_at)? {
         Lookup::Hit(slot) => Ok((slot, true)),
@@ -160,7 +161,7 @@ fn the_title_heap_table_has_a_ceiling() {
 }
 
 #[test]
-fn a_slot_retired_behind_a_later_use_is_still_found_when_slots_run_out() {
+fn a_slot_retired_behind_a_later_use_is_freed_without_waiting_for_it() {
     let mut book = SlotBook::new(2, 4).unwrap();
     let heap = book.add_title_heap(4).unwrap();
     let (late, _) = reference(&mut book, heap, 0, &words(0), Some(ResourceId(0)), 9).unwrap();
@@ -170,13 +171,70 @@ fn a_slot_retired_behind_a_later_use_is_still_found_when_slots_run_out() {
     book.set_completed(5);
     assert_eq!(
         book.counts().retiring,
-        2,
-        "the late slot heads the retire list"
+        1,
+        "the late slot heads the retire list, and the early one is free"
     );
     let (reused, _) = reference(&mut book, heap, 3, &words(3), None, 6).unwrap();
     assert_eq!(reused, early);
     assert_ne!(reused, late);
     book.set_completed(9);
+    assert_eq!(book.counts().retiring, 0);
+    book.check();
+}
+
+#[test]
+fn a_slot_no_recording_reads_is_free_as_soon_as_it_retires() {
+    let mut book = SlotBook::new(2, 4).unwrap();
+    let heap = book.add_title_heap(4).unwrap();
+    let (late, _) = reference(&mut book, heap, 0, &words(0), Some(ResourceId(0)), 9).unwrap();
+    let (early, _) = reference(&mut book, heap, 1, &words(1), Some(ResourceId(1)), 2).unwrap();
+    // The GPU passes 5 before the slots retire: they are told no more.
+    book.set_completed(5);
+    book.release_resource(ResourceId(0));
+    book.release_resource(ResourceId(1));
+    assert_eq!(book.counts().retiring, 1, "the early one is free at once");
+    let (reused, _) = reference(&mut book, heap, 3, &words(3), None, 6).unwrap();
+    assert_eq!(reused, early);
+    assert_ne!(reused, late);
+    book.check();
+}
+
+/// What a pool holds: list 0 keeps epoch 1 open, list 1 has epoch 40 in
+/// flight; the last epoch handed out is 40.
+fn one_kept_open() -> Holders {
+    let mut holders = Holders::at(40);
+    holders.hold(0, 1, false);
+    holders.hold(1, 40, true);
+    holders
+}
+
+#[test]
+fn a_recording_kept_open_holds_its_own_slots_and_no_others() {
+    let mut book = SlotBook::new(4, 16).unwrap();
+    let heap = book.add_title_heap(64).unwrap();
+    let kept = Stamp::new(1, Lists::of(0));
+    let (held, _) = reference(&mut book, heap, 0, &words(0), Some(ResourceId(0)), kept).unwrap();
+    // Many recordings on list 2 after it, each completed, each using a
+    // descriptor the title then rewrites.
+    for epoch in 2..30u32 {
+        let stamp = Stamp::new(u64::from(epoch), Lists::of(2));
+        reference(&mut book, heap, 1, &words(epoch), None, stamp).unwrap();
+        book.set_holders(&one_kept_open());
+    }
+    let counts = book.counts();
+    assert_eq!((counts.live, counts.retiring), (2, 0), "{counts:?}");
+    // The kept recording's slot is neither evicted nor freed.
+    for index in 2..8u32 {
+        let stamp = Stamp::new(30 + u64::from(index), Lists::of(2));
+        reference(&mut book, heap, index, &words(100 + index), None, stamp).unwrap();
+        book.set_holders(&one_kept_open());
+    }
+    assert_eq!(book.title_entry(heap, 0), Some(held.index()), "not evicted");
+    book.release_resource(ResourceId(0));
+    book.set_holders(&one_kept_open());
+    assert_eq!(book.counts().retiring, 1, "kept for the open recording");
+    // Closed: nothing holds list 0 any more.
+    book.set_holders(&Holders::through(40));
     assert_eq!(book.counts().retiring, 0);
     book.check();
 }

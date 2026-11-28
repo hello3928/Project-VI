@@ -61,7 +61,7 @@ fn target(device: This) -> This {
 }
 
 /// A 64 x 32 RGBA8 texture of the title's with resource `flags`.
-fn texture(device: This, flags: u32) -> This {
+pub(crate) fn texture(device: This, flags: u32) -> This {
     let heap = [1u32, 0, 0, 0, 0];
     let desc = ResourceDesc {
         dimension: 3,
@@ -400,7 +400,7 @@ fn use_once(queue: This, texture: &std::sync::Arc<HostTexture>) {
         .require(
             gpu,
             &list,
-            recording.epoch(),
+            recording.stamp(),
             texture,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
         )

@@ -37,7 +37,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::{GUID, Interface};
 
-use crate::submit::Recording;
+use crate::submit::{Lists, Recording};
 use crate::xbox::device::{DeviceRef, answer_device};
 use crate::xbox::list_commands::{self, DrawState, Signals};
 use crate::xbox::object::{
@@ -159,6 +159,14 @@ pub(crate) fn with_recording<R>(
     }
     let recording = state.recording.as_mut()?;
     Some(record(recording, &mut state.draw))
+}
+
+/// The pool list the open list at `this` records into, as a set
+/// (`crate::submit::reclaim`), the recording taken from the pool if it has
+/// none yet; none when the list is closed or the pool has nothing to give
+/// (and nothing is recorded).
+pub(crate) fn recording_lists(this: This) -> Lists {
+    with_recording(this, |recording, _| recording.stamp().lists).unwrap_or(Lists::NONE)
 }
 
 /// The recording of the closed list at `this`, for its submission, and

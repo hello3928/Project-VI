@@ -444,7 +444,10 @@ extern "system" fn copy_buffer_region(
         // SAFETY: as above.
         let list = unsafe { crate::xbox::list::body(this) };
         let gpu = list.device().gpu();
-        let (Some(to_host), Some(from_host)) = (gpu.buffer(to), gpu.buffer(from)) else {
+        let lists = crate::xbox::list::recording_lists(this);
+        let (Some(to_host), Some(from_host)) =
+            (gpu.use_buffer(to, lists), gpu.use_buffer(from, lists))
+        else {
             return;
         };
         let fits = |home: &BufferHome, offset: u64| {

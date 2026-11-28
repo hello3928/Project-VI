@@ -80,11 +80,17 @@ fn gpu_of<'a>(this: This) -> &'a Gpu {
     unsafe { list::body(this) }.device().gpu()
 }
 
-/// The host GPU address of title GPU address `address`, `bytes` long,
-/// noting a copied home for submission.
-fn host_address(gpu: &Gpu, draw: &mut DrawState, address: u64, bytes: u64) -> Option<u64> {
+/// The host GPU address of title GPU address `address`, `bytes` long, for
+/// `recording` to read, noting a copied home for submission.
+fn host_address(
+    gpu: &Gpu,
+    recording: &Recording,
+    draw: &mut DrawState,
+    address: u64,
+    bytes: u64,
+) -> Option<u64> {
     let (key, offset) = gpu.resources().at_address(address)?;
-    let home = gpu.buffer(key)?;
+    let home = gpu.use_buffer(key, recording.stamp().lists)?;
     if offset.checked_add(bytes)? > home.bytes() {
         return None;
     }
@@ -100,7 +106,7 @@ extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let gpu = gpu_of(this);
         with_recording(this, |recording, draw| {
             let host = view.and_then(|v| {
-                let at = host_address(gpu, draw, v.address, u64::from(v.size));
+                let at = host_address(gpu, recording, draw, v.address, u64::from(v.size));
                 if at.is_none() {
                     not_found("index buffer", v.address);
                 }
@@ -134,7 +140,7 @@ extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *co
         with_recording(this, |recording, draw| {
             let mut host = [D3D12_VERTEX_BUFFER_VIEW::default(); MAX_VERTEX_BUFFERS];
             for (to, from) in host.iter_mut().zip(views) {
-                let at = host_address(gpu, draw, from.address, u64::from(from.size));
+                let at = host_address(gpu, recording, draw, from.address, u64::from(from.size));
                 if at.is_none() && from.address != 0 {
                     not_found("vertex buffer", from.address);
                 }
@@ -162,7 +168,7 @@ fn target_view(
     let moved = draw.textures.require(
         gpu,
         recording.list(),
-        recording.epoch(),
+        recording.stamp(),
         &target.texture,
         state,
     );

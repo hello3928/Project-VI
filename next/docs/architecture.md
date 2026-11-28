@@ -74,6 +74,8 @@ The title writes descriptors as raw 32-byte words into heaps in its memory, and 
 
 Title command lists are translated into host command lists on the title's thread, as now, and submitted to a queue that **returns at once**. Title fences become host fences. The CPU waits only where the title itself waits (a fence or a query it reads). With no copy-back there is nothing to do after a submission completes.
 
+What a list may read (a descriptor slot, a released resource's host object, the page table's views, a staging buffer) is kept for it, and reclaimed with no wait: each item carries an epoch and the set of pool lists that may read it (the lists that used it, plus, for what the title released, those in flight then), and it is free once none of those lists holds a recording at or below its epoch, being recorded or not yet complete on the GPU (`crates/vi-gpu/src/submit/reclaim.rs`). A single epoch for the whole pool would be simpler, but the title keeps one recording open for the whole run, which would hold everything after it.
+
 ### Every GPU failure names its command
 
 All builds record breadcrumbs: one marker per draw and dispatch with the pipeline's shader hashes, written to a buffer that survives a device removal (`WriteBufferImmediate`), plus DRED auto-breadcrumbs and page-fault reporting. A hang always reports the last completed command and the first unfinished one.
