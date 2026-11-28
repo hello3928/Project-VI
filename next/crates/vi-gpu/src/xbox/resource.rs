@@ -236,7 +236,7 @@ fn hand_out(device: This, made: Made, iid: *const GUID, out: *mut This) -> Hresu
         Ok(key) => key,
         Err(error) => {
             if let Some(Home::Buffer(BufferHome::Section { buffer, .. })) = &home {
-                gpu.sections().release(buffer);
+                gpu.release_section(buffer, gpu.pool().epoch());
             }
             tracing::warn!(%error, "no room for a resource");
             return E_OUTOFMEMORY;

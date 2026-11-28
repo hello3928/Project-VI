@@ -148,17 +148,17 @@ impl SectionHeaps {
     }
 
     /// The open mapping holding title memory `at..at + len`, opened now if
-    /// it is not; counted as used once more. Give it back with
-    /// [`SectionHeaps::release`].
+    /// it is not (then the flag is true); counted as used once more. Give
+    /// it back with [`SectionHeaps::release`].
     ///
     /// # Errors
     /// [`GpuError::OutOfRange`] when the memory is not one committed
     /// mapping of at most [`MAX_SECTION_HEAP_BYTES`]; [`GpuError::Full`]
     /// at [`MAX_SECTION_HEAPS`]; [`GpuError::Call`] when D3D12 refuses.
-    pub fn open(&self, at: u64, len: u64) -> Result<Arc<SectionBuffer>> {
+    pub fn open(&self, at: u64, len: u64) -> Result<(Arc<SectionBuffer>, bool)> {
         let (base, bytes) = mapping(at, len)?;
         if let Some(found) = self.use_open(base, bytes) {
-            return Ok(found);
+            return Ok((found, false));
         }
         let made = Arc::new(self.make(base, bytes)?);
         let mut open = self.lock();
@@ -166,7 +166,7 @@ impl SectionHeaps {
             drop(open);
             // Another thread opened it first; ours is released unlocked.
             drop(made);
-            return Ok(found);
+            return Ok((found, false));
         }
         let Some(free) = open.iter_mut().find(|o| o.is_none()) else {
             drop(open);
@@ -179,12 +179,14 @@ impl SectionHeaps {
             buffer: Arc::clone(&made),
             users: 1,
         });
-        Ok(made)
+        Ok((made, true))
     }
 
     /// One title buffer less uses `buffer`'s mapping; the last one makes
-    /// the table forget it (lists in flight keep it alive themselves).
-    pub fn release(&self, buffer: &Arc<SectionBuffer>) {
+    /// the table forget it (lists in flight keep it alive themselves), and
+    /// it is handed back, for the caller to drop with no lock held.
+    #[must_use]
+    pub fn release(&self, buffer: &Arc<SectionBuffer>) -> Option<Arc<SectionBuffer>> {
         let forgotten = {
             let mut open = self.lock();
             let entry = open
@@ -201,9 +203,7 @@ impl SectionHeaps {
                 None => None,
             }
         };
-        // Released after the lock: dropping the last reference releases
-        // D3D12 objects.
-        drop(forgotten);
+        forgotten.map(|o| o.buffer)
     }
 
     /// The open mappings, for the diagnostics line and tests.

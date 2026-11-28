@@ -73,7 +73,7 @@ fn pipelines_share_their_shaders_and_a_refused_one_fails_without_blocking() {
         Arc::ptr_eq(&ba.build.shaders[0], &bb.build.shaders[0]),
         "one container"
     );
-    assert_eq!(ba.build.hashes.0[0], shader_hash(&CODE));
+    assert_eq!(ba.build.hashes().0[0], shader_hash(&CODE));
     // SAFETY: a live pipeline.
     let first = unsafe { request(a) };
     assert!(matches!(first, Err(Status::Queued)), "the first use asks");
@@ -101,14 +101,15 @@ fn a_stream_gives_its_shader_stages() {
     code(0, 1, &mut stream);
     code(24, 2, &mut stream);
     stream[48..52].copy_from_slice(&7u32.to_le_bytes());
-    let (stages, n) = stream_stages(&stream);
+    let read = read_stream(&stream);
+    let (stages, n) = (read.stages, read.count);
     assert_eq!(n, 2);
     assert_eq!((stages[0].0, stages[1].0), (Stage::Vertex, Stage::Pixel));
     assert_eq!(stages[1].1, &CODE[..]);
     let unknown = 30u32.to_le_bytes();
     let mut odd = [0u8; 16];
     odd[..4].copy_from_slice(&unknown);
-    assert_eq!(stream_stages(&odd).1, 0);
+    assert_eq!(read_stream(&odd).count, 0);
 }
 
 #[test]

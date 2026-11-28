@@ -1,0 +1,29 @@
+//! The GPU side of the shader binding contract
+//! (`next/docs/shader-abi.md`): what a translated program declares, the
+//! fixed root signatures it is bound with, and the tables and memory a
+//! draw binds.
+//!
+//! - [`interface`]: the GPU side's mirror of `vi_shader::Interface`, the
+//!   one place the two meet.
+//! - [`root`]: the fixed root signatures, one per stage set.
+//! - [`user_data`]: the title's root arguments, and the user data (`b0`)
+//!   assembled from them.
+//! - [`ring`]: where graphics user data is written for each draw.
+//! - [`page_table`]: title pages to raw views of the memory holding them.
+//! - [`mapped`]: the CPU-written buffers the GPU reads these from.
+//!
+//! The per-draw binding itself, which needs the title's objects, is
+//! `crate::xbox::bind`.
+
+pub mod interface;
+pub mod mapped;
+pub mod page_table;
+pub mod ring;
+pub mod root;
+pub mod user_data;
+
+pub use interface::{
+    ABI_VERSION, HOST_CONSTANT_DWORDS, HostConstant, Interface, MAX_USER_DATA, SamplerUse,
+    UserData, UserSource, VertexInput, ViewKind, ViewUse,
+};
+pub use root::{RootSignatures, StageSet};

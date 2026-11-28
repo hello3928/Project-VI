@@ -22,6 +22,7 @@
 //! host textures (detiling), render targets and clears, indirect
 //! execution, page mappings, or present.
 
+pub mod binding;
 pub mod breadcrumbs;
 pub mod buffer;
 pub mod descriptor;

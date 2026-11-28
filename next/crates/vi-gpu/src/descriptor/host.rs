@@ -22,9 +22,11 @@
 //!   translated shaders emit as `SampleCmp`, the one place D3D12 uses it.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_NONE, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_COMPARISON_FUNC,
-    D3D12_FILTER, D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC,
-    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER, D3D12_TEXTURE_ADDRESS_MODE,
+    D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_NONE, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV,
+    D3D12_BUFFER_UAV_FLAG_NONE, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_COMPARISON_FUNC, D3D12_FILTER,
+    D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D12_SRV_DIMENSION_BUFFER, D3D12_TEXTURE_ADDRESS_MODE, D3D12_UAV_DIMENSION_BUFFER,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R8_SINT, DXGI_FORMAT_R8_SNORM, DXGI_FORMAT_R8_UINT,
@@ -157,6 +159,33 @@ pub fn buffer_srv_desc(view: &BufferView) -> Option<D3D12_SHADER_RESOURCE_VIEW_D
                 NumElements: elements,
                 StructureByteStride: stride,
                 Flags: flags,
+            },
+        },
+    })
+}
+
+/// An unordered access view of `view` on a host buffer that holds the
+/// view's bytes from offset 0, as [`buffer_srv_desc`] for reads.
+#[must_use]
+pub fn buffer_uav_desc(view: &BufferView) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    let srv = buffer_srv_desc(view)?;
+    // SAFETY: `buffer_srv_desc` fills the buffer member of the union.
+    let buffer = unsafe { srv.Anonymous.Buffer };
+    let raw = buffer.Flags == D3D12_BUFFER_SRV_FLAG_RAW;
+    Some(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: srv.Format,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: buffer.NumElements,
+                StructureByteStride: buffer.StructureByteStride,
+                CounterOffsetInBytes: 0,
+                Flags: if raw {
+                    D3D12_BUFFER_UAV_FLAG_RAW
+                } else {
+                    D3D12_BUFFER_UAV_FLAG_NONE
+                },
             },
         },
     })

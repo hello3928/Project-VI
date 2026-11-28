@@ -1,5 +1,4 @@
-//! The D3D12.X objects the title holds, as far as device creation and
-//! object lifetimes go, and `d3d12_xs.dll`'s exports.
+//! The D3D12.X objects the title holds and `d3d12_xs.dll`'s exports.
 //!
 //! - `object`: the object header, reference counting, and tables whose
 //!   unwritten slots log and fail.
@@ -8,54 +7,58 @@
 //! - `fence`: fences; `fence_watch`: the thread that sets title events
 //!   for them.
 //! - `queue`: command queues and submission; `list`: command allocators
-//!   and lists.
+//!   and lists; `list_commands`: what lists record; `bind`: what a draw
+//!   binds for its programs (`crate::binding`).
 //! - `descriptor_heap`: descriptor heaps in title memory and the device
 //!   methods that write descriptors; `views`: view descriptions as GFX10
-//!   words.
+//!   words; `view_maker`: host views of them.
 //! - `resource`: heaps and resources over title memory; `layout`: what a
-//!   resource takes; `resources`: the device's table of them.
-//! - `pipeline`: root signatures, pipeline states and the thread that
-//!   makes host pipelines with the installed translator
+//!   resource takes; `resources`: the device's table of them;
+//!   `page_views`: the page table's views of title memory; `formats`: the
+//!   console's format numbers on the host.
+//! - `pipeline`: root signatures and pipeline states; `pipeline_state`:
+//!   a graphics pipeline's fixed-function state; `pipeline_build`: the
+//!   thread that makes host pipelines with the installed translator
 //!   ([`install_translator`]).
 //! - `gpu`: what the device's children share on the host.
 //! - `hle`: the console APIs of `vi-hle` the objects call.
 //! - [`exports`]: the export table the resolver chain consults.
 //!
-//! What is not here yet: pipelines, root signatures, feature queries,
-//! draws and the rest of the device's and lists' methods.
+//! What is not here yet: feature queries and the rest of the device's and
+//! lists' methods (each unwritten slot logs once).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use vi_core::RateLimited;
 
+pub(crate) mod bind;
 pub(crate) mod descriptor_heap;
 pub(crate) mod device;
+pub(crate) mod dxgi;
 pub mod exports;
 pub(crate) mod fence;
 pub(crate) mod fence_watch;
+pub(crate) mod formats;
+pub(crate) mod frame;
 pub(crate) mod gpu;
 pub(crate) mod hle;
 pub(crate) mod layout;
 pub(crate) mod list;
 pub(crate) mod list_commands;
+pub(crate) mod list_root;
 pub(crate) mod object;
+pub(crate) mod page_views;
 pub(crate) mod pipeline;
+pub(crate) mod pipeline_build;
+pub(crate) mod pipeline_state;
 pub(crate) mod queue;
 pub(crate) mod resource;
 pub(crate) mod resources;
 #[cfg(test)]
 pub(crate) mod testing;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the draw path calls it once translated programs bind descriptor tables"
-    )
-)]
 pub(crate) mod view_maker;
 pub(crate) mod views;
-
 pub use device::CHECKED_VERSION;
 pub use exports::{DLL, EXPORTS, ExportKind, GpuExport, lookup};
 pub use gpu::GpuDiagnostics;

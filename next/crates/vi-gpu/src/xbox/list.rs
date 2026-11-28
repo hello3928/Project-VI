@@ -155,6 +155,7 @@ pub(crate) fn with_recording<R>(
     }
     if state.recording.is_none() {
         state.recording = list.device.gpu().recording();
+        state.draw.new_recording();
     }
     let recording = state.recording.as_mut()?;
     Some(record(recording, &mut state.draw))
@@ -385,6 +386,7 @@ static LIST_FUNCTIONS: Table = {
     f[10] = reset as *const (); // 0x50
     f[139] = reset_x as *const (); // 0x458
     list_commands::fill(&mut f);
+    crate::xbox::list_root::fill(&mut f);
     Table(f)
 };
 

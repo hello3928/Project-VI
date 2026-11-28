@@ -37,7 +37,7 @@ fn a_first_reference_makes_a_slot_and_the_second_reuses_it() {
     let (again, hit) = reference(&mut book, heap, 999, &words(1), None, 2).unwrap();
     assert!(hit);
     assert_eq!(slot, again);
-    assert_eq!(book.title_table(heap).unwrap()[999], slot.index());
+    assert_eq!(book.title_entry(heap, 999).unwrap(), slot.index());
     let counts = book.counts();
     assert_eq!(
         (counts.live, counts.free, counts.hits, counts.misses),
@@ -64,8 +64,8 @@ fn the_least_recently_used_completed_slot_is_evicted_when_full() {
     let (c, hit) = reference(&mut book, heap, 2, &words(2), None, 4).unwrap();
     assert!(!hit);
     assert_eq!(c, b, "entry 1's slot was the least recently used");
-    assert_eq!(book.title_table(heap).unwrap()[1], u32::MAX);
-    assert_eq!(book.title_table(heap).unwrap()[0], a.index());
+    assert_eq!(book.title_entry(heap, 1).unwrap(), u32::MAX);
+    assert_eq!(book.title_entry(heap, 0).unwrap(), a.index());
     assert_eq!(book.counts().evictions, 1);
     book.check();
 }
@@ -90,15 +90,15 @@ fn a_dying_resource_releases_every_slot_that_views_it() {
     let mut book = SlotBook::new(8, 16).unwrap();
     let heap = book.add_title_heap(8).unwrap();
     let texture = ResourceId(7);
-    for index in 0..3 {
+    for index in 0..3u32 {
         reference(&mut book, heap, index, &words(index), Some(texture), 1).unwrap();
     }
     reference(&mut book, heap, 5, &words(5), Some(ResourceId(2)), 1).unwrap();
     book.release_resource(texture);
     let counts = book.counts();
     assert_eq!((counts.released, counts.live, counts.retiring), (3, 1, 3));
-    for index in 0..3 {
-        assert_eq!(book.title_table(heap).unwrap()[index], u32::MAX);
+    for index in 0..3u32 {
+        assert_eq!(book.title_entry(heap, index).unwrap(), u32::MAX);
     }
     // A reference after the release makes a fresh slot: nothing names the
     // dead resource's views.

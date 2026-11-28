@@ -194,16 +194,16 @@ fn views_are_made_on_first_use_reused_evicted_and_released_to_zero() {
         .reference_view(heap, 10, &extra, 3, &mut maker)
         .unwrap();
     assert_eq!(cache.counts().evictions, 1);
-    let table = cache.title_table(heap).unwrap();
-    assert_eq!(table[1_050_000], u32::MAX, "the least recently used went");
+    let evicted = cache.title_entry(heap, 1_050_000).unwrap();
+    assert_eq!(evicted, u32::MAX, "the least recently used went");
     cache.release_resource(ResourceId(1));
     assert_eq!(
-        cache.title_table(heap).unwrap()[7],
+        cache.title_entry(heap, 7).unwrap(),
         u32::MAX,
         "its resource died"
     );
     assert_eq!(cache.counts().released, 1);
-    cache.remove_title_heap(heap).unwrap();
+    cache.remove_title_heap(heap, 3).unwrap();
     cache.set_completed(3);
     let counts = cache.counts();
     assert_eq!(

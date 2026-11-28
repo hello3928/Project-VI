@@ -87,10 +87,12 @@ pub(crate) enum Kind {
     RootSignature = 8,
     /// A pipeline state.
     Pipeline = 9,
+    /// A DXGI device, adapter, factory or output.
+    Dxgi = 10,
 }
 
 /// How many kinds there are.
-pub(crate) const KINDS: usize = 10;
+pub(crate) const KINDS: usize = 11;
 
 const KIND_NAMES: [&str; KINDS] = [
     "device",
@@ -103,6 +105,7 @@ const KIND_NAMES: [&str; KINDS] = [
     "descriptor heap",
     "root signature",
     "pipeline",
+    "DXGI object",
 ];
 
 /// The header the title's code reads.
