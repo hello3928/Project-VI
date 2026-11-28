@@ -828,6 +828,40 @@ fn unordered_views_come_from_the_written_view_slot_table() {
 }
 
 #[test]
+fn fixed_samplers_give_their_host_constants_up_to_a_heap_address() {
+    // Four fixed samplers take host constants 4-7; a typed load after them
+    // needs the heap address in two: the samplers go to the table instead.
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 20, 0, 0x40));
+    for k in 0..4 {
+        a.w(asm::sop1(op::S_MOV_B32, 16, int(k + 1)))
+            .w(asm::sop1(op::S_MOV_B32, 17, int(0)))
+            .w(asm::sop1(op::S_MOV_B32, 18, int(0)))
+            .w(asm::sop1(op::S_MOV_B32, 19, int(0)))
+            .i(&asm::mimg(op::IMAGE_SAMPLE, 4, 0, 8, 16));
+    }
+    a.i(&asm::mubuf(0x00, 5, 0, 20, NULL))
+        .i(&asm::exp_mrt0(4))
+        .end();
+    let t = table_pixel(a.words());
+    let constants: Vec<HostConstant> = t.interface.host_constants.iter().map(|c| c.1).collect();
+    assert!(
+        !constants
+            .iter()
+            .any(|c| matches!(c, HostConstant::ImmediateSampler(_))),
+        "{constants:?}"
+    );
+    assert!(constants.contains(&HostConstant::HeapAddress {
+        samplers: false,
+        high: true
+    }));
+    assert_eq!(t.interface.fixed_samplers.len(), 4);
+    compile(&t);
+}
+
+#[test]
 fn fixed_samplers_past_the_host_constants_come_from_the_sampler_table() {
     // A texture from the table at user data 0, sampled at (v0, v1) with
     // six samplers the code fixes (s[16:19] = k, 0, 0, 0).

@@ -370,11 +370,11 @@ pub(super) fn heap_word(
     let klo = cx
         .iface
         .host_constant(constant(false))
-        .ok_or(Refusal::Descriptor("more host constants than eight"))?;
+        .ok_or(super::HOST_CONSTANTS_FULL)?;
     let khi = cx
         .iface
         .host_constant(constant(true))
-        .ok_or(Refusal::Descriptor("more host constants than eight"))?;
+        .ok_or(super::HOST_CONSTANTS_FULL)?;
     cx.iface.page_table = true;
     let (l, h) = offset_address(
         &format!("vi_hc({klo})"),

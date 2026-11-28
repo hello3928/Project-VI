@@ -152,12 +152,16 @@ fn sampler_slot(cx: &mut Cx<'_>, at: OpRef) -> Result<String, Refusal> {
             Ok(format!("vi_sampler_slot({i})"))
         }
         // A fixed sampler takes a free host constant, else an entry of
-        // the fixed-sampler table.
+        // the fixed-sampler table (always, where the constants are needed
+        // for other values).
         Desc::Constant(words) => {
-            if let Some(k) = cx
-                .iface
-                .host_constant(HostConstant::ImmediateSampler(words))
-            {
+            let constant = if cx.p.samplers_in_table {
+                None
+            } else {
+                cx.iface
+                    .host_constant(HostConstant::ImmediateSampler(words))
+            };
+            if let Some(k) = constant {
                 return Ok(format!("vi_hc({k})"));
             }
             let k = cx.iface.fixed_sampler(words).ok_or(Refusal::Descriptor(

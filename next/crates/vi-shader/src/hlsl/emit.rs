@@ -29,6 +29,8 @@ pub(super) struct Parts<'a> {
     pub resources: &'a Resources,
     pub signatures: Signatures<'a>,
     pub options: Options,
+    /// Fixed samplers go to the fixed-sampler table, not host constants.
+    pub samplers_in_table: bool,
 }
 
 /// Who reads a value.
