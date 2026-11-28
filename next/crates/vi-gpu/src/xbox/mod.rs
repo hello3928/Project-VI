@@ -63,6 +63,7 @@ pub(crate) mod indirect;
 pub(crate) mod layout;
 pub(crate) mod list;
 pub(crate) mod list_commands;
+pub(crate) mod list_copies;
 pub(crate) mod list_hints;
 pub(crate) mod list_memory;
 pub(crate) mod list_output;

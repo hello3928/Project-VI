@@ -180,6 +180,12 @@ impl HostTexture {
         self.read_format
     }
 
+    /// Whether it is held in a wider format than the title's.
+    #[must_use]
+    pub fn is_wider(&self) -> bool {
+        self.widening.is_some()
+    }
+
     /// The format its unordered access views write it in.
     #[must_use]
     pub fn write_format(&self) -> u32 {

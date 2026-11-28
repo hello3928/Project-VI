@@ -422,6 +422,7 @@ static LIST_FUNCTIONS: Table = {
     f[139] = reset_x as *const (); // 0x458
     f[148] = allocate_upload as *const (); // 0x4a0
     list_commands::fill(&mut f);
+    crate::xbox::list_copies::fill(&mut f);
     crate::xbox::list_root::fill(&mut f);
     crate::xbox::list_output::fill(&mut f);
     crate::xbox::indirect::fill(&mut f);

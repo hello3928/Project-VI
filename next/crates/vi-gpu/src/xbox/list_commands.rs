@@ -484,6 +484,20 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     bytes: u64,
 ) {
+    copy_buffers(this, dst, dst_offset, src, src_offset, bytes);
+}
+
+/// Records the copy of `bytes` from buffer `src` at `src_offset` to
+/// buffer `dst` at `dst_offset` on list `this`, between their homes;
+/// nothing for a copy past either buffer (logged at `debug`).
+pub(crate) fn copy_buffers(
+    this: This,
+    dst: This,
+    dst_offset: u64,
+    src: This,
+    src_offset: u64,
+    bytes: u64,
+) {
     guard((), || {
         if dst.is_null() || src.is_null() || bytes == 0 {
             return;
