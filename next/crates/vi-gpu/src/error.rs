@@ -58,6 +58,15 @@ pub enum GpuError {
         /// `GetDeviceRemovedReason`, as its unsigned bit pattern.
         reason: u32,
     },
+    /// The host cannot do what is asked: a format or shape it has no view
+    /// for.
+    #[error("the host has no {what} ({value})")]
+    Unsupported {
+        /// What it has none of.
+        what: &'static str,
+        /// The value asked for (a format number, a stride).
+        value: u64,
+    },
     /// A console descriptor's words do not describe a view or sampler.
     #[error("console descriptor: {0}")]
     Descriptor(#[from] DecodeError),

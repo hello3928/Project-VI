@@ -279,6 +279,7 @@ pub(crate) fn run(
                 unsafe { list.SetPipelineState(host) };
                 record(list);
             });
+            gpu.note_recorded(compute);
             true
         });
         if ran != Some(true) {

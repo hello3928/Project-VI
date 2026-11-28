@@ -5,14 +5,15 @@
 //!
 //! | Stage set | Parameters, in order |
 //! |---|---|
-//! | Compute | `b0` 32 root constants; `t0` to `t3` `space1` root SRVs; `b1 space1` 8 root constants |
-//! | Graphics | `b0` root CBV for each of vertex, pixel, geometry, hull, domain; the four root SRVs; `b1 space1` for vertex, then for pixel |
-//! | Mesh | `b0` root CBV for each of amplification, mesh, pixel; the four root SRVs; `b1 space1` for mesh, then for pixel |
+//! | Compute | `b0` 32 root constants; `t0` to `t3` `space1` root SRVs; `b1 space1` 8 root constants; `t4 space1` |
+//! | Graphics | `b0` root CBV for each of vertex, pixel, geometry, hull, domain; the four root SRVs; `b1 space1` for vertex, then for pixel; `t4 space1` for vertex, then for pixel |
+//! | Mesh | `b0` root CBV for each of amplification, mesh, pixel; the four root SRVs; `b1 space1` for mesh, then for pixel; `t4 space1` for mesh, then for pixel |
 //!
-//! Host constants 4-7 are each program's own (fixed samplers, heap
-//! addresses), so `b1` is a parameter per translated stage, seen by that
-//! stage only. Geometry, hull, domain and amplification programs are not
-//! translated, so they have none.
+//! Host constants 4-7 and the fixed-sampler table (`t4`) are each
+//! program's own (fixed samplers, heap addresses), so `b1` and `t4` are a
+//! parameter per translated stage, seen by that stage only. Geometry,
+//! hull, domain and amplification programs are not translated, so they
+//! have none.
 //!
 //! User data is `b0` in every set. Compute takes it as root constants, as
 //! the contract says. A graphics set has a `b0` per stage, and five sets
@@ -91,6 +92,9 @@ const MESH_CONSTANTS: [Stage; 2] = [Stage::Mesh, Stage::Pixel];
 /// slots, page table, view strides.
 const TABLES: u32 = 4;
 
+/// The register of the fixed-sampler table (`t4, space1`).
+const FIXED_SAMPLER_REGISTER: u32 = 4;
+
 impl StageSet {
     /// The stages with a user-data parameter of their own, in order (one,
     /// compute, for the compute set).
@@ -138,6 +142,16 @@ impl StageSet {
     pub fn host_constants(self, stage: Stage) -> Option<u32> {
         let at = self.constant_stages().iter().position(|&s| s == stage)?;
         let first = u32::try_from(self.stages().len()).ok()? + TABLES;
+        Some(first + u32::try_from(at).ok()?)
+    }
+
+    /// The root parameter of `stage`'s fixed-sampler table (`t4,
+    /// space1`), if the set gives it one.
+    #[must_use]
+    pub fn fixed_samplers(self, stage: Stage) -> Option<u32> {
+        let at = self.constant_stages().iter().position(|&s| s == stage)?;
+        let constants = u32::try_from(self.constant_stages().len()).ok()?;
+        let first = u32::try_from(self.stages().len()).ok()? + TABLES + constants;
         Some(first + u32::try_from(at).ok()?)
     }
 
@@ -237,9 +251,13 @@ fn constants(register: u32, space: u32, count: usize) -> D3D12_ROOT_PARAMETER1 {
     }
 }
 
-/// The parameters of `set`, at most eleven, and how many.
-fn parameters(set: StageSet) -> ([D3D12_ROOT_PARAMETER1; 11], usize) {
-    let mut out = [constants(0, 0, 0); 11];
+/// The most parameters a set has: graphics, with five user-data CBVs,
+/// four tables, and two stages' host constants and fixed-sampler tables.
+const MAX_PARAMETERS: usize = 13;
+
+/// The parameters of `set`, at most [`MAX_PARAMETERS`], and how many.
+fn parameters(set: StageSet) -> ([D3D12_ROOT_PARAMETER1; MAX_PARAMETERS], usize) {
+    let mut out = [constants(0, 0, 0); MAX_PARAMETERS];
     let mut n = 0;
     if set == StageSet::Compute {
         out[0] = constants(0, 0, MAX_USER_DATA);
@@ -270,6 +288,18 @@ fn parameters(set: StageSet) -> ([D3D12_ROOT_PARAMETER1; 11], usize) {
     for &stage in set.constant_stages() {
         out[n] = constants(1, 1, HOST_CONSTANT_DWORDS);
         out[n].ShaderVisibility = visibility(stage);
+        n += 1;
+    }
+    for &stage in set.constant_stages() {
+        // A program's table is fixed while lists run, but the parameter
+        // names another program's table at the next draw: volatile.
+        out[n] = descriptor(
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+            FIXED_SAMPLER_REGISTER,
+            1,
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            visibility(stage),
+        );
         n += 1;
     }
     (out, n)
@@ -336,7 +366,20 @@ mod tests {
                 .sum();
             assert!(dwords <= 64, "{set:?}: {dwords} dwords");
             let last = set.constant_stages().last().copied().unwrap();
-            assert_eq!(set.host_constants(last).unwrap() as usize, n - 1);
+            assert_eq!(set.fixed_samplers(last).unwrap() as usize, n - 1);
+            let first = set.constant_stages()[0];
+            assert_eq!(
+                set.host_constants(last).unwrap() + 1,
+                set.fixed_samplers(first).unwrap()
+            );
+            for &stage in set.constant_stages() {
+                let at = set.fixed_samplers(stage).unwrap() as usize;
+                // SAFETY: the union holds a descriptor for an SRV.
+                let register = unsafe { params[at].Anonymous.Descriptor.ShaderRegister };
+                assert_eq!(params[at].ParameterType, D3D12_ROOT_PARAMETER_TYPE_SRV);
+                assert_eq!(register, FIXED_SAMPLER_REGISTER);
+                assert_eq!(params[at].ShaderVisibility, visibility(stage));
+            }
             assert_eq!(
                 set.layout().view_strides + 1,
                 set.host_constants(set.constant_stages()[0]).unwrap()
@@ -347,6 +390,9 @@ mod tests {
         assert_eq!(StageSet::Graphics.user_data(Stage::Compute), None);
         assert_eq!(StageSet::Graphics.host_constants(Stage::Pixel), Some(10));
         assert_eq!(StageSet::Graphics.host_constants(Stage::Geometry), None);
+        assert_eq!(StageSet::Graphics.fixed_samplers(Stage::Pixel), Some(12));
+        assert_eq!(StageSet::Compute.fixed_samplers(Stage::Compute), Some(6));
+        assert_eq!(StageSet::Mesh.fixed_samplers(Stage::Amplification), None);
         assert_eq!(StageSet::Compute.host_constants(Stage::Compute), Some(5));
         assert_eq!(StageSet::of(&[Stage::Mesh, Stage::Pixel]), StageSet::Mesh);
     }

@@ -180,3 +180,98 @@ fn a_slot_retired_behind_a_later_use_is_still_found_when_slots_run_out() {
     assert_eq!(book.counts().retiring, 0);
     book.check();
 }
+
+/// `w` as the key of another access: word 7's access bits flipped.
+fn access(w: &ViewWords, bits: u32) -> ViewWords {
+    let mut key = *w;
+    key[7] ^= bits & ACCESS_BITS;
+    key
+}
+
+#[test]
+fn a_descriptor_read_and_written_keeps_both_slots_as_twins() {
+    let mut book = SlotBook::new(4, 16).unwrap();
+    let heap = book.add_title_heap(8).unwrap();
+    let (read, write) = (words(1), access(&words(1), 1 << 31));
+    let (a, _) = reference(&mut book, heap, 5, &read, None, 1).unwrap();
+    let (b, hit) = reference(&mut book, heap, 5, &write, None, 2).unwrap();
+    assert!(!hit);
+    assert_ne!(a, b);
+    assert_eq!(book.title_entry(heap, 5), Some(b.index()), "the last used");
+    let counts = book.counts();
+    assert_eq!((counts.live, counts.twins, counts.stale), (2, 1, 0));
+    book.check();
+    let (again, hit) = reference(&mut book, heap, 5, &read, None, 3).unwrap();
+    assert!(hit, "the read slot is still live");
+    assert_eq!(again, a);
+    assert_eq!(book.title_entry(heap, 5), Some(a.index()), "swapped");
+    let (again, hit) = reference(&mut book, heap, 5, &write, None, 4).unwrap();
+    assert!(hit);
+    assert_eq!(again, b);
+    let counts = book.counts();
+    assert_eq!((counts.misses, counts.hits, counts.swaps), (2, 2, 2));
+    book.check();
+}
+
+#[test]
+fn a_third_access_retires_the_unnamed_twin_and_a_rewrite_retires_both() {
+    let mut book = SlotBook::new(4, 16).unwrap();
+    let heap = book.add_title_heap(8).unwrap();
+    let w = words(7);
+    let (read, _) = reference(&mut book, heap, 0, &w, None, 1).unwrap();
+    let (write, _) = reference(&mut book, heap, 0, &access(&w, 1 << 31), None, 2).unwrap();
+    let (typed, _) = reference(&mut book, heap, 0, &access(&w, 1 << 30), None, 3).unwrap();
+    assert_ne!(typed, read);
+    assert_eq!(book.title_entry(heap, 0), Some(typed.index()));
+    let counts = book.counts();
+    assert_eq!((counts.live, counts.twins), (2, 1), "the read slot retired");
+    let (again, hit) = reference(&mut book, heap, 0, &access(&w, 1 << 31), None, 4).unwrap();
+    assert!(hit, "the written one stayed");
+    assert_eq!(again, write);
+    assert_eq!(book.title_entry(heap, 0), Some(write.index()));
+    book.check();
+    // The title rewrites the descriptor: both twins go.
+    let (fresh, hit) = reference(&mut book, heap, 0, &words(8), None, 5).unwrap();
+    assert!(!hit);
+    let counts = book.counts();
+    assert_eq!((counts.live, counts.twins, counts.stale), (1, 0, 1));
+    assert_eq!(book.title_entry(heap, 0), Some(fresh.index()));
+    book.check();
+}
+
+#[test]
+fn a_named_twin_that_goes_leaves_the_other_named() {
+    let mut book = SlotBook::new(4, 16).unwrap();
+    let heap = book.add_title_heap(8).unwrap();
+    let w = words(3);
+    let (read, _) = reference(&mut book, heap, 2, &w, Some(ResourceId(1)), 1).unwrap();
+    let write = access(&w, 1 << 31);
+    let (written, _) = reference(&mut book, heap, 2, &write, Some(ResourceId(2)), 2).unwrap();
+    book.release_resource(ResourceId(2));
+    assert_eq!(
+        book.title_entry(heap, 2),
+        Some(read.index()),
+        "the twin is named"
+    );
+    assert_eq!(book.counts().twins, 0);
+    book.check();
+    let (again, hit) = reference(&mut book, heap, 2, &write, Some(ResourceId(2)), 3).unwrap();
+    assert!(!hit);
+    assert_ne!(again, written, "the GPU may still read the released slot");
+    assert_eq!(book.counts().twins, 1);
+    // The unnamed twin is the older, so it is evicted first.
+    book.set_completed(3);
+    let mut evicted = Vec::new();
+    for index in 3..6 {
+        let (slot, _) = reference(&mut book, heap, index, &words(index), None, 4).unwrap();
+        evicted.push(slot);
+    }
+    assert!(evicted.contains(&read), "{evicted:?}");
+    assert_eq!(book.title_entry(heap, 2), Some(again.index()));
+    book.check();
+    // Removing the heap retires every slot, twins too.
+    book.remove_title_heap(heap).unwrap();
+    let counts = book.counts();
+    assert_eq!((counts.live, counts.twins), (0, 0));
+    book.check();
+}

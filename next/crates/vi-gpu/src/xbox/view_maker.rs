@@ -6,11 +6,20 @@
 //! table and views its host home from the view's offset in it: raw views
 //! as 32-bit words, structured views by their stride, as a shader resource
 //! view or, for a program that writes it, an unordered access view. A
+//! typed view ([`Access::TypedRead`], [`Access::TypedWrite`]) is of the
+//! descriptor's format, an element of that format's size per record. A
 //! view whose offset in its home is not a whole number of elements, or
 //! that runs past its buffer, gets a null view. Image views find their
 //! texture's host texture (`crate::texture`). Memory no resource holds
 //! and null views get a null view. The slot names the resource it reads,
 //! so the cache retires it when the resource dies.
+//!
+//! A typed view the host cannot make is refused, and the reference that
+//! asked for it fails (counted by the binding): a format with no DXGI
+//! format or not supported for the access (`crate::device::Caps`, typed
+//! loads and stores for a written view), a stride other than the
+//! format's size, or, for a written view, a swizzle other than the
+//! format's own (an unordered access view has no component mapping).
 //!
 //! The maker runs with no lock of the caches held (`crate::xbox::bind`);
 //! it takes the resource table's lock only to look the address up.
@@ -22,11 +31,19 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12Device,
     ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT,
+};
 
-use crate::descriptor::host::{buffer_bytes, buffer_srv_desc, buffer_uav_desc};
-use crate::descriptor::{Access, BufferView, ConsoleView, ImageView, ResourceId, ViewMaker};
-use crate::error::Result;
+use crate::buffer::BufferHome;
+use crate::descriptor::host::{
+    buffer_bytes, buffer_srv_desc, buffer_uav_desc, component_mapping, dxgi_format, format_shape,
+    plain_swizzle, typed_elements, typed_srv_desc, typed_uav_desc,
+};
+use crate::descriptor::{
+    Access, BufferView, ConsoleView, ImageView, ResourceId, Swizzle, ViewMaker,
+};
+use crate::error::{GpuError, Result};
 use crate::xbox::gpu::Gpu;
 use crate::xbox::image_views;
 
@@ -43,50 +60,174 @@ impl<'a> TitleViews<'a> {
     }
 
     /// The host view of buffer view `view`, if a buffer holds all of it.
+    ///
+    /// # Errors
+    /// As [`TitleViews::typed`], for a typed view.
     fn buffer(
         &self,
         device: &ID3D12Device,
         view: &BufferView,
         dest: D3D12_CPU_DESCRIPTOR_HANDLE,
-    ) -> Option<ResourceId> {
-        let (key, offset) = self.gpu.resources().at_address(view.base)?;
-        let host = self.gpu.buffer(key)?;
+    ) -> Result<Option<ResourceId>> {
+        let found = self.gpu.resources().at_address(view.base);
+        let Some((key, host, offset)) =
+            found.and_then(|(key, offset)| Some((key, self.gpu.buffer(key)?, offset)))
+        else {
+            return Ok(None);
+        };
+        if self.access.typed() {
+            let made = self.typed(device, view, &host, offset, dest)?;
+            return Ok(made.then_some(key.id));
+        }
+        Ok(self
+            .untyped(device, view, &host, offset, dest)
+            .then_some(key.id))
+    }
+
+    /// The raw or structured host view of `view`, `offset` bytes into
+    /// `host`; false when the view does not fit it.
+    fn untyped(
+        &self,
+        device: &ID3D12Device,
+        view: &BufferView,
+        host: &BufferHome,
+        offset: u64,
+        dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> bool {
         let element = if view.stride == 0 {
             4
         } else {
             u64::from(view.stride)
         };
-        let end = offset.checked_add(buffer_bytes(view))?;
+        let Some(end) = offset.checked_add(buffer_bytes(view)) else {
+            return false;
+        };
         let first = host.offset() + offset;
         if !first.is_multiple_of(element) || end > host.bytes() {
-            return None;
+            return false;
         }
         let resource = host.resource();
-        match self.access {
-            Access::Read => {
-                let mut srv = buffer_srv_desc(view)?;
-                srv.Anonymous.Buffer.FirstElement = first / element;
-                // SAFETY: a view of a live host buffer, inside it (checked),
-                // into a claimed slot of the cache's live heap.
-                unsafe { device.CreateShaderResourceView(resource, Some(&raw const srv), dest) };
+        if self.access.writes() {
+            let Some(mut uav) = buffer_uav_desc(view) else {
+                return false;
+            };
+            uav.Anonymous.Buffer.FirstElement = first / element;
+            // SAFETY: an unordered access view of a live host buffer made
+            // to allow it, inside it (checked), into a claimed slot of the
+            // cache's live heap.
+            unsafe {
+                device.CreateUnorderedAccessView(
+                    resource,
+                    None::<&ID3D12Resource>,
+                    Some(&raw const uav),
+                    dest,
+                );
             }
-            Access::Write => {
-                let mut uav = buffer_uav_desc(view)?;
-                uav.Anonymous.Buffer.FirstElement = first / element;
-                // SAFETY: as above, an unordered access view of a buffer
-                // made to allow it.
-                unsafe {
-                    device.CreateUnorderedAccessView(
-                        resource,
-                        None::<&ID3D12Resource>,
-                        Some(&raw const uav),
-                        dest,
-                    );
-                }
-            }
+        } else {
+            let Some(mut srv) = buffer_srv_desc(view) else {
+                return false;
+            };
+            srv.Anonymous.Buffer.FirstElement = first / element;
+            // SAFETY: a view of a live host buffer, inside it (checked),
+            // into a claimed slot of the cache's live heap.
+            unsafe { device.CreateShaderResourceView(resource, Some(&raw const srv), dest) };
         }
-        Some(key.id)
+        true
     }
+
+    /// The typed host view of `view`, of its format, `offset` bytes into
+    /// `host`; false when the view does not fit it.
+    ///
+    /// # Errors
+    /// [`GpuError::Unsupported`] for a view the host cannot make: a format
+    /// it has none of or does not support for the access, a stride other
+    /// than the format's size, or a written view with a swizzle.
+    fn typed(
+        &self,
+        device: &ID3D12Device,
+        view: &BufferView,
+        host: &BufferHome,
+        offset: u64,
+        dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> Result<bool> {
+        let writes = self.access.writes();
+        let Some((format, elements, bytes)) = typed_shape(self.gpu, view, writes)? else {
+            return Ok(false);
+        };
+        let first = host.offset() + offset;
+        let end = offset.saturating_add(u64::from(elements) * u64::from(bytes));
+        if !first.is_multiple_of(u64::from(bytes)) || end > host.bytes() {
+            return Ok(false);
+        }
+        let resource = host.resource();
+        if writes {
+            let mut uav = typed_uav_desc(format, elements);
+            uav.Anonymous.Buffer.FirstElement = first / u64::from(bytes);
+            // SAFETY: a typed unordered access view of a live host buffer
+            // made to allow it, of a format the device loads and stores
+            // (checked), inside it (checked), into a claimed slot.
+            unsafe {
+                device.CreateUnorderedAccessView(
+                    resource,
+                    None::<&ID3D12Resource>,
+                    Some(&raw const uav),
+                    dest,
+                );
+            }
+        } else {
+            let mut srv = typed_srv_desc(format, elements, view.swizzle);
+            srv.Anonymous.Buffer.FirstElement = first / u64::from(bytes);
+            // SAFETY: a typed view of a live host buffer, of a format the
+            // device reads (checked), inside it (checked), into a claimed
+            // slot of the cache's live heap.
+            unsafe { device.CreateShaderResourceView(resource, Some(&raw const srv), dest) };
+        }
+        Ok(true)
+    }
+}
+
+/// The DXGI format, element count and element bytes of a typed view of
+/// `view`, written when `writes`; `None` for an empty view.
+///
+/// # Errors
+/// [`GpuError::Unsupported`] as [`TitleViews::typed`] says.
+fn typed_shape(
+    gpu: &Gpu,
+    view: &BufferView,
+    writes: bool,
+) -> Result<Option<(DXGI_FORMAT, u32, u32)>> {
+    let number = view.format.0;
+    let unsupported = |what, value| GpuError::Unsupported { what, value };
+    let (format, (bytes, channels)) = dxgi_format(view.format)
+        .zip(format_shape(view.format))
+        .ok_or(unsupported("typed buffer view format", u64::from(number)))?;
+    let caps = gpu.caps();
+    if writes {
+        if caps.typed_uav_formats >> number & 1 == 0 {
+            let what = "typed unordered access view with loads and stores of format";
+            return Err(unsupported(what, u64::from(number)));
+        }
+        if !plain_swizzle(view.swizzle, channels) {
+            let mapping = component_mapping(view.swizzle);
+            return Err(unsupported(
+                "swizzle on a written typed view",
+                u64::from(mapping),
+            ));
+        }
+    } else if caps.typed_srv_formats >> number & 1 == 0 {
+        return Err(unsupported(
+            "typed buffer view of format",
+            u64::from(number),
+        ));
+    }
+    if view.records == 0 {
+        return Ok(None);
+    }
+    let elements = typed_elements(view, bytes).ok_or(unsupported(
+        "typed buffer view of stride",
+        u64::from(view.stride),
+    ))?;
+    Ok(Some((format, elements, bytes)))
 }
 
 impl TitleViews<'_> {
@@ -100,38 +241,54 @@ impl TitleViews<'_> {
     ) -> Option<ResourceId> {
         let (key, offset) = self.gpu.resources().at_address(view.base)?;
         let texture = self.gpu.resources().texture(key).filter(|_| offset == 0)?;
-        match self.access {
-            Access::Read => {
-                let srv = image_views::srv(view, &texture);
-                // SAFETY: a view of a live host texture, in its shape, into
-                // a claimed slot of the cache's live heap.
-                unsafe {
-                    device.CreateShaderResourceView(texture.resource(), Some(&raw const srv), dest);
-                }
+        if self.access.writes() {
+            if texture.desc().Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+                return None;
             }
-            Access::Write => {
-                if texture.desc().Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-                    return None;
-                }
-                let uav = image_views::uav(view, &texture);
-                // SAFETY: as above, on a texture made to allow it.
-                unsafe {
-                    device.CreateUnorderedAccessView(
-                        texture.resource(),
-                        None::<&ID3D12Resource>,
-                        Some(&raw const uav),
-                        dest,
-                    );
-                }
+            let uav = image_views::uav(view, &texture);
+            // SAFETY: a view of a live host texture made to allow it, in
+            // its shape, into a claimed slot of the cache's live heap.
+            unsafe {
+                device.CreateUnorderedAccessView(
+                    texture.resource(),
+                    None::<&ID3D12Resource>,
+                    Some(&raw const uav),
+                    dest,
+                );
+            }
+        } else {
+            let srv = image_views::srv(view, &texture);
+            // SAFETY: a view of a live host texture, in its shape, into a
+            // claimed slot of the cache's live heap.
+            unsafe {
+                device.CreateShaderResourceView(texture.resource(), Some(&raw const srv), dest);
             }
         }
         Some(key.id)
     }
 }
 
-/// A null 2D texture view at `dest`, of the kind `access` needs.
+/// A null view at `dest`, of the kind `access` needs: a typed buffer view
+/// for the typed accesses, else a 2D texture view.
 pub(crate) fn null_view(device: &ID3D12Device, access: Access, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
     match access {
+        Access::TypedRead => {
+            let null = typed_srv_desc(DXGI_FORMAT_R32G32B32A32_FLOAT, 1, Swizzle::IDENTITY);
+            // SAFETY: a null view into a claimed slot of the cache's heap.
+            unsafe { device.CreateShaderResourceView(None, Some(&raw const null), dest) };
+        }
+        Access::TypedWrite => {
+            let null = typed_uav_desc(DXGI_FORMAT_R32G32B32A32_FLOAT, 1);
+            // SAFETY: as above.
+            unsafe {
+                device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&raw const null),
+                    dest,
+                );
+            }
+        }
         Access::Read => {
             let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -176,7 +333,7 @@ impl ViewMaker for TitleViews<'_> {
         dest: D3D12_CPU_DESCRIPTOR_HANDLE,
     ) -> Result<Option<ResourceId>> {
         let made = match view {
-            ConsoleView::Buffer(b) => self.buffer(device, b, dest),
+            ConsoleView::Buffer(b) => self.buffer(device, b, dest)?,
             ConsoleView::Image(i) => self.image(device, i, dest),
             ConsoleView::Null => None,
         };

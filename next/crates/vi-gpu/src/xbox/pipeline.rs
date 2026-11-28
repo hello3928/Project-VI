@@ -69,13 +69,15 @@ const ROOT_IIDS: [GUID; 3] = [
 ];
 
 /// A title shader container, shared by every pipeline with the same
-/// bytes, and its translation once made.
+/// bytes, its translation once made, and the GPU address of its
+/// fixed-sampler table once a draw made it.
 #[derive(Debug)]
 pub(crate) struct Shader {
     stage: Stage,
     hash: u64,
     bytes: Vec<u8>,
     translated: OnceLock<core::result::Result<Translated, Refusal>>,
+    fixed_table: OnceLock<u64>,
 }
 
 impl Shader {
@@ -107,6 +109,22 @@ impl Shader {
             })
         })
     }
+
+    /// The GPU address of its fixed-sampler table, made with `make` the
+    /// first time; a failure is tried again next time.
+    ///
+    /// # Errors
+    /// What `make` fails with.
+    pub(crate) fn fixed_table(
+        &self,
+        make: impl FnOnce() -> crate::Result<u64>,
+    ) -> crate::Result<u64> {
+        if let Some(&address) = self.fixed_table.get() {
+            return Ok(address);
+        }
+        let address = make()?;
+        Ok(*self.fixed_table.get_or_init(|| address))
+    }
 }
 
 /// The device's shader containers by hash.
@@ -128,6 +146,7 @@ impl Shaders {
             hash,
             bytes: bytes.to_vec(),
             translated: OnceLock::new(),
+            fixed_table: OnceLock::new(),
         });
         if self.0.len() >= MAX_SHADERS {
             self.0.retain(|_, s| s.strong_count() > 0);

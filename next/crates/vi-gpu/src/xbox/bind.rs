@@ -10,7 +10,9 @@
 //!    data, plus its index), which writes its host slot into the heap's
 //!    slot table and its stride into the view-stride table; a view not yet
 //!    made is made here, with no cache lock held. Raw buffer views are
-//!    unordered access views, read or written. Views and samplers read at
+//!    unordered access views, read or written; typed buffer views are of
+//!    the descriptor's format, unordered access views in a program that
+//!    writes one (its interface marks them written). Views and samplers read at
 //!    computed indices are not made here: the program reads what the slot
 //!    table holds (zeros for a view no draw made), counted;
 //! 3. its user data is bound: root constants for compute, a root CBV in
@@ -20,10 +22,13 @@
 //!    its code fixes, the title address of a heap).
 //!
 //! Then the slot tables of the list's two heaps, the page table and the
-//! view-stride table. A table the list has no heap for is bound to the
-//! page table's buffer (any valid address; a program that declares it
-//! reads it makes the draw skip instead). A draw whose binding fails is
-//! skipped and counted by the caller, never recorded half bound.
+//! view-stride table, and each translated stage's fixed-sampler table
+//! (made the first time its program draws, kept by the program after:
+//! `crate::xbox::fixed_samplers`). A table the list has no heap for, or a
+//! stage that fixes no samplers there, is bound to the page table's buffer
+//! (any valid address; a program that declares a table it cannot have
+//! makes the draw skip instead). A draw whose binding fails is skipped and
+//! counted by the caller, never recorded half bound.
 //!
 //! The host heaps are set once per recording, before the first root
 //! signature, as D3D12 requires.
@@ -43,7 +48,7 @@ use crate::descriptor::{
 use crate::error::{GpuError, Result};
 use crate::submit::Recording;
 use crate::xbox::descriptor_heap::{self, TitleHeap};
-use crate::xbox::fixed_samplers::fixed_sampler;
+use crate::xbox::fixed_samplers::{fixed_sampler, fixed_table};
 use crate::xbox::gpu::Gpu;
 use crate::xbox::list_commands::DrawState;
 use crate::xbox::pipeline_build::Build;
@@ -129,6 +134,7 @@ pub(crate) fn bind(
         bind_host_constants(gpu, list, set, interface, &heaps, values)?;
     }
     bind_tables(gpu, list, set, build, &heaps)?;
+    bind_fixed_tables(gpu, list, set, build)?;
     Ok(())
 }
 
@@ -188,12 +194,11 @@ impl Uses<'_> {
         let Some(texture) = gpu.resources().texture_by_id(id) else {
             return;
         };
-        let state = match access {
-            Access::Read => D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-            Access::Write => {
-                texture.mark_gpu_written();
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-            }
+        let state = if access.writes() {
+            texture.mark_gpu_written();
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE
         };
         let required = self
             .textures
@@ -226,11 +231,7 @@ fn program_data(
             continue;
         };
         let index = base(view.table_dword).wrapping_add(at);
-        let access = if view.writes || view.kind == ViewKind::Raw {
-            Access::Write
-        } else {
-            Access::Read
-        };
+        let access = view_access(view.kind, view.writes);
         match reference_view(gpu, heap, index, access, uses.epoch) {
             Ok(slot) => uses.texture(gpu, slot, access),
             Err(error) => gpu.note_unmade(&error),
@@ -251,6 +252,19 @@ fn program_data(
         gpu.note_computed(computed);
     }
     Ok(data)
+}
+
+/// The host view a program reads a view of `kind` through, written when
+/// `writes`: raw buffers are always unordered access views.
+fn view_access(kind: ViewKind, writes: bool) -> Access {
+    match (kind, writes) {
+        (ViewKind::Raw, _) | (ViewKind::Texture(_) | ViewKind::TextureUint(_), true) => {
+            Access::Write
+        }
+        (ViewKind::Typed, false) => Access::TypedRead,
+        (ViewKind::Typed, true) => Access::TypedWrite,
+        (ViewKind::Texture(_) | ViewKind::TextureUint(_), false) => Access::Read,
+    }
 }
 
 /// The host slot of view `index` of title heap `heap`, made if need be.
@@ -319,10 +333,9 @@ fn bind_user_data(
         }
         return Ok(());
     }
-    let retired = gpu.pool().retired_epoch();
     let address = gpu
         .ring()
-        .push(&mut draw.cursor, recording.epoch(), retired, data)?;
+        .push(&mut draw.cursor, recording.epoch(), gpu.pool(), data)?;
     // SAFETY: a root CBV of the bound root signature at an address in the
     // live ring, kept until this recording retires.
     unsafe { list.SetGraphicsRootConstantBufferView(parameter, address) };
@@ -361,16 +374,49 @@ fn bind_tables(
         (layout.view_strides, strides.unwrap_or(page_table)),
     ];
     for (parameter, address) in bindings {
-        if set == StageSet::Compute {
-            // SAFETY: a root SRV of the bound root signature at a live
-            // buffer's address.
-            unsafe { list.SetComputeRootShaderResourceView(parameter, address) };
-        } else {
-            // SAFETY: as above.
-            unsafe { list.SetGraphicsRootShaderResourceView(parameter, address) };
-        }
+        set_root_srv(list, set, parameter, address);
     }
     Ok(())
+}
+
+/// Binds the fixed-sampler table of each stage of `set` with one: its
+/// program's, or the page table's buffer for a program that fixes no
+/// samplers there.
+fn bind_fixed_tables(
+    gpu: &Gpu,
+    list: &ID3D12GraphicsCommandList,
+    set: StageSet,
+    build: &Build,
+) -> core::result::Result<(), Unbound> {
+    let fallback = gpu.page_table().gpu_address();
+    for &stage in set.constant_stages() {
+        let Some(parameter) = set.fixed_samplers(stage) else {
+            continue;
+        };
+        let program = build
+            .programs()
+            .find(|(_, i)| host_stage(i.stage) == stage && !i.fixed_samplers.is_empty());
+        let address = match program {
+            Some((shader, interface)) => {
+                shader.fixed_table(|| fixed_table(gpu, &interface.fixed_samplers))?
+            }
+            None => fallback,
+        };
+        set_root_srv(list, set, parameter, address);
+    }
+    Ok(())
+}
+
+/// Sets root SRV `parameter` of `set`'s bound root signature to `address`.
+fn set_root_srv(list: &ID3D12GraphicsCommandList, set: StageSet, parameter: u32, address: u64) {
+    if set == StageSet::Compute {
+        // SAFETY: a root SRV of the bound root signature at a live
+        // buffer's address.
+        unsafe { list.SetComputeRootShaderResourceView(parameter, address) };
+    } else {
+        // SAFETY: as above.
+        unsafe { list.SetGraphicsRootShaderResourceView(parameter, address) };
+    }
 }
 
 /// The value of one of a program's own host constants (dwords 4-7).
@@ -445,3 +491,7 @@ fn bind_host_constants(
 #[cfg(test)]
 #[path = "bind_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "bind_views_tests.rs"]
+mod views_tests;
