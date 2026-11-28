@@ -19,9 +19,11 @@
 //! and checks that they fill it), all of it console memory on `vi-memory`'s
 //! sections. A resource holds what its memory lives in: its allocation, a
 //! reference to its heap, or nothing for a title address. Every resource is
-//! in the device's table ([`crate::xbox::resources`]), which gives it a
-//! host home when a command first needs one, and keeps that home for the
-//! GPU after the title releases the resource. The heap properties and
+//! in the device's table ([`crate::xbox::resources`]) with its host home,
+//! made with it: a buffer's is its own memory opened as a heap
+//! (`crate::section`), or a copy where that cannot be. The table keeps
+//! the home for the GPU after the title releases the resource. The heap
+//! properties and
 //! initial state are kept for queries; console memory has no heap types.
 //!
 //! **Unknown.** The console's compression options and protected sessions
@@ -35,6 +37,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::{GUID, Interface};
 
+use crate::buffer::BufferHome;
 use crate::xbox::device::{DeviceRef, answer_device};
 use crate::xbox::hle::{Allocator, TitleAllocation};
 use crate::xbox::layout::{self, BUFFER, Footprint, KIB_64, ResourceDesc};
@@ -42,7 +45,8 @@ use crate::xbox::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, E_UNEXPECTED, Held, Hresult, Kind, Object, S_FALSE, S_OK,
     Table, This, guard,
 };
-use crate::xbox::resources::{ResourceKey, Shape};
+use crate::xbox::resources::{Home, ResourceKey, Shape};
+use crate::xbox::textures;
 
 /// Every interface a heap answers to.
 const HEAP_IIDS: [GUID; 4] = [
@@ -142,6 +146,11 @@ impl ResourceBody {
     pub(crate) fn key(&self) -> ResourceKey {
         self.key
     }
+
+    /// The device it belongs to.
+    pub(crate) fn device(&self) -> &DeviceRef {
+        &self.device
+    }
 }
 
 impl Drop for ResourceBody {
@@ -219,18 +228,23 @@ fn hand_out(device: This, made: Made, iid: *const GUID, out: *mut This) -> Hresu
         return S_FALSE;
     }
     let device = DeviceRef::new(device);
-    let shape = if made.desc.dimension == BUFFER {
-        Shape::Buffer
+    let gpu = device.gpu();
+    let (shape, home) = if made.desc.dimension == BUFFER {
+        let home = gpu.make_buffer_home(made.address, made.footprint.size);
+        (Shape::Buffer, home.map(Home::Buffer))
     } else {
-        Shape::Texture
+        let home = textures::make_home(gpu, &made.desc, made.address, &made.footprint);
+        (Shape::Texture, home.map(Home::Texture))
     };
-    let key = match device
-        .gpu()
+    let added = gpu
         .resources()
-        .add(made.address, made.footprint.size, shape)
-    {
+        .add(made.address, made.footprint.size, shape, home.clone());
+    let key = match added {
         Ok(key) => key,
         Err(error) => {
+            if let Some(Home::Buffer(BufferHome::Section { buffer, .. })) = &home {
+                gpu.release_section(buffer, gpu.pool().epoch());
+            }
             tracing::warn!(%error, "no room for a resource");
             return E_OUTOFMEMORY;
         }

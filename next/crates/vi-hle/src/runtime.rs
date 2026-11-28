@@ -1,11 +1,13 @@
 //! The state the exports share: the title's handle table, its virtual
-//! drives, the hooks other crates install, and the shutdown signal.
+//! drives, its images and threads, the hooks other crates install, the
+//! signal the title ends with, and the shutdown signal.
 //!
 //! The process has one [`Runtime`], made on first use ([`runtime`]); it is
 //! the crate's only global. Every export reads it and passes it on, and
 //! everything below the exports takes a `&Runtime`, so tests make their own
 //! and count what they open without seeing other tests' handles.
 
+use std::os::windows::io::OwnedHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
@@ -21,8 +23,9 @@ use crate::input::InputHub;
 use crate::memory::TitleMemory;
 use crate::net::Network;
 use crate::objects::{KernelObject, Kinds, ObjectKind};
+use crate::process::{AtExit, CommandLine, ExitSignal, TitleImages};
 use crate::storage::{Codecs, Storage, TablesSource};
-use crate::threads::{CoreMap, TitleThreads};
+use crate::threads::{CoreMap, LiveThreads, TitleThreads};
 
 /// Called with a title buffer's address and length before the host writes
 /// into it on the title's behalf (a file read), so memory the GPU caches
@@ -54,7 +57,12 @@ static TABLE_FULL: RateLimited =
 pub struct Runtime {
     handles: HandleTable<KernelObject>,
     drives: RwLock<Arc<DriveMap>>,
-    title_threads: OnceLock<Arc<dyn TitleThreads>>,
+    title_threads: RwLock<Option<Arc<dyn TitleThreads>>>,
+    title_images: RwLock<Option<Arc<TitleImages>>>,
+    live_threads: Arc<LiveThreads>,
+    exit: ExitSignal,
+    at_exit: AtExit,
+    command_line: OnceLock<CommandLine>,
     write_observer: OnceLock<WriteObserver>,
     shutdown: AtomicBool,
     cores: CoreMap,
@@ -92,7 +100,12 @@ impl Runtime {
         Self {
             handles: HandleTable::with_capacity(capacity),
             drives: RwLock::new(Arc::new(DriveMap::empty())),
-            title_threads: OnceLock::new(),
+            title_threads: RwLock::new(None),
+            title_images: RwLock::new(None),
+            live_threads: Arc::new(LiveThreads::default()),
+            exit: ExitSignal::default(),
+            at_exit: AtExit::default(),
+            command_line: OnceLock::new(),
             write_observer: OnceLock::new(),
             shutdown: AtomicBool::new(false),
             cores: CoreMap::for_host(),
@@ -126,15 +139,128 @@ impl Runtime {
     ///
     /// [`AlreadyInstalled`] on a second call; the first stays.
     pub fn set_title_threads(&self, setup: Arc<dyn TitleThreads>) -> Result<(), AlreadyInstalled> {
-        self.title_threads
-            .set(setup)
-            .map_err(|_| AlreadyInstalled("title thread"))
+        let mut current = self
+            .title_threads
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if current.is_some() {
+            return Err(AlreadyInstalled("title thread"));
+        }
+        *current = Some(setup);
+        Ok(())
     }
 
     /// The title thread setup, if installed.
     #[must_use]
     pub fn title_threads(&self) -> Option<Arc<dyn TitleThreads>> {
-        self.title_threads.get().cloned()
+        let current = self
+            .title_threads
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        current.clone()
+    }
+
+    /// Installs the title's images: the title thread setup, and what the
+    /// loader calls (`GetModuleHandle`, `GetProcAddress`, ...) answer from.
+    ///
+    /// # Errors
+    ///
+    /// [`AlreadyInstalled`] if a title thread setup or images are installed.
+    pub fn set_title_images(&self, images: Arc<TitleImages>) -> Result<(), AlreadyInstalled> {
+        self.set_title_threads(Arc::clone(&images) as Arc<dyn TitleThreads>)?;
+        let mut current = self
+            .title_images
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *current = Some(images);
+        Ok(())
+    }
+
+    /// The title's images, if installed.
+    #[must_use]
+    pub fn title_images(&self) -> Option<Arc<TitleImages>> {
+        let current = self
+            .title_images
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        current.clone()
+    }
+
+    /// Removes the title thread setup and the images, once no title thread
+    /// runs: threads made from now on run without them, and the title's
+    /// `atexit` registrations are forgotten.
+    ///
+    /// # Errors
+    ///
+    /// The number of title threads still alive, which keep them installed.
+    pub fn clear_title(&self) -> Result<(), usize> {
+        let alive = self.live_threads.reap();
+        if alive > 0 {
+            return Err(alive);
+        }
+        let setup = self
+            .title_threads
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let images = self
+            .title_images
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop((setup, images));
+        let forgotten = self.at_exit.forget();
+        if forgotten > 0 {
+            tracing::info!(forgotten, "at-exit functions not run");
+        }
+        Ok(())
+    }
+
+    /// Starts the title's main thread with `stack_size` bytes of stack
+    /// reserved: it runs the installed setup's [`TitleThreads::start`].
+    /// Returns a handle that waits for it.
+    ///
+    /// # Errors
+    ///
+    /// [`HleError`] if the host cannot make the thread or the live list is
+    /// full.
+    pub fn start_main_thread(&self, stack_size: usize) -> Result<OwnedHandle, HleError> {
+        crate::threads::spawn_main(self, stack_size)
+    }
+
+    /// The title threads that are alive.
+    #[must_use]
+    pub fn live_threads(&self) -> &Arc<LiveThreads> {
+        &self.live_threads
+    }
+
+    /// The signal the title ends with.
+    #[must_use]
+    pub const fn exit_signal(&self) -> &ExitSignal {
+        &self.exit
+    }
+
+    /// What the C runtime's `exit` runs.
+    #[must_use]
+    pub const fn at_exit(&self) -> &AtExit {
+        &self.at_exit
+    }
+
+    /// Sets the title's command line.
+    ///
+    /// # Errors
+    ///
+    /// [`AlreadyInstalled`] once one is set, or read (which sets our own
+    /// process's).
+    pub fn set_command_line(&self, line: CommandLine) -> Result<(), AlreadyInstalled> {
+        self.command_line
+            .set(line)
+            .map_err(|_| AlreadyInstalled("command line"))
+    }
+
+    /// The title's command line; our process's if none was set.
+    pub fn command_line(&self) -> &CommandLine {
+        self.command_line.get_or_init(CommandLine::of_this_process)
     }
 
     /// Installs the observer of host writes into title memory.

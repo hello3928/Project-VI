@@ -18,9 +18,14 @@
 //! been discarded, so a stamp at or below it is no longer read by any
 //! list, on any queue. This is what lets descriptor slots and released
 //! resources be reused without knowing which queue will run a list.
+//!
+//! **Threads.** Title threads record at once, so the pool is shared by
+//! reference and takes no lock: a list is claimed by an atomic exchange,
+//! then reset by the claiming thread alone; D3D12 is never called with a
+//! lock held.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_WRITEBUFFERIMMEDIATE_MODE,
@@ -63,6 +68,21 @@ struct Entry {
     shared: Arc<ListShared>,
 }
 
+/// A slot of the pool: empty, being made, or holding its list.
+#[derive(Debug)]
+struct PoolSlot {
+    /// [`EMPTY`], [`MAKING`] or [`READY`].
+    state: AtomicU8,
+    entry: OnceLock<Entry>,
+}
+
+/// A slot with no list, which a grower may claim.
+const EMPTY: u8 = 0;
+/// A slot whose list one thread is making.
+const MAKING: u8 = 1;
+/// A slot holding its list.
+const READY: u8 = 2;
+
 /// How many lists a pool has made and how they are used.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolCounts {
@@ -76,16 +96,19 @@ pub struct PoolCounts {
     pub ceiling: u32,
 }
 
-/// A pool of direct command lists.
+/// A pool of direct command lists, shared by the threads that record:
+/// every method takes `&self`, and no lock is held while D3D12 makes or
+/// resets a list. A list is claimed by one atomic exchange of its `busy`
+/// mark, a slot grown by one exchange of its state.
 #[derive(Debug)]
 pub struct CommandPool {
     device: ID3D12Device,
-    entries: Vec<Entry>,
+    slots: Box<[PoolSlot]>,
     ceiling: u32,
     breadcrumbs: Arc<BreadcrumbBuffer>,
     markers: bool,
     /// The epoch of the last recording handed out (0: none yet).
-    epoch: u64,
+    epoch: AtomicU64,
 }
 
 impl CommandPool {
@@ -105,13 +128,19 @@ impl CommandPool {
             });
         }
         let breadcrumbs = Arc::new(BreadcrumbBuffer::new(device.device(), ceiling)?);
+        let slots = (0..ceiling)
+            .map(|_| PoolSlot {
+                state: AtomicU8::new(EMPTY),
+                entry: OnceLock::new(),
+            })
+            .collect();
         Ok(Self {
             device: device.device().clone(),
-            entries: Vec::with_capacity(usize::try_from(ceiling).unwrap_or(0)),
+            slots,
             ceiling,
             breadcrumbs,
             markers: device.caps().write_buffer_immediate,
-            epoch: 0,
+            epoch: AtomicU64::new(0),
         })
     }
 
@@ -134,16 +163,21 @@ impl CommandPool {
         self.markers
     }
 
+    /// The lists made so far.
+    fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.slots.iter().filter_map(|s| s.entry.get())
+    }
+
     /// Its counts.
     #[must_use]
     pub fn counts(&self) -> PoolCounts {
         let count = |f: &dyn Fn(&ListShared) -> bool| {
-            u32::try_from(self.entries.iter().filter(|e| f(&e.shared)).count()).unwrap_or(0)
+            u32::try_from(self.entries().filter(|e| f(&e.shared)).count()).unwrap_or(0)
         };
         PoolCounts {
-            lists: u32::try_from(self.entries.len()).unwrap_or(0),
-            recording: count(&|s| s.busy.load(Ordering::Acquire)),
-            in_flight: count(&|s| s.pending.load(Ordering::Acquire)),
+            lists: count(&|_| true),
+            recording: count(&|s| s.busy.load(Ordering::SeqCst)),
+            in_flight: count(&|s| s.pending.load(Ordering::SeqCst)),
             ceiling: self.ceiling,
         }
     }
@@ -151,26 +185,30 @@ impl CommandPool {
     /// The epoch of the last recording handed out.
     #[must_use]
     pub fn epoch(&self) -> u64 {
-        self.epoch
+        self.epoch.load(Ordering::SeqCst)
     }
 
     /// The highest epoch whose every recording has completed on the GPU or
     /// been discarded: a stamp at or below it is read by no list. A list
     /// whose submission could not be tracked is not waited for (its device
     /// is lost).
+    ///
+    /// A list being handed out is marked busy before its epoch is drawn,
+    /// so in between it counts with its previous, lower epoch: the answer
+    /// may be low for a moment, never high.
     #[must_use]
     pub fn retired_epoch(&self) -> u64 {
+        let latest = self.epoch.load(Ordering::SeqCst);
         let oldest = self
-            .entries
-            .iter()
+            .entries()
             .map(|e| &e.shared)
             .filter(|s| {
-                let held = s.busy.load(Ordering::Acquire) || s.pending.load(Ordering::Acquire);
-                held && s.retire_at.load(Ordering::Acquire) != u64::MAX
+                let held = s.busy.load(Ordering::SeqCst) || s.pending.load(Ordering::SeqCst);
+                held && s.retire_at.load(Ordering::SeqCst) != u64::MAX
             })
-            .map(|s| s.epoch.load(Ordering::Acquire))
+            .map(|s| s.epoch.load(Ordering::SeqCst))
             .min();
-        oldest.map_or(self.epoch, |e| e.saturating_sub(1))
+        oldest.map_or(latest, |e| e.saturating_sub(1).min(latest))
     }
 
     /// A list to record into, reset, whose last submission has completed.
@@ -179,17 +217,39 @@ impl CommandPool {
     /// [`GpuError::Full`] when every list is recording or in flight and
     /// the pool is at its ceiling; [`GpuError::Call`] when D3D12 cannot
     /// make or reset one.
-    pub fn acquire(&mut self) -> Result<Recording> {
-        let free = self.entries.iter().position(|e| {
-            !e.shared.busy.load(Ordering::Acquire) && !e.shared.pending.load(Ordering::Acquire)
-        });
-        let at = match free {
-            Some(at) => at,
+    pub fn acquire(&self) -> Result<Recording> {
+        let entry = match self.claim_free() {
+            Some(entry) => entry,
             None => self.grow()?,
         };
-        let entry = &self.entries[at];
-        // SAFETY: the allocator's last submission has completed, and no
-        // recording holds its list (checked above, or the list is new).
+        let started = self.start(entry);
+        if started.is_err() {
+            entry.shared.busy.store(false, Ordering::SeqCst);
+        }
+        started
+    }
+
+    /// A made list that no recording holds and whose last submission has
+    /// completed, marked busy.
+    fn claim_free(&self) -> Option<&Entry> {
+        self.entries().find(|e| {
+            let shared = &e.shared;
+            if shared.pending.load(Ordering::SeqCst) || shared.busy.swap(true, Ordering::SeqCst) {
+                return false;
+            }
+            // Submitted again between the two looks: hand it back.
+            if shared.pending.load(Ordering::SeqCst) {
+                shared.busy.store(false, Ordering::SeqCst);
+                return false;
+            }
+            true
+        })
+    }
+
+    /// Resets the claimed list `entry` and hands it out.
+    fn start(&self, entry: &Entry) -> Result<Recording> {
+        // SAFETY: the allocator's last submission has completed, and this
+        // thread alone holds its list (claimed, or new).
         unsafe { entry.allocator.Reset() }.map_err(|e| GpuError::call("Allocator::Reset", &e))?;
         // SAFETY: the list is closed (made closed, or closed by its last
         // recording) and its allocator was just reset.
@@ -206,42 +266,56 @@ impl CommandPool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.epoch += 1;
-        entry.shared.epoch.store(self.epoch, Ordering::Release);
-        entry.shared.busy.store(true, Ordering::Release);
+        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        entry.shared.epoch.store(epoch, Ordering::SeqCst);
         Ok(Recording {
             list: entry.list.clone(),
             shared: Arc::clone(&entry.shared),
             addresses: self.breadcrumbs.gpu_addresses(entry.shared.slot),
             markers: self.markers,
             open: true,
-            epoch: self.epoch,
+            epoch,
         })
     }
 
-    /// Makes one more list, closed; its index.
-    fn grow(&mut self) -> Result<usize> {
-        let slot = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
-        if slot >= self.ceiling {
-            return Err(GpuError::Full {
-                what: "the command list pool",
-                ceiling: u64::from(self.ceiling),
-            });
-        }
-        let (allocator, list) = make_list(&self.device, slot)?;
-        self.entries.push(Entry {
+    /// Makes one more list in an empty slot, closed and marked busy.
+    fn grow(&self) -> Result<&Entry> {
+        let full = GpuError::Full {
+            what: "the command list pool",
+            ceiling: u64::from(self.ceiling),
+        };
+        let (index, slot) = self
+            .slots
+            .iter()
+            .enumerate()
+            .find(|(_, s)| {
+                s.state
+                    .compare_exchange(EMPTY, MAKING, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            })
+            .ok_or(full)?;
+        let number = u32::try_from(index).unwrap_or(u32::MAX);
+        let (allocator, list) = match make_list(&self.device, number) {
+            Ok(made) => made,
+            Err(error) => {
+                slot.state.store(EMPTY, Ordering::SeqCst);
+                return Err(error);
+            }
+        };
+        let entry = slot.entry.get_or_init(|| Entry {
             allocator,
             list,
             shared: Arc::new(ListShared {
-                slot,
+                slot: number,
                 retire_at: AtomicU64::new(0),
                 pending: AtomicBool::new(false),
                 epoch: AtomicU64::new(0),
-                busy: AtomicBool::new(false),
+                busy: AtomicBool::new(true),
                 log: Mutex::new(MarkerLog::new()),
             }),
         });
-        Ok(self.entries.len() - 1)
+        slot.state.store(READY, Ordering::SeqCst);
+        Ok(entry)
     }
 }
 
@@ -386,13 +460,13 @@ impl Recording {
     /// Marks the list in flight, before it is executed: its queue clears
     /// the mark when the list completes.
     pub(crate) fn mark_pending(&self) {
-        self.shared.pending.store(true, Ordering::Release);
+        self.shared.pending.store(true, Ordering::SeqCst);
     }
 
     /// Hands the list back to its pool, in flight until its queue's fence
     /// reaches `ticket` (`u64::MAX`: never tracked, never reused).
     pub(crate) fn finish(self, ticket: u64) {
-        self.shared.retire_at.store(ticket, Ordering::Release);
+        self.shared.retire_at.store(ticket, Ordering::SeqCst);
         // Drop releases `busy`.
     }
 }
@@ -407,6 +481,6 @@ impl Drop for Recording {
                 tracing::warn!(error = %GpuError::call("CommandList::Close", &e), "discarding a list");
             }
         }
-        self.shared.busy.store(false, Ordering::Release);
+        self.shared.busy.store(false, Ordering::SeqCst);
     }
 }

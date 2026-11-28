@@ -81,7 +81,7 @@ fn views_are_written_as_console_words_and_copied_as_bytes() {
     let gpu = body.device.gpu();
     assert_eq!(crate::xbox::diagnostics().unwrap().views.title_heaps, 1);
     let words = words_at(start + 32);
-    let mut maker = crate::xbox::view_maker::TitleViews::new(gpu);
+    let mut maker = crate::xbox::view_maker::TitleViews::new(gpu, crate::descriptor::Access::Read);
     let cache_heap = body.cached.map(|(_, h)| h).unwrap();
     let slot = gpu
         .cache(CacheKind::Views)

@@ -31,7 +31,12 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::{GUID, Interface};
 
-use crate::descriptor::{CacheKind, SAMPLER_DESCRIPTOR_BYTES, TitleHeapId, VIEW_DESCRIPTOR_BYTES};
+use crate::binding::user_data::HeapSpan;
+use crate::descriptor::{
+    CacheKind, SAMPLER_DESCRIPTOR_BYTES, SamplerWords, TitleHeapId, VIEW_DESCRIPTOR_BYTES,
+    ViewWords, table_memory,
+};
+use crate::error::GpuError;
 use crate::xbox::device::{DeviceRef, answer_device};
 use crate::xbox::hle::{Allocator, TitleAllocation};
 use crate::xbox::layout::KIB_64;
@@ -129,12 +134,83 @@ impl DescriptorHeapBody {
 
 impl Drop for DescriptorHeapBody {
     fn drop(&mut self) {
+        let gpu = self.device.gpu();
+        let epoch = gpu.pool().epoch();
         if let Some((kind, heap)) = self.cached.take()
-            && let Err(error) = self.device.gpu().cache(kind).remove_title_heap(heap)
+            && let Err(error) = gpu.cache(kind).remove_title_heap(heap, epoch)
         {
             tracing::warn!(%error, "a descriptor heap was not in the cache");
         }
     }
+}
+
+/// A shader-visible title heap, as a draw binds it: where its descriptors
+/// are and its entry in the device's cache.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TitleHeap {
+    /// Views or samplers.
+    pub(crate) kind: CacheKind,
+    /// Its descriptors.
+    pub(crate) span: HeapSpan,
+    /// Its entry in the cache.
+    pub(crate) cached: TitleHeapId,
+}
+
+impl TitleHeap {
+    /// The address of descriptor `index`, of `bytes` bytes.
+    fn slot(&self, index: u32, bytes: usize) -> Result<usize, GpuError> {
+        let outside = GpuError::OutOfRange {
+            what: "title descriptor index",
+            value: u64::from(index),
+            bound: u64::from(self.span.count),
+        };
+        if index >= self.span.count {
+            return Err(outside);
+        }
+        let at = self.span.start + u64::from(index) * bytes as u64;
+        usize::try_from(at).map_err(|_| outside)
+    }
+
+    /// The words of view descriptor `index`, read from title memory.
+    ///
+    /// # Errors
+    /// [`GpuError::OutOfRange`] past the heap.
+    pub(crate) fn view_words(&self, index: u32) -> Result<ViewWords, GpuError> {
+        let at = self.slot(index, VIEW_DESCRIPTOR_BYTES)?;
+        let from: *const ViewWords = core::ptr::with_exposed_provenance(at);
+        // SAFETY: a descriptor slot inside a heap of the title's memory,
+        // which lives while the heap object does (the list holds it).
+        Ok(unsafe { from.read_unaligned() })
+    }
+
+    /// The words of sampler descriptor `index`, read from title memory.
+    ///
+    /// # Errors
+    /// [`GpuError::OutOfRange`] past the heap.
+    pub(crate) fn sampler_words(&self, index: u32) -> Result<SamplerWords, GpuError> {
+        let at = self.slot(index, SAMPLER_DESCRIPTOR_BYTES)?;
+        let from: *const SamplerWords = core::ptr::with_exposed_provenance(at);
+        // SAFETY: as in `view_words`.
+        Ok(unsafe { from.read_unaligned() })
+    }
+}
+
+/// The heap at `this` as a draw binds it; `None` for a heap shaders do not
+/// see.
+///
+/// # Safety
+/// `this` is a live descriptor heap of ours.
+pub(crate) unsafe fn title_heap(this: This) -> Option<TitleHeap> {
+    let body = heap(this);
+    let (kind, cached) = body.cached?;
+    Some(TitleHeap {
+        kind,
+        span: HeapSpan {
+            start: body.start,
+            count: body.desc.count,
+        },
+        cached,
+    })
 }
 
 /// `GetDescriptorHandleIncrementSize(type)`.
@@ -208,7 +284,7 @@ fn make(
         SAMPLERS if visible => Some(CacheKind::Samplers),
         _ => None,
     };
-    let cached = match kind.map(|k| (k, device.gpu().cache(k).add_title_heap(desc.count))) {
+    let cached = match kind.map(|k| (k, register(&device, k, desc.count))) {
         Some((k, Ok(heap))) => Some((k, heap)),
         Some((_, Err(error))) => {
             tracing::warn!(%error, ?desc, "a shader-visible heap the cache cannot hold");
@@ -227,6 +303,15 @@ fn make(
     // SAFETY: checked non-null by the caller; room for a pointer.
     unsafe { out.write(Object::hand_out(&FUNCTIONS, body)) };
     S_OK
+}
+
+/// Registers a shader-visible heap of `count` descriptors with the
+/// device's cache of `kind`, its slot table in a buffer shaders read
+/// (made before the cache's lock is taken).
+fn register(device: &DeviceRef, kind: CacheKind, count: u32) -> Result<TitleHeapId, GpuError> {
+    let gpu = device.gpu();
+    let memory = table_memory(gpu.device(), count)?;
+    gpu.cache(kind).add_title_heap_in(memory)
 }
 
 /// What the resource at `this` is, for a view; `None` for null.
@@ -396,7 +481,6 @@ pub(crate) extern "system" fn create_dsv(
 }
 
 /// The target record at `handle`, if one is there.
-#[cfg(test)]
 pub(crate) fn target_record(handle: u64) -> Option<TargetRecord> {
     let at = usize::try_from(handle).ok().filter(|&a| a != 0)?;
     let from: *const TargetRecord = core::ptr::with_exposed_provenance(at);

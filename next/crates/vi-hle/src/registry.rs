@@ -59,6 +59,8 @@ pub enum Group {
     /// The console's memory API, `xmem.dll` ([`crate::memory`]). The host
     /// never serves it.
     Memory,
+    /// The GDK runtime, `xgameruntime.dll` ([`crate::gdk`]).
+    XGameRuntime,
 }
 
 /// DLL names, folded, and their groups; sorted by name.
@@ -75,6 +77,7 @@ const DLL_NAMES: &[(&str, Group)] = &[
     ("xapu", Group::Xapu),
     ("xcrdapi", Group::Xcrdapi),
     ("xg_xs", Group::Xg),
+    ("xgameruntime", Group::XGameRuntime),
     ("xmem", Group::Memory),
 ];
 
@@ -117,6 +120,7 @@ impl Group {
             Self::Crt => "ucrtbase.dll",
             Self::Msvcp => "msvcp140.dll",
             Self::Memory => "xmem.dll",
+            Self::XGameRuntime => "xgameruntime.dll",
         }
     }
 }
@@ -173,6 +177,10 @@ pub enum Family {
     Files,
     /// [`crate::memory`].
     Memory,
+    /// [`crate::process`].
+    Process,
+    /// [`crate::gdk`].
+    Gdk,
 }
 
 /// The address of one of our functions.

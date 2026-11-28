@@ -25,7 +25,8 @@
 //! **Unknown.** The two methods the newer layout inserts before `Signal`
 //! are not known and log. The frame token and flags of the token
 //! submission, and the pipe syncs of the console signal, are not used.
-//! Page mapping batches and `PresentX` are not written yet and log.
+//! Page mapping batches are not written yet and log. `PresentX` is
+//! `crate::xbox::present`.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -42,6 +43,7 @@ use crate::xbox::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table,
     This, guard,
 };
+use crate::xbox::present::{self, PresentSlot};
 
 /// Every interface a queue answers to.
 const QUEUE_IIDS: [GUID; 4] = [
@@ -82,7 +84,16 @@ pub(crate) struct QueueBody {
     kind: u32,
     desc: QueueDesc,
     host: Mutex<Queue>,
+    presenter: PresentSlot,
     device: DeviceRef,
+}
+
+/// The queue at `this`.
+///
+/// # Safety
+/// `this` is a live queue of ours.
+pub(crate) unsafe fn body<'a>(this: This) -> &'a QueueBody {
+    queue(this)
 }
 
 const _: () = assert!(core::mem::offset_of!(Object<QueueBody>, body) == 0x10);
@@ -99,6 +110,16 @@ impl QueueBody {
     /// The host queue, locked: submissions on one queue are in order.
     pub(crate) fn host(&self) -> MutexGuard<'_, Queue> {
         self.host.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The device the queue belongs to.
+    pub(crate) fn device(&self) -> &DeviceRef {
+        &self.device
+    }
+
+    /// Where its presenter is kept between presents.
+    pub(crate) fn presenter(&self) -> &PresentSlot {
+        &self.presenter
     }
 }
 
@@ -153,7 +174,7 @@ fn make(device: This, desc: QueueDesc, iid: *const GUID, out: *mut This) -> Hres
         return S_FALSE;
     }
     let device = DeviceRef::new(device);
-    let made = Queue::new(device.host(), &device.gpu().pool());
+    let made = Queue::new(device.host(), device.gpu().pool());
     let host = match made {
         Ok(host) => host,
         Err(error) => {
@@ -166,6 +187,7 @@ fn make(device: This, desc: QueueDesc, iid: *const GUID, out: *mut This) -> Hres
         kind: desc.kind,
         desc,
         host: Mutex::new(host),
+        presenter: PresentSlot::default(),
         device,
     };
     // SAFETY: checked non-null; the title passes room for a pointer.
@@ -318,6 +340,7 @@ static FUNCTIONS: Table = {
     f[17] = wait as *const (); // 0x88
     f[18] = timestamp_frequency as *const (); // 0x90
     f[28] = get_desc as *const (); // 0xe0
+    f[32] = present::present as *const (); // 0x100
     f[34] = signal_x as *const (); // 0x110
     f[35] = execute_x as *const (); // 0x118
     Table(f)

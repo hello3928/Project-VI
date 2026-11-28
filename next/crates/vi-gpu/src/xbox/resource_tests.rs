@@ -189,51 +189,66 @@ fn allocation_info_places_resources_one_after_another() {
     assert_eq!(info.size, u64::MAX);
 }
 
+/// Waits, at most ten seconds, for the title fence `fence` to reach
+/// `value`.
+pub(crate) fn wait_fence(fence: This, value: u64) {
+    type Value = extern "system" fn(This) -> u64;
+    let completed = method::<Value>(fence, 0x40);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while completed(fence) < value {
+        assert!(std::time::Instant::now() < deadline, "the GPU got there");
+        std::thread::yield_now();
+    }
+}
+
+/// The `len` bytes of title memory at `address`.
+pub(crate) fn title_bytes<'a>(address: u64, len: usize) -> &'a mut [u8] {
+    let at: *mut u8 = core::ptr::with_exposed_provenance_mut(usize::try_from(address).unwrap());
+    // SAFETY: tests pass the memory of a resource they hold.
+    unsafe { core::slice::from_raw_parts_mut(at, len) }
+}
+
 #[test]
-fn a_buffers_host_home_shows_what_the_title_wrote_once_copied_in() {
+fn a_buffer_lives_in_the_titles_memory_and_a_gpu_copy_reaches_the_cpu() {
+    type Copy = extern "system" fn(This, This, u64, This, u64, u64);
+    type Execute = extern "system" fn(This, u32, *const This);
+    type Signal = extern "system" fn(This, This, u64) -> Hresult;
     let _serial = serial();
     let Some(device) = device() else {
         return;
     };
-    let buffer = committed_buffer(device, 256);
-    // SAFETY: a live resource of ours.
-    let body = unsafe { resource(buffer) };
-    let title: *mut u8 =
-        core::ptr::with_exposed_provenance_mut(usize::try_from(body.address()).unwrap());
-    // SAFETY: the buffer's title memory, 64 KiB.
-    unsafe { title.write_bytes(0x5A, 256) };
     let owner = DeviceRef::new(device);
     let gpu = owner.gpu();
-    let host_device = owner.host().device().clone();
-    let (key, address) = (body.key(), body.address());
-    let host = gpu
-        .resources()
-        .host_buffer(key, |start, bytes| {
-            let start = usize::try_from(start).unwrap();
-            // SAFETY: the resource's title memory, alive while it is.
-            unsafe { crate::buffer::HostBuffer::new(&host_device, start, bytes) }
-        })
-        .unwrap();
-    // SAFETY: the title memory is alive: the test holds the resource.
-    assert_eq!(unsafe { host.copy_in(0, 256) }, 256);
-    assert_eq!(host.title_address(), address);
-    let again = gpu
-        .resources()
-        .host_buffer(key, |_, _| unreachable!())
-        .unwrap();
-    assert!(Arc::ptr_eq(&host, &again), "made once");
-    let (live, kept) = gpu.resources().counts();
-    release(buffer, 1);
-    let (live_after, kept_after) = gpu.resources().counts();
-    assert_eq!(
-        (live_after, kept_after),
-        (live - 1, kept + 1),
-        "kept for the GPU"
-    );
+    let before = gpu.sections().counts();
+    let (src, dst) = (committed_buffer(device, 256), committed_buffer(device, 256));
+    // SAFETY: a live resource of ours.
+    let s = unsafe { resource(src) };
+    // SAFETY: as above.
+    let d = unsafe { resource(dst) };
+    title_bytes(s.address(), 256).fill(0x5A);
+    title_bytes(d.address(), 256).fill(0);
+    let home = gpu.buffer(s.key()).unwrap();
+    assert!(home.is_zero_copy(), "{home:?}");
+    assert_eq!(home.bytes(), KIB_64);
+    assert!(gpu.sections().counts().users >= before.users + 2);
+    let (queue, allocator, list, fence) = crate::xbox::queue::tests::objects(device);
+    method::<Copy>(list, 0x78)(list, dst, 16, src, 0, 128);
+    assert_eq!(method::<Status>(list, 0x48)(list), S_OK);
+    method::<Execute>(queue, 0x50)(queue, 1, &raw const list);
+    assert_eq!(method::<Signal>(queue, 0x80)(queue, fence, 1), S_OK);
+    wait_fence(fence, 1);
+    let copied = title_bytes(d.address(), 256);
+    assert!(copied[..16].iter().all(|&b| b == 0), "before the copy");
+    assert!(copied[16..144].iter().all(|&b| b == 0x5A), "no copy back");
+    assert!(copied[144..].iter().all(|&b| b == 0), "after the copy");
+    drop(home);
+    for object in [list, allocator, queue, fence, src, dst] {
+        release(object, 1);
+    }
     gpu.retire();
-    assert_eq!(gpu.resources().counts().1, kept, "no list reads it");
-    drop((host, again, owner));
+    assert_eq!(gpu.sections().counts(), before, "the heaps are let go");
+    drop(owner);
     release(device, 1);
 }
 
-use std::sync::Arc;
+use crate::xbox::testing::Status;

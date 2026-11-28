@@ -11,23 +11,41 @@
 //! slot holds what, eviction and release are the [`SlotBook`]'s; this
 //! module adds the D3D12 heap and the making of host descriptors.
 //!
-//! A view's memory is a host resource someone else owns (title buffers
-//! and textures), so making a view is the caller's [`ViewMaker`], which
-//! resolves the console view's address. A sampler needs nothing else and
-//! is made here.
+//! **Slot tables.** Each title heap's entries (title index to host slot)
+//! can live in a buffer shaders read (`next/docs/shader-abi.md`, the view
+//! and sampler slot tables): [`table_memory`] makes one, and the book
+//! writes the buffer itself as slots come and go. A removed title heap's
+//! buffer is kept until the GPU is past its last use
+//! ([`DescriptorCache::collect_tables`]).
+//!
+//! **Fixed slots.** Past the cache's slots the heap has a few of its own
+//! that are never evicted ([`DescriptorCache::claim_fixed`]), for views
+//! the binding keeps for as long as it likes (the page table's views of
+//! title memory).
+//!
+//! **No D3D12 under a lock.** Callers keep the cache behind a lock, so
+//! making a descriptor is split in two: [`DescriptorCache::begin_view`]
+//! finds the slot or claims one, the caller writes the descriptor with
+//! the lock released, and [`DescriptorCache::finish`] records it.
+//! A claimed slot is on no list, so nothing else touches it in between.
+//! [`DescriptorCache::reference_view`] does all three, for callers that
+//! hold no lock.
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE,
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-    D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12DescriptorHeap, ID3D12Device,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_SAMPLER_DESC, ID3D12DescriptorHeap, ID3D12Device,
 };
 
+use crate::binding::mapped::MappedBuffer;
 use crate::descriptor::decode::{
     ConsoleView, SamplerWords, ViewWords, decode_sampler, decode_view,
 };
 use crate::descriptor::host::sampler_desc;
-use crate::descriptor::slots::{HostSlot, Lookup, ResourceId, SlotBook, SlotCounts, TitleHeapId};
+use crate::descriptor::slots::{
+    HostSlot, Lookup, MAX_TITLE_HEAPS, ResourceId, SlotBook, SlotCounts, TableMemory, TitleHeapId,
+};
 use crate::device::HostDevice;
 use crate::error::{GpuError, Result};
 
@@ -38,6 +56,9 @@ pub const MAX_HOST_VIEW_SLOTS: u32 = 262_144;
 /// The most sampler slots: D3D12's limit for a shader-visible sampler
 /// heap.
 pub const MAX_HOST_SAMPLER_SLOTS: u32 = 2_048;
+
+/// The most fixed slots a cache has.
+pub const MAX_FIXED_SLOTS: u32 = 16_384;
 
 /// Makes the host descriptor for a console view.
 pub trait ViewMaker {
@@ -65,6 +86,65 @@ pub enum CacheKind {
     Samplers,
 }
 
+/// What [`DescriptorCache::begin_view`] found.
+#[derive(Clone, Copy, Debug)]
+pub enum ViewRef {
+    /// A live slot holds the view.
+    Hit(HostSlot),
+    /// Nothing does: write the descriptor for `view` at `dest`, then
+    /// [`DescriptorCache::finish`] (or [`DescriptorCache::abandon`]) the
+    /// claim.
+    Make {
+        /// The claimed slot and what it is for.
+        claim: Claim,
+        /// The decoded view.
+        view: ConsoleView,
+        /// Where its descriptor goes.
+        dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    },
+}
+
+/// What [`DescriptorCache::begin_sampler`] found.
+#[derive(Clone, Copy, Debug)]
+pub enum SamplerRef {
+    /// A live slot holds the sampler.
+    Hit(HostSlot),
+    /// Nothing does: write `sampler` at `at` ([`write_sampler`]), then
+    /// [`DescriptorCache::finish`] the claim.
+    Make {
+        /// The claimed slot and what it is for.
+        claim: Claim,
+        /// The host sampler.
+        sampler: D3D12_SAMPLER_DESC,
+        /// Where it goes.
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    },
+}
+
+/// A slot claimed for one title descriptor, to be finished or abandoned.
+#[derive(Clone, Copy, Debug)]
+pub struct Claim {
+    slot: HostSlot,
+    heap: TitleHeapId,
+    index: u32,
+    key: ViewWords,
+}
+
+impl Claim {
+    /// The claimed slot.
+    #[must_use]
+    pub fn slot(&self) -> HostSlot {
+        self.slot
+    }
+}
+
+/// A removed title heap's slot table, kept until the GPU passes `epoch`.
+#[derive(Debug)]
+struct Dying {
+    epoch: u64,
+    memory: Box<dyn TableMemory>,
+}
+
 /// A host shader-visible heap caching title descriptors of one kind.
 #[derive(Debug)]
 pub struct DescriptorCache {
@@ -75,36 +155,87 @@ pub struct DescriptorCache {
     increment: u32,
     kind: CacheKind,
     book: SlotBook,
+    capacity: u32,
+    /// Fixed slots not handed out, as indices past `capacity`.
+    fixed_free: Vec<u32>,
+    fixed: u32,
+    /// Each title heap's slot table address on the GPU (0: none).
+    table_addresses: [u64; MAX_TITLE_HEAPS],
+    dying: Vec<Dying>,
+}
+
+/// A slot table for a title heap of `count` descriptors in a buffer
+/// shaders read, every entry "none".
+///
+/// # Errors
+/// What [`MappedBuffer::new`] fails with.
+pub fn table_memory(device: &ID3D12Device, count: u32) -> Result<Box<dyn TableMemory>> {
+    let words = usize::try_from(count.max(1)).unwrap_or(usize::MAX);
+    Ok(Box::new(MappedBuffer::new(device, words, u32::MAX)?))
+}
+
+impl TableMemory for MappedBuffer {
+    fn len(&self) -> usize {
+        self.words()
+    }
+
+    fn get(&self, at: usize) -> u32 {
+        MappedBuffer::get(self, at).unwrap_or(u32::MAX)
+    }
+
+    fn set(&mut self, at: usize, slot: u32) {
+        MappedBuffer::set(self, at, slot);
+    }
+
+    fn gpu_address(&self) -> u64 {
+        MappedBuffer::gpu_address(self)
+    }
 }
 
 impl DescriptorCache {
     /// A cache of `capacity` slots of `kind`, tracking resources below
-    /// `max_resources`.
+    /// `max_resources`, with no fixed slots.
     ///
     /// # Errors
-    /// [`GpuError::OutOfRange`] for a capacity of 0 or above the kind's
-    /// ceiling (or the device's view cap); [`GpuError::Call`] when D3D12
-    /// refuses the heap.
+    /// As [`DescriptorCache::with_fixed`].
     pub fn new(
         device: &HostDevice,
         kind: CacheKind,
         capacity: u32,
         max_resources: u32,
     ) -> Result<Self> {
+        Self::with_fixed(device, kind, capacity, max_resources, 0)
+    }
+
+    /// A cache of `capacity` slots of `kind`, tracking resources below
+    /// `max_resources`, and `fixed` slots past them.
+    ///
+    /// # Errors
+    /// [`GpuError::OutOfRange`] for a capacity of 0 or above the kind's
+    /// ceiling (or the device's view cap), or more than
+    /// [`MAX_FIXED_SLOTS`]; [`GpuError::Call`] when D3D12 refuses the heap.
+    pub fn with_fixed(
+        device: &HostDevice,
+        kind: CacheKind,
+        capacity: u32,
+        max_resources: u32,
+        fixed: u32,
+    ) -> Result<Self> {
         let ceiling = match kind {
             CacheKind::Views => MAX_HOST_VIEW_SLOTS.min(device.caps().max_view_descriptors),
             CacheKind::Samplers => MAX_HOST_SAMPLER_SLOTS,
         };
-        if capacity == 0 || capacity > ceiling {
+        let total = capacity.saturating_add(fixed);
+        if capacity == 0 || total > ceiling || fixed > MAX_FIXED_SLOTS {
             return Err(GpuError::OutOfRange {
                 what: "host descriptor slots",
-                value: u64::from(capacity),
+                value: u64::from(total),
                 bound: u64::from(ceiling) + 1,
             });
         }
         let book = SlotBook::new(capacity, max_resources)?;
         let heap_type = heap_type(kind);
-        let heap = create_heap(device.device(), heap_type, capacity)?;
+        let heap = create_heap(device.device(), heap_type, total)?;
         // SAFETY: reads the start handles of a live heap.
         let cpu_start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
         // SAFETY: as above; the heap is shader-visible, so it has one.
@@ -119,6 +250,11 @@ impl DescriptorCache {
             increment,
             kind,
             book,
+            capacity,
+            fixed_free: (capacity..total).rev().collect(),
+            fixed,
+            table_addresses: [0; MAX_TITLE_HEAPS],
+            dying: Vec::with_capacity(MAX_TITLE_HEAPS),
         })
     }
 
@@ -152,7 +288,21 @@ impl DescriptorCache {
         self.book.counts()
     }
 
-    /// Registers a title heap of `count` descriptors.
+    /// The resource the live slot `slot` views, if any.
+    #[must_use]
+    pub fn slot_resource(&self, slot: HostSlot) -> Option<ResourceId> {
+        self.book.resource_of(slot)
+    }
+
+    /// Fixed slots handed out, and how many there are.
+    #[must_use]
+    pub fn fixed_counts(&self) -> (u32, u32) {
+        let free = u32::try_from(self.fixed_free.len()).unwrap_or(0);
+        (self.fixed - free, self.fixed)
+    }
+
+    /// Registers a title heap of `count` descriptors, its slot table in
+    /// memory of the cache's own (no shader reads it).
     ///
     /// # Errors
     /// [`GpuError::OutOfRange`] past the title heap size ceiling;
@@ -161,19 +311,80 @@ impl DescriptorCache {
         self.book.add_title_heap(count)
     }
 
-    /// Forgets a title heap; its slots are freed once the GPU is past
-    /// them.
+    /// Registers a title heap whose slot table is `memory` (made with
+    /// [`table_memory`], with no lock held).
+    ///
+    /// # Errors
+    /// As [`DescriptorCache::add_title_heap`].
+    pub fn add_title_heap_in(&mut self, memory: Box<dyn TableMemory>) -> Result<TitleHeapId> {
+        let address = memory.gpu_address();
+        let heap = self.book.add_title_heap_in(memory)?;
+        self.table_addresses[heap.index()] = address;
+        Ok(heap)
+    }
+
+    /// Forgets a title heap; its slots are freed, and its slot table let
+    /// go of, once the GPU is past `epoch`.
     ///
     /// # Errors
     /// [`GpuError::OutOfRange`] for a heap that is not registered.
-    pub fn remove_title_heap(&mut self, heap: TitleHeapId) -> Result<()> {
-        self.book.remove_title_heap(heap)
+    pub fn remove_title_heap(&mut self, heap: TitleHeapId, epoch: u64) -> Result<()> {
+        let memory = self.book.remove_title_heap(heap)?;
+        self.table_addresses[heap.index()] = 0;
+        if self.dying.len() < self.dying.capacity() {
+            self.dying.push(Dying { epoch, memory });
+        } else {
+            tracing::warn!("too many slot tables wait for the GPU; one is let go early");
+        }
+        Ok(())
     }
 
-    /// The host slot of each descriptor of `heap` (`u32::MAX`: none).
+    /// Moves the slot tables of removed heaps that the GPU is past
+    /// `completed` into `out`, for the caller to drop with no lock held;
+    /// how many.
+    pub fn collect_tables(
+        &mut self,
+        completed: u64,
+        out: &mut [Option<Box<dyn TableMemory>>],
+    ) -> usize {
+        let mut count = 0;
+        let mut at = 0;
+        while at < self.dying.len() && count < out.len() {
+            if self.dying[at].epoch <= completed {
+                out[count] = Some(self.dying.swap_remove(at).memory);
+                count += 1;
+            } else {
+                at += 1;
+            }
+        }
+        count
+    }
+
+    /// The GPU address of `heap`'s slot table, if shaders can read it.
     #[must_use]
-    pub fn title_table(&self, heap: TitleHeapId) -> Option<&[u32]> {
-        self.book.title_table(heap)
+    pub fn table_address(&self, heap: TitleHeapId) -> Option<u64> {
+        let address = *self.table_addresses.get(heap.index())?;
+        (address != 0).then_some(address)
+    }
+
+    /// The host slot of descriptor `index` of `heap` (`u32::MAX`: none).
+    #[must_use]
+    pub fn title_entry(&self, heap: TitleHeapId, index: u32) -> Option<u32> {
+        self.book.title_entry(heap, index)
+    }
+
+    /// A fixed slot, never evicted, until [`DescriptorCache::free_fixed`];
+    /// `None` when every one is handed out.
+    pub fn claim_fixed(&mut self) -> Option<HostSlot> {
+        self.fixed_free.pop().map(HostSlot::from_index)
+    }
+
+    /// Gives back a fixed slot the GPU no longer reads.
+    pub fn free_fixed(&mut self, slot: HostSlot) {
+        debug_assert!(slot.index() >= self.capacity, "a fixed slot");
+        if slot.index() >= self.capacity && self.fixed_free.len() < self.fixed_free.capacity() {
+            self.fixed_free.push(slot.index());
+        }
     }
 
     /// The resource `resource` died: the slots that view it are named by
@@ -188,14 +399,79 @@ impl DescriptorCache {
         self.book.set_completed(completed);
     }
 
-    /// The host slot for view descriptor `index` of `heap`, whose words
-    /// are `words`, used by the submission with fence value `use_at`.
+    /// Finds the host slot for view descriptor `index` of `heap`, whose
+    /// words are `words`, used by the submission `use_at`; or claims one
+    /// for the caller to fill.
     ///
     /// # Errors
     /// [`GpuError::Descriptor`] for words that are no view;
     /// [`GpuError::Full`] when every slot may still be read by the GPU;
-    /// [`GpuError::OutOfRange`] for an index outside the heap; what the
-    /// maker fails with.
+    /// [`GpuError::OutOfRange`] for an index outside the heap.
+    pub fn begin_view(
+        &mut self,
+        heap: TitleHeapId,
+        index: u32,
+        words: &ViewWords,
+        access: Access,
+        use_at: u64,
+    ) -> Result<ViewRef> {
+        debug_assert_eq!(self.kind, CacheKind::Views, "a view heap");
+        let key = view_key(words, access);
+        if let Lookup::Hit(slot) = self.book.lookup(heap, index, &key, use_at)? {
+            return Ok(ViewRef::Hit(slot));
+        }
+        let view = decode_view(words).inspect_err(|_| self.book.note_decode_error())?;
+        let slot = self.book.claim()?;
+        Ok(ViewRef::Make {
+            claim: Claim {
+                slot,
+                heap,
+                index,
+                key,
+            },
+            view,
+            dest: self.cpu_handle(slot),
+        })
+    }
+
+    /// Records a slot [`DescriptorCache::begin_view`] or
+    /// [`DescriptorCache::begin_sampler`] claimed, whose descriptor is now
+    /// written, viewing `resource`, used by the submission `use_at`.
+    ///
+    /// # Errors
+    /// [`GpuError::OutOfRange`] for an index outside the heap or a
+    /// resource past the book's limit (the slot is given back).
+    pub fn finish(
+        &mut self,
+        claim: &Claim,
+        resource: Option<ResourceId>,
+        use_at: u64,
+    ) -> Result<HostSlot> {
+        let committed = self.book.commit(
+            claim.slot,
+            claim.heap,
+            claim.index,
+            &claim.key,
+            resource,
+            use_at,
+        );
+        if committed.is_err() {
+            self.book.unclaim(claim.slot);
+        }
+        committed.map(|()| claim.slot)
+    }
+
+    /// Gives back a claimed slot whose descriptor was not written.
+    pub fn abandon(&mut self, claim: &Claim) {
+        self.book.unclaim(claim.slot);
+    }
+
+    /// The host slot for view descriptor `index` of `heap`, made with
+    /// `maker` if need be: [`DescriptorCache::begin_view`], the maker and
+    /// [`DescriptorCache::finish`] in one, for a caller holding no lock.
+    ///
+    /// # Errors
+    /// As [`DescriptorCache::begin_view`]; what the maker fails with.
     pub fn reference_view(
         &mut self,
         heap: TitleHeapId,
@@ -204,31 +480,58 @@ impl DescriptorCache {
         use_at: u64,
         maker: &mut impl ViewMaker,
     ) -> Result<HostSlot> {
-        debug_assert_eq!(self.kind, CacheKind::Views, "a view heap");
-        if let Lookup::Hit(slot) = self.book.lookup(heap, index, words, use_at)? {
-            return Ok(slot);
-        }
-        let view = decode_view(words).inspect_err(|_| self.book.note_decode_error())?;
-        let slot = self.book.claim()?;
-        match maker.make_view(&self.device, &view, self.cpu_handle(slot)) {
-            Ok(resource) => {
-                self.book
-                    .commit(slot, heap, index, words, resource, use_at)?;
-                Ok(slot)
-            }
-            Err(error) => {
-                self.book.unclaim(slot);
-                Err(error)
+        match self.begin_view(heap, index, words, Access::Read, use_at)? {
+            ViewRef::Hit(slot) => Ok(slot),
+            ViewRef::Make { claim, view, dest } => {
+                match maker.make_view(&self.device, &view, dest) {
+                    Ok(resource) => self.finish(&claim, resource, use_at),
+                    Err(error) => {
+                        self.abandon(&claim);
+                        Err(error)
+                    }
+                }
             }
         }
     }
 
-    /// The host slot for sampler descriptor `index` of `heap`, as
-    /// [`DescriptorCache::reference_view`] for views.
+    /// Finds the host slot for sampler descriptor `index` of `heap`, or
+    /// claims one for the caller to fill and [`DescriptorCache::finish`],
+    /// as [`DescriptorCache::begin_view`].
     ///
     /// # Errors
-    /// As [`DescriptorCache::reference_view`], except that every word
-    /// pattern is a sampler.
+    /// As [`DescriptorCache::begin_view`], except that every word pattern
+    /// is a sampler.
+    pub fn begin_sampler(
+        &mut self,
+        heap: TitleHeapId,
+        index: u32,
+        words: &SamplerWords,
+        use_at: u64,
+    ) -> Result<SamplerRef> {
+        debug_assert_eq!(self.kind, CacheKind::Samplers, "a sampler heap");
+        let key = sampler_key(words);
+        if let Lookup::Hit(slot) = self.book.lookup(heap, index, &key, use_at)? {
+            return Ok(SamplerRef::Hit(slot));
+        }
+        let sampler = sampler_desc(&decode_sampler(words));
+        let slot = self.book.claim()?;
+        Ok(SamplerRef::Make {
+            claim: Claim {
+                slot,
+                heap,
+                index,
+                key,
+            },
+            sampler,
+            at: self.cpu_handle(slot),
+        })
+    }
+
+    /// The host slot for sampler descriptor `index` of `heap`, made if
+    /// need be, for a caller holding no lock.
+    ///
+    /// # Errors
+    /// As [`DescriptorCache::begin_sampler`].
     pub fn reference_sampler(
         &mut self,
         heap: TitleHeapId,
@@ -236,23 +539,59 @@ impl DescriptorCache {
         words: &SamplerWords,
         use_at: u64,
     ) -> Result<HostSlot> {
-        debug_assert_eq!(self.kind, CacheKind::Samplers, "a sampler heap");
-        let key = [words[0], words[1], words[2], words[3], 0, 0, 0, 0];
-        if let Lookup::Hit(slot) = self.book.lookup(heap, index, &key, use_at)? {
-            return Ok(slot);
+        match self.begin_sampler(heap, index, words, use_at)? {
+            SamplerRef::Hit(slot) => Ok(slot),
+            SamplerRef::Make { claim, sampler, at } => {
+                write_sampler(&self.device, &sampler, at);
+                self.finish(&claim, None, use_at)
+            }
         }
-        let desc = sampler_desc(&decode_sampler(words));
-        let slot = self.book.claim()?;
-        // SAFETY: writes a sampler into a slot of our live sampler heap,
-        // which the GPU no longer reads (claimed slots are free or past
-        // their last use).
-        unsafe {
-            self.device
-                .CreateSampler(&raw const desc, self.cpu_handle(slot));
-        }
-        self.book.commit(slot, heap, index, &key, None, use_at)?;
-        Ok(slot)
     }
+
+    /// The device descriptors are written on.
+    #[must_use]
+    pub fn device(&self) -> &ID3D12Device {
+        &self.device
+    }
+}
+
+/// Writes `sampler` at `at`, a slot claimed from a sampler cache.
+pub fn write_sampler(
+    device: &ID3D12Device,
+    sampler: &D3D12_SAMPLER_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    // SAFETY: writes a sampler into a claimed slot of a live sampler heap,
+    // which the GPU no longer reads (claimed slots are free or past their
+    // last use).
+    unsafe { device.CreateSampler(&raw const *sampler, at) };
+}
+
+/// How a program uses a view: one host descriptor reads, another writes,
+/// for the same console words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// A shader resource view.
+    Read,
+    /// An unordered access view.
+    Write,
+}
+
+/// A view's words as the book keys them: a written view's key has the top
+/// bit of word 7 flipped (a bit buffer descriptors leave zero), so a slot
+/// made for reading is not taken for writing. A descriptor read and
+/// written by turns is remade each time.
+fn view_key(words: &ViewWords, access: Access) -> ViewWords {
+    let mut key = *words;
+    if access == Access::Write {
+        key[7] ^= 1 << 31;
+    }
+    key
+}
+
+/// A sampler's words as the book keys them.
+fn sampler_key(words: &SamplerWords) -> ViewWords {
+    [words[0], words[1], words[2], words[3], 0, 0, 0, 0]
 }
 
 /// D3D12's heap type for `kind`.

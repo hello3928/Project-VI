@@ -297,6 +297,7 @@ impl TlsSlot {
     }
 
     /// The calling thread's value.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the thunk tests only"))]
     pub(crate) fn get(&self) -> *mut c_void {
         // SAFETY: `index` is a slot this value owns.
         unsafe { TlsGetValue(self.index) }

@@ -9,21 +9,20 @@
 //!
 //! **What we do.** State the host takes as it is (topology, viewports,
 //! scissors, blend factor, stencil reference) goes straight to the host
-//! list. A draw or dispatch runs only when its pipeline has a host
-//! pipeline ([`crate::xbox::pipeline::request`]); otherwise it is skipped
-//! and counted, never waited for. A command that runs is recorded between
+//! list. Root arguments are kept per bind point
+//! ([`crate::xbox::list_root`]); inputs, targets and clears are
+//! [`crate::xbox::list_output`], indirect execution
+//! [`crate::xbox::indirect`]. A draw or dispatch runs only when its
+//! pipeline has a host pipeline ([`crate::xbox::pipeline::request`]) and
+//! its programs bind ([`crate::xbox::bind`]); otherwise it is skipped and
+//! counted, never waited for. A command that runs is recorded between
 //! breadcrumbs that carry its pipeline's shader hashes. Unordered access
-//! and aliasing barriers become host barriers on every resource; buffer
-//! transitions need none (host buffers stay in the common state and are
-//! promoted on use). A buffer copy copies between the buffers' host homes,
-//! and every buffer a list uses is copied in from title memory when the
-//! list is submitted ([`DrawState::touch`]).
-//!
-//! **Not done yet.** Binding the title's root arguments and descriptor
-//! tables to translated programs (it needs the translator's binding
-//! plan), texture transitions and host textures, render targets, clears,
-//! indirect execution and the rest of the console's methods: they log
-//! once, as every unwritten slot does.
+//! and aliasing barriers become host barriers on every resource; the
+//! title's transitions are not followed: buffers stay in the common state
+//! and are promoted on use, and textures are moved by the list's own
+//! state table (`crate::xbox::textures`). A buffer copy copies between the buffers' host
+//! homes; a buffer with a copied home is copied in from title memory when
+//! the list is submitted ([`DrawState::touch`]).
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -33,13 +32,19 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_UAV_BARRIER, D3D12_VIEWPORT, ID3D12GraphicsCommandList,
 };
 
+use crate::binding::StageSet;
+use crate::binding::ring::Cursor;
+use crate::binding::user_data::RootArgs;
 use crate::breadcrumbs::{CommandKind, ShaderHashes};
+use crate::buffer::BufferHome;
 use crate::submit::Recording;
+use crate::xbox::bind::{self, DrawValues};
 use crate::xbox::list::with_recording;
 use crate::xbox::object::{Held, This, guard};
 use crate::xbox::pipeline;
 use crate::xbox::resource;
 use crate::xbox::resources::ResourceKey;
+use crate::xbox::textures::TextureStates;
 
 /// The most distinct resources one list uses before more are not copied
 /// in (logged).
@@ -51,7 +56,19 @@ pub(crate) struct DrawState {
     /// The pipeline set, held while the list may use it.
     pipeline: Option<Held>,
     /// The descriptor heaps set (views, samplers).
-    heaps: [Option<Held>; 2],
+    pub(crate) heaps: [Option<Held>; 2],
+    /// The compute bind point's root arguments.
+    pub(crate) compute_args: Box<RootArgs>,
+    /// The graphics bind point's root arguments.
+    pub(crate) graphics_args: Box<RootArgs>,
+    /// Where the next draw's user data goes in the ring.
+    pub(crate) cursor: Cursor,
+    /// Whether the host heaps are set on this recording.
+    pub(crate) host_heaps_set: bool,
+    /// The states the list put textures in.
+    pub(crate) textures: TextureStates,
+    /// The root signature set on this recording.
+    pub(crate) bound_set: Option<StageSet>,
     /// The resources the list uses, each once.
     touched: Vec<ResourceKey>,
     /// Resources not recorded: `touched` was full.
@@ -63,6 +80,7 @@ impl DrawState {
     pub(crate) fn new() -> Self {
         Self {
             touched: Vec::with_capacity(MAX_TOUCHED),
+            textures: TextureStates::new(),
             ..Self::default()
         }
     }
@@ -71,8 +89,30 @@ impl DrawState {
     pub(crate) fn clear(&mut self) {
         self.pipeline = None;
         self.heaps = [None, None];
+        self.compute_args.clear();
+        self.graphics_args.clear();
+        self.cursor = Cursor::default();
+        self.host_heaps_set = false;
+        self.bound_set = None;
         self.touched.clear();
+        self.textures.clear();
         self.untouched = 0;
+    }
+
+    /// The host list has new state its next draw must set again: a new
+    /// recording.
+    pub(crate) fn new_recording(&mut self) {
+        self.cursor = Cursor::default();
+        self.host_heaps_set = false;
+        self.bound_set = None;
+    }
+    /// Notes that the list uses buffer `key`, whose home is `home`: a
+    /// copied home is copied in when the list is submitted; a section home
+    /// needs nothing.
+    pub(crate) fn touch_copied(&mut self, key: ResourceKey, home: &BufferHome) {
+        if !home.is_zero_copy() {
+            self.touch(key);
+        }
     }
 
     /// Notes that the list uses resource `key`.
@@ -179,29 +219,39 @@ extern "system" fn set_heaps(this: This, count: u32, heaps: *const This) {
 
 /// Runs a draw or dispatch of `kind` with `record` when the list's
 /// pipeline is ready; skips and counts it otherwise.
-fn run(this: This, kind: CommandKind, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+pub(crate) fn run(
+    this: This,
+    kind: CommandKind,
+    values: DrawValues,
+    record: impl FnOnce(&ID3D12GraphicsCommandList),
+) {
     guard((), || {
+        // SAFETY: called from list methods with the live list the title
+        // passes.
+        let gpu = unsafe { crate::xbox::list::body(this) }.device().gpu();
         let ran = with_recording(this, |recording, draw| {
             let pipeline = draw
                 .pipeline
                 .as_ref()
                 .map_or(core::ptr::null_mut(), Held::this);
             // SAFETY: the list holds the pipeline it set.
-            let ready = unsafe { pipeline::request(pipeline) };
-            let Ok((host, root, hashes)) = ready else {
+            let Ok(build) = (unsafe { pipeline::request(pipeline) }) else {
                 return false;
             };
             let compute = kind == CommandKind::Dispatch;
-            recording.command(kind, hashes, |list| {
+            let Some(host) = build
+                .host()
+                .filter(|_| compute == (build.stage_set() == StageSet::Compute))
+            else {
+                return false;
+            };
+            if let Err(why) = bind::bind(gpu, recording, draw, &build, values) {
+                gpu.note_unbound(&why);
+                return false;
+            }
+            recording.command(kind, build.hashes(), |list| {
                 // SAFETY: binds a live host pipeline on an open host list.
-                unsafe { list.SetPipelineState(&host) };
-                if compute {
-                    // SAFETY: binds its live root signature.
-                    unsafe { list.SetComputeRootSignature(&root) };
-                } else {
-                    // SAFETY: as above.
-                    unsafe { list.SetGraphicsRootSignature(&root) };
-                }
+                unsafe { list.SetPipelineState(host) };
                 record(list);
             });
             true
@@ -213,7 +263,7 @@ fn run(this: This, kind: CommandKind, record: impl FnOnce(&ID3D12GraphicsCommand
 }
 
 /// Counts a skipped draw or dispatch on the device of list `this`.
-fn skipped(this: This) {
+pub(crate) fn skipped(this: This) {
     // SAFETY: called from list methods with the live list the title passes.
     let list = unsafe { crate::xbox::list::body(this) };
     list.device().gpu().note_skipped(list_hashes(this));
@@ -240,7 +290,11 @@ extern "system" fn draw(
     first: u32,
     first_instance: u32,
 ) {
-    run(this, CommandKind::Draw, |list| {
+    let values = DrawValues {
+        vertex_base: first,
+        instance_base: first_instance,
+    };
+    run(this, CommandKind::Draw, values, |list| {
         // SAFETY: a draw on an open host list with a pipeline bound.
         unsafe { list.DrawInstanced(vertices, instances, first, first_instance) };
     });
@@ -255,7 +309,11 @@ extern "system" fn draw_indexed(
     base: i32,
     first_instance: u32,
 ) {
-    run(this, CommandKind::DrawIndexed, |list| {
+    let values = DrawValues {
+        vertex_base: base.cast_unsigned(),
+        instance_base: first_instance,
+    };
+    run(this, CommandKind::DrawIndexed, values, |list| {
         // SAFETY: a draw on an open host list with a pipeline bound.
         unsafe { list.DrawIndexedInstanced(indices, instances, first, base, first_instance) };
     });
@@ -263,7 +321,7 @@ extern "system" fn draw_indexed(
 
 /// `Dispatch(x, y, z)`.
 extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-    run(this, CommandKind::Dispatch, |list| {
+    run(this, CommandKind::Dispatch, DrawValues::default(), |list| {
         // SAFETY: a dispatch on an open host list with a pipeline bound.
         unsafe { list.Dispatch(x, y, z) };
     });
@@ -296,6 +354,18 @@ fn every_resource(kind: D3D12_RESOURCE_BARRIER_TYPE) -> D3D12_RESOURCE_BARRIER {
         },
         ..Default::default()
     }
+}
+
+/// The console's pipeline syncs at the top and bottom of the pipe
+/// `(flags, control, address, size)` (0x418, 0x420): they wait for
+/// earlier work and flush caches, which an unordered access barrier on
+/// every resource does on the host.
+extern "system" fn pipe_sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
+    state(this, |r| {
+        let host = [every_resource(D3D12_RESOURCE_BARRIER_TYPE_UAV)];
+        // SAFETY: a barrier on every resource, on an open host list.
+        unsafe { r.list().ResourceBarrier(&host) };
+    });
 }
 
 /// `ResourceBarrier(count, barriers)`: returns the console's barrier
@@ -346,21 +416,30 @@ extern "system" fn copy_buffer_region(
         // SAFETY: as above.
         let list = unsafe { crate::xbox::list::body(this) };
         let gpu = list.device().gpu();
-        let (Some(to_host), Some(from_host)) = (gpu.host_buffer(to), gpu.host_buffer(from)) else {
+        let (Some(to_host), Some(from_host)) = (gpu.buffer(to), gpu.buffer(from)) else {
             return;
         };
+        let fits = |home: &BufferHome, offset: u64| {
+            offset
+                .checked_add(bytes)
+                .is_some_and(|end| end <= home.bytes())
+        };
+        if !fits(&to_host, dst_offset) || !fits(&from_host, src_offset) {
+            tracing::debug!(bytes, "a buffer copy past its buffers was dropped");
+            return;
+        }
         with_recording(this, |recording, draw| {
-            draw.touch(to);
-            draw.touch(from);
+            draw.touch_copied(to, &to_host);
+            draw.touch_copied(from, &from_host);
             recording.command(CommandKind::Copy, ShaderHashes::default(), |l| {
-                // SAFETY: a copy between live host buffers; D3D12 checks the
-                // ranges.
+                // SAFETY: a copy between live host buffers, inside both
+                // title buffers (checked above).
                 unsafe {
                     l.CopyBufferRegion(
                         to_host.resource(),
-                        dst_offset,
+                        to_host.offset() + dst_offset,
                         from_host.resource(),
-                        src_offset,
+                        from_host.offset() + src_offset,
                         bytes,
                     );
                 }
@@ -368,10 +447,6 @@ extern "system" fn copy_buffer_region(
         });
     });
 }
-
-/// Root signatures are the translator's: the title's are kept by the
-/// pipeline objects, not bound.
-extern "system" fn set_root_signature(_this: This, _root: This) {}
 
 /// Fills `table` with the list methods of this module (newer layout).
 pub(crate) const fn fill(table: &mut [*const (); crate::xbox::object::TABLE_SLOTS]) {
@@ -387,7 +462,7 @@ pub(crate) const fn fill(table: &mut [*const (); crate::xbox::object::TABLE_SLOT
     table[25] = set_pipeline as *const (); // 0xc8
     table[26] = barrier as *const (); // 0xd0
     table[32] = set_heaps as *const (); // 0x100
-    table[33] = set_root_signature as *const (); // 0x108 compute
-    table[34] = set_root_signature as *const (); // 0x110 graphics
     table[80] = dispatch_x as *const (); // 0x280 (0x270 + 2 slots)
+    table[131] = pipe_sync as *const (); // 0x418 top of pipe (0x408 + 2)
+    table[132] = pipe_sync as *const (); // 0x420 bottom of pipe (0x410 + 2)
 }

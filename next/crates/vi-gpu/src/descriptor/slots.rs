@@ -54,11 +54,25 @@ impl HostSlot {
     pub const fn index(self) -> u32 {
         self.0
     }
+
+    /// The slot at heap index `index`.
+    pub(crate) const fn from_index(index: u32) -> Self {
+        Self(index)
+    }
 }
 
 /// A title descriptor heap registered with a book.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TitleHeapId(u32);
+
+impl TitleHeapId {
+    /// Its index in the book's title heap table (below
+    /// [`MAX_TITLE_HEAPS`]).
+    #[must_use]
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// A resource a host view reads, by its index in the resource owner's
 /// table (below the book's resource limit). The owner calls
@@ -153,6 +167,45 @@ pub(crate) enum Lookup {
     Miss,
 }
 
+/// Where a title heap's entries live (the host slot of each of its
+/// descriptors): memory of the book's own, or a buffer shaders read them
+/// from (`crate::descriptor::cache`).
+pub trait TableMemory: core::fmt::Debug + Send {
+    /// How many entries.
+    fn len(&self) -> usize;
+    /// Whether it has none.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Entry `at` (below `len`).
+    fn get(&self, at: usize) -> u32;
+    /// Sets entry `at` (below `len`).
+    fn set(&mut self, at: usize, slot: u32);
+    /// The GPU address shaders read the entries at, or 0 for memory no
+    /// shader reads.
+    fn gpu_address(&self) -> u64 {
+        0
+    }
+}
+
+/// Entries in memory of the book's own.
+#[derive(Debug)]
+struct OwnedTable(Vec<u32>);
+
+impl TableMemory for OwnedTable {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn get(&self, at: usize) -> u32 {
+        self.0[at]
+    }
+
+    fn set(&mut self, at: usize, slot: u32) {
+        self.0[at] = slot;
+    }
+}
+
 /// The bookkeeping of one host heap.
 #[derive(Debug)]
 pub(crate) struct SlotBook {
@@ -160,7 +213,7 @@ pub(crate) struct SlotBook {
     free: Vec<u32>,
     live: List,
     retiring: List,
-    titles: Vec<Option<Vec<u32>>>,
+    titles: Vec<Option<Box<dyn TableMemory>>>,
     resources: Vec<u32>,
     completed: u64,
     counts: SlotCounts,
@@ -201,14 +254,36 @@ impl SlotBook {
         self.counts
     }
 
+    /// The resource live slot `slot` views, if any.
+    pub(crate) fn resource_of(&self, slot: HostSlot) -> Option<ResourceId> {
+        let s = self.slots.get(to_usize(slot.0))?;
+        (s.state == State::Live && s.resource != NONE).then_some(ResourceId(s.resource))
+    }
+
     /// Counts a reference whose words were no descriptor.
     pub(crate) fn note_decode_error(&mut self) {
         self.counts.decode_errors += 1;
     }
 
-    /// Registers a title heap of `count` descriptors, none referenced.
+    /// Registers a title heap of `count` descriptors, none referenced, its
+    /// entries in memory of the book's own.
     pub(crate) fn add_title_heap(&mut self, count: u32) -> Result<TitleHeapId> {
         check_bound("title heap size", count, MAX_TITLE_HEAP_DESCRIPTORS + 1)?;
+        self.add_title_heap_in(Box::new(OwnedTable(vec![NONE; to_usize(count)])))
+    }
+
+    /// Registers a title heap whose entries live in `memory` (one per
+    /// descriptor, all [`u32::MAX`]: none referenced), such as a buffer
+    /// shaders read them from.
+    pub(crate) fn add_title_heap_in(
+        &mut self,
+        memory: Box<dyn TableMemory>,
+    ) -> Result<TitleHeapId> {
+        check_bound(
+            "title heap size",
+            to_u32(memory.len()),
+            MAX_TITLE_HEAP_DESCRIPTORS + 1,
+        )?;
         let at = self
             .titles
             .iter()
@@ -217,13 +292,15 @@ impl SlotBook {
                 what: "the title heap table",
                 ceiling: MAX_TITLE_HEAPS as u64,
             })?;
-        self.titles[at] = Some(vec![NONE; to_usize(count)]);
+        self.titles[at] = Some(memory);
         self.counts.title_heaps += 1;
         Ok(TitleHeapId(u32::try_from(at).unwrap_or(NONE)))
     }
 
-    /// Forgets a title heap: every slot it names retires.
-    pub(crate) fn remove_title_heap(&mut self, heap: TitleHeapId) -> Result<()> {
+    /// Forgets a title heap: every slot it names retires. Its entries'
+    /// memory is handed back, for the caller to keep while the GPU may
+    /// still read it.
+    pub(crate) fn remove_title_heap(&mut self, heap: TitleHeapId) -> Result<Box<dyn TableMemory>> {
         let table = self
             .titles
             .get_mut(to_usize(heap.0))
@@ -234,16 +311,20 @@ impl SlotBook {
                 bound: MAX_TITLE_HEAPS as u64,
             })?;
         self.counts.title_heaps -= 1;
-        for slot in table.into_iter().filter(|&s| s != NONE) {
-            self.retire(slot);
+        for at in 0..table.len() {
+            let slot = table.get(at);
+            if slot != NONE {
+                self.retire(slot);
+            }
         }
-        Ok(())
+        Ok(table)
     }
 
-    /// The host slot of each descriptor of `heap` (`u32::MAX`: none), as
-    /// shaders index through it.
-    pub(crate) fn title_table(&self, heap: TitleHeapId) -> Option<&[u32]> {
-        self.titles.get(to_usize(heap.0))?.as_deref()
+    /// The host slot of descriptor `index` of `heap` (`u32::MAX`: none), as
+    /// shaders find it; `None` for no such heap or index.
+    pub(crate) fn title_entry(&self, heap: TitleHeapId, index: u32) -> Option<u32> {
+        let table = self.titles.get(to_usize(heap.0))?.as_ref()?;
+        (to_usize(index) < table.len()).then(|| table.get(to_usize(index)))
     }
 
     /// Finds entry `index` of `heap` holding `words`, touching it for a
@@ -415,10 +496,10 @@ impl SlotBook {
         let s = self.slots[to_usize(slot)];
         debug_assert_eq!(s.state, State::Live);
         if let Some(Some(table)) = self.titles.get_mut(to_usize(s.title_heap))
-            && let Some(entry) = table.get_mut(to_usize(s.title_index))
-            && *entry == slot
+            && to_usize(s.title_index) < table.len()
+            && table.get(to_usize(s.title_index)) == slot
         {
-            *entry = NONE;
+            table.set(to_usize(s.title_index), NONE);
         }
         self.unlink_resource(slot);
         unlink(&mut self.slots, &mut self.live, slot);
@@ -474,26 +555,30 @@ impl SlotBook {
 
     /// The slot entry `index` of `heap` names (`NONE` for none).
     fn entry(&self, heap: TitleHeapId, index: u32) -> Result<u32> {
-        let table = self.title_table(heap).ok_or(GpuError::OutOfRange {
-            what: "title heap",
-            value: u64::from(heap.0),
-            bound: MAX_TITLE_HEAPS as u64,
-        })?;
-        table
-            .get(to_usize(index))
-            .copied()
+        let table = self
+            .titles
+            .get(to_usize(heap.0))
+            .and_then(Option::as_ref)
             .ok_or(GpuError::OutOfRange {
+                what: "title heap",
+                value: u64::from(heap.0),
+                bound: MAX_TITLE_HEAPS as u64,
+            })?;
+        if to_usize(index) >= table.len() {
+            return Err(GpuError::OutOfRange {
                 what: "title descriptor index",
                 value: u64::from(index),
                 bound: table.len() as u64,
-            })
+            });
+        }
+        Ok(table.get(to_usize(index)))
     }
 
     fn set_entry(&mut self, heap: TitleHeapId, index: u32, slot: u32) {
         if let Some(Some(table)) = self.titles.get_mut(to_usize(heap.0))
-            && let Some(entry) = table.get_mut(to_usize(index))
+            && to_usize(index) < table.len()
         {
-            *entry = slot;
+            table.set(to_usize(index), slot);
         }
     }
 
@@ -509,13 +594,13 @@ impl SlotBook {
             list_len(&self.slots, self.retiring),
             to_usize(self.counts.retiring)
         );
-        let named = self
+        let named: usize = self
             .titles
             .iter()
             .flatten()
-            .flatten()
-            .filter(|&&s| s != NONE);
-        assert_eq!(named.count(), to_usize(self.counts.live));
+            .map(|t| (0..t.len()).filter(|&i| t.get(i) != NONE).count())
+            .sum();
+        assert_eq!(named, to_usize(self.counts.live));
     }
 }
 

@@ -588,10 +588,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "tempfile",
+ "tracing",
  "vi-core",
  "vi-gpu",
  "vi-hle",
  "vi-image",
+ "windows-sys",
 ]
 
 [[package]]

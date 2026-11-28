@@ -1,21 +1,20 @@
-//! Host buffers that stand for title buffer memory on the GPU: the one
-//! seam between title memory and what host commands read.
+//! Where a title buffer lives on the host GPU: the one seam between title
+//! memory and what host commands read ([`BufferHome`]).
 //!
-//! The design is that the GPU reads the title's own memory, through
-//! section heaps (`docs/architecture.md`, "The central decision"). Those
-//! stay closed until their commit leak is understood, so for now a title
-//! buffer gets a [`HostBuffer`]: a buffer of the same size in a custom
-//! heap of system memory (write-back, L0, which shaders may read and
-//! write, the way they would a section), mapped once, into which
+//! A title buffer's home is the title's own memory: the mapping that holds
+//! it opened as a heap, at the buffer's offset ([`crate::section`]). The
+//! GPU reads and writes the bytes the CPU sees; nothing is copied.
+//!
+//! Where that cannot be (memory that is not one committed mapping), the
+//! buffer gets a [`HostBuffer`] instead: a buffer of the same size in a
+//! custom heap of system memory (write-back, L0, which shaders may read
+//! and write, the way they would a section), mapped once, into which
 //! [`HostBuffer::copy_in`] copies the title's bytes before a submission
-//! that reads them. Everything above this module names a buffer by its
-//! [`HostBuffer`] and calls `copy_in`; when section heaps open, `copy_in`
-//! becomes a no-op on a buffer placed in the title's section, and nothing
-//! else changes.
-//!
-//! What this does not do: copy GPU writes back to title memory. A title
-//! buffer a shader writes is seen by later GPU work, not by the CPU, until
-//! the zero-copy home replaces this one.
+//! that reads them. What this fallback does not do: copy GPU writes back
+//! to title memory; a shader's writes are seen by later GPU work, not by
+//! the CPU.
+
+use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
@@ -26,10 +25,92 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use crate::error::{GpuError, Result};
+use crate::section::SectionBuffer;
 
 /// The largest title buffer given a host copy (D3D12's buffer limit on
 /// every tier is higher; this bounds what one buffer can cost).
 pub const MAX_HOST_BUFFER_BYTES: u64 = 1 << 32;
+
+/// Where a title buffer lives on the host GPU.
+#[derive(Clone, Debug)]
+pub enum BufferHome {
+    /// In the title's memory, opened as a heap: `offset` is the buffer's
+    /// first byte in the section buffer.
+    Section {
+        /// The mapping holding the buffer.
+        buffer: Arc<SectionBuffer>,
+        /// Where the title buffer starts in it.
+        offset: u64,
+        /// The title buffer's size.
+        bytes: u64,
+    },
+    /// A copy, filled before each submission that uses it.
+    Copied(Arc<HostBuffer>),
+}
+
+impl BufferHome {
+    /// The host resource commands name.
+    #[must_use]
+    pub fn resource(&self) -> &ID3D12Resource {
+        match self {
+            Self::Section { buffer, .. } => buffer.resource(),
+            Self::Copied(host) => host.resource(),
+        }
+    }
+
+    /// The title buffer's first byte in [`BufferHome::resource`].
+    #[must_use]
+    pub fn offset(&self) -> u64 {
+        match self {
+            Self::Section { offset, .. } => *offset,
+            Self::Copied(_) => 0,
+        }
+    }
+
+    /// The title buffer's size.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        match self {
+            Self::Section { bytes, .. } => *bytes,
+            Self::Copied(host) => host.bytes(),
+        }
+    }
+
+    /// The host GPU address of byte `offset` of the title buffer.
+    #[must_use]
+    pub fn gpu_address(&self, offset: u64) -> u64 {
+        match self {
+            Self::Section {
+                buffer,
+                offset: start,
+                ..
+            } => buffer
+                .gpu_address(buffer.base() + start + offset)
+                .unwrap_or(0),
+            Self::Copied(host) => host.gpu_address(offset),
+        }
+    }
+
+    /// Whether the GPU reads the title's own bytes (no copy in).
+    #[must_use]
+    pub fn is_zero_copy(&self) -> bool {
+        matches!(self, Self::Section { .. })
+    }
+
+    /// Copies the title's bytes in, for a copied home; the bytes copied
+    /// (0 for a section home, which needs none).
+    ///
+    /// # Safety
+    /// As [`HostBuffer::copy_in`]: the title memory is still alive.
+    #[must_use]
+    pub unsafe fn copy_in(&self) -> u64 {
+        match self {
+            Self::Section { .. } => 0,
+            // SAFETY: promised by the caller.
+            Self::Copied(host) => unsafe { host.copy_in(0, host.bytes()) },
+        }
+    }
+}
 
 /// The host home of one title buffer.
 #[derive(Debug)]

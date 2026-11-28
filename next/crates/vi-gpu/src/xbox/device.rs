@@ -40,7 +40,9 @@ use crate::xbox::gpu::Gpu;
 use crate::xbox::object::{
     self, E_INVALIDARG, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table, This, guard,
 };
-use crate::xbox::{CONSOLE, descriptor_heap, fence, list, pipeline, queue, resource};
+use crate::xbox::{
+    CONSOLE, descriptor_heap, dxgi, fence, frame, indirect, list, pipeline, queue, resource,
+};
 
 /// What device creation returns when no host device can be made.
 const DXGI_ERROR_UNSUPPORTED: Hresult = i32::from_ne_bytes(0x887A_0004_u32.to_ne_bytes());
@@ -218,6 +220,14 @@ fn the_device() -> crate::Result<This> {
             return Ok(this);
         }
     }
+    // Host writes into title memory (file reads) mark the textures over
+    // them; a runner that installed its own observer keeps it.
+    if vi_hle::runtime()
+        .set_write_observer(crate::xbox::title_written)
+        .is_err()
+    {
+        tracing::debug!("a write observer is installed already; textures rely on hashes");
+    }
     let host = HostDevice::new(AdapterChoice::Hardware)?;
     let gpu = Gpu::new(&host)?;
     tracing::info!(adapter = host.adapter_name(), "D3D12.X device made");
@@ -272,11 +282,24 @@ extern "system" fn release(this: This) -> u32 {
     })
 }
 
-/// `IUnknown::QueryInterface`: the device at any level it answers.
+/// `IUnknown::QueryInterface`: the device at any level it answers, or a
+/// new DXGI device of it (`IDXGIDevice` and its versions).
 extern "system" fn query_interface(this: This, iid: *const GUID, out: *mut This) -> Hresult {
     guard(E_UNEXPECTED, || {
+        if object::is(iid, &dxgi::DEVICE_IIDS) && !is_device(iid) {
+            return dxgi::answer_device(this, out);
+        }
         object::answer(Kind::Device, iid, is_device(iid).then_some(this), out)
     })
+}
+
+/// The host state of the device at `this`, for the device's own methods.
+///
+/// # Safety
+/// `this` is the live device (the title calls its methods on it).
+pub(crate) unsafe fn gpu_of<'a>(this: This) -> &'a Gpu {
+    // SAFETY: promised by the caller.
+    &unsafe { Object::<DeviceBody>::get(this) }.body.gpu
 }
 
 /// `ID3D12Device::GetNodeCount`: one GPU.
@@ -373,6 +396,7 @@ static FUNCTIONS: Table = {
     f[29] = resource::create_placed as *const (); // 0xe8
     f[36] = fence::create as *const (); // 0x120
     f[37] = removed_reason as *const (); // 0x128
+    f[41] = indirect::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
     f[61] = descriptor_heap::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
@@ -380,6 +404,10 @@ static FUNCTIONS: Table = {
     // CreateCommittedResourceX: PC's description plus compression
     // options, which the host has no use for.
     f[76] = resource::create_committed as *const (); // 0x260
+    f[78] = frame::set_interval as *const (); // 0x270
+    f[79] = frame::schedule as *const (); // 0x278
+    f[80] = frame::wait as *const (); // 0x280
+    f[81] = frame::statistics as *const (); // 0x288
     f[86] = pipeline::create_stream as *const (); // 0x2b0
     f[127] = resource::create_committed3 as *const (); // 0x3f8
     f[133] = resource::create_at_address as *const (); // 0x428

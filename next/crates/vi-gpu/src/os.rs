@@ -1,10 +1,54 @@
 //! The Win32 calls this crate makes outside D3D12, one small function
-//! each: an event that a fence sets, and a bounded wait for it.
+//! each: an event that a fence sets, a bounded wait for it, and the
+//! extent of the mapping an address lies in.
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+};
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use crate::error::{GpuError, Result};
+
+/// The most regions one mapping is walked through.
+const MAX_REGIONS: usize = 64;
+
+/// What `VirtualQuery` says about the region at `at`, or `None`.
+fn query(at: usize) -> Option<MEMORY_BASIC_INFORMATION> {
+    // SAFETY: a plain-old-data structure of pointers and integers, for
+    // which all zeroes is a valid value.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+    let address: *const core::ffi::c_void = core::ptr::with_exposed_provenance(at);
+    // SAFETY: queries any address of this process into `info`, of the size
+    // given; an address outside the user range fails and returns 0.
+    let written = unsafe { VirtualQuery(address, &raw mut info, size_of_val(&info)) };
+    (written != 0).then_some(info)
+}
+
+/// The mapping (a view of a section, or one private allocation) that
+/// holds `at`: its first byte's address and its length, when all of it is
+/// committed; `None` otherwise.
+pub(crate) fn mapping_of(at: usize) -> Option<(usize, usize)> {
+    let first = query(at)?;
+    let base = first.AllocationBase.expose_provenance();
+    if base == 0 || !(first.Type == MEM_MAPPED || first.Type == MEM_PRIVATE) {
+        return None;
+    }
+    let mut len = 0usize;
+    for _ in 0..MAX_REGIONS {
+        let next = query(base.checked_add(len)?);
+        let Some(region) = next.filter(|r| r.AllocationBase.expose_provenance() == base) else {
+            // The mapping ends here.
+            return (len > 0 && at < base + len).then_some((base, len));
+        };
+        if region.State != MEM_COMMIT {
+            return None;
+        }
+        len = len.checked_add(region.RegionSize)?;
+    }
+    // More regions than are walked: not a mapping this crate opens.
+    None
+}
 
 /// `WaitForSingleObject`'s timeout result.
 const WAIT_TIMEOUT: u32 = 0x102;

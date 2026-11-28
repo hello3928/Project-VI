@@ -13,7 +13,11 @@ vi-formats.workspace = true
 vi-hle.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-windows-sys.workspace = true
+# Presenting needs the title's window, or one of ours.
+windows-sys = { workspace = true, features = [
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }
 windows.workspace = true
 
 [dev-dependencies]

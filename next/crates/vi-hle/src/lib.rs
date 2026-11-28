@@ -10,6 +10,8 @@
 //!
 //! * [`time`]: the performance counter, tick counts and the clock.
 //! * [`sync`]: events, semaphores, mutexes, waits, closing handles.
+//! * [`process`]: the title's images as the loader knows them, its main
+//!   thread, its command line and how it ends.
 //! * [`threads`]: title threads, their priority and affinity, and the
 //!   [`TitleThreads`] extension point through which `vi-image` sets up
 //!   each title thread's TLS.
@@ -32,12 +34,14 @@ mod boundary;
 mod com;
 pub mod error;
 pub mod files;
+pub mod gdk;
 pub mod handles;
 mod host;
 pub mod input;
 pub mod memory;
 pub mod net;
 pub mod objects;
+pub mod process;
 pub mod registry;
 pub mod runtime;
 pub mod storage;
@@ -52,11 +56,12 @@ pub use error::HleError;
 pub use files::drives::{Access, DriveError, DriveMap};
 pub use handles::{HandleError, HandleTable, MAX_TITLE_HANDLES, TitleHandle};
 pub use host::HostPolicy;
+pub use process::{CommandLine, TitleImages, end_title};
 pub use registry::{
     Class, Export, Group, Resolution, Status, Symbol, TABLE, resolve, resolve_with,
 };
 pub use runtime::{AlreadyInstalled, Runtime, Stats, WriteObserver, runtime};
-pub use threads::{AttachImages, CoreMap, TitleThreads};
+pub use threads::{AttachImages, CoreMap, LiveThreads, MAX_TITLE_THREADS, TitleThreads};
 
 /// Mounts the title's virtual drives ([`DriveMap::for_title`]) in the
 /// process's runtime.
