@@ -91,10 +91,12 @@ pub(crate) enum Kind {
     Dxgi = 10,
     /// A command signature.
     CommandSignature = 11,
+    /// A query heap.
+    QueryHeap = 12,
 }
 
 /// How many kinds there are.
-pub(crate) const KINDS: usize = 12;
+pub(crate) const KINDS: usize = 13;
 
 const KIND_NAMES: [&str; KINDS] = [
     "device",
@@ -109,6 +111,7 @@ const KIND_NAMES: [&str; KINDS] = [
     "pipeline",
     "DXGI object",
     "command signature",
+    "query heap",
 ];
 
 /// The header the title's code reads.

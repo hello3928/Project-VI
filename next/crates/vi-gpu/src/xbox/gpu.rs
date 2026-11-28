@@ -31,6 +31,7 @@ use crate::submit::{CommandPool, MAX_COMMAND_LISTS, PoolCounts, Recording};
 use crate::texture::HostTexture;
 use crate::xbox::fence_watch::FenceWatch;
 use crate::xbox::frame::FrameClock;
+use crate::xbox::page_pool::PagePools;
 use crate::xbox::page_views::PageViews;
 use crate::xbox::pipeline::Shaders;
 use crate::xbox::pipeline_build::Builder;
@@ -94,6 +95,7 @@ pub(crate) struct Gpu {
     pages: PageViews,
     frames: FrameClock,
     targets: TargetHeaps,
+    page_pools: Mutex<PagePools>,
     /// Frames presented.
     presents: AtomicU64,
     /// Title texture bytes still to hash this frame.
@@ -152,6 +154,7 @@ impl Gpu {
             pages: PageViews::new(host.device())?,
             frames: FrameClock::default(),
             targets: TargetHeaps::new(host.device())?,
+            page_pools: Mutex::new(PagePools::default()),
             presents: AtomicU64::new(0),
             hash_budget: AtomicU64::new(HASH_BUDGET),
             kept: Mutex::new(VecDeque::with_capacity(MAX_KEPT)),
@@ -203,6 +206,13 @@ impl Gpu {
     /// The page table.
     pub(crate) fn page_table(&self) -> &PageTable {
         self.pages.table()
+    }
+
+    /// The registered page pools, locked; nothing else is done under it.
+    pub(crate) fn page_pools(&self) -> MutexGuard<'_, PagePools> {
+        self.page_pools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The rings of host target views.

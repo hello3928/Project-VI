@@ -6,6 +6,7 @@
 //!   and the device object, which owns the host device.
 //! - `fence`: fences; `fence_watch`: the thread that sets title events
 //!   for them.
+//! - `query`: query heaps.
 //! - `queue`: command queues and submission; `list`: command allocators
 //!   and lists; `list_commands`: what lists record; `bind`: what a draw
 //!   binds for its programs (`crate::binding`).
@@ -14,7 +15,7 @@
 //!   words; `view_maker`: host views of them.
 //! - `resource`: heaps and resources over title memory; `layout`: what a
 //!   resource takes; `resources`: the device's table of them;
-//!   `page_views`: the page table's views of title memory; `formats`: the
+//!   `page_pool`: the pages tiled resources map onto; `page_views`: the page table's views of title memory; `formats`: the
 //!   console's format numbers on the host.
 //! - `root_serialize`: `D3D12SerializeVersionedRootSignature`.
 //! - `pipeline`: root signatures and pipeline states; `pipeline_state`:
@@ -52,11 +53,13 @@ pub(crate) mod list_commands;
 pub(crate) mod list_output;
 pub(crate) mod list_root;
 pub(crate) mod object;
+pub(crate) mod page_pool;
 pub(crate) mod page_views;
 pub(crate) mod pipeline;
 pub(crate) mod pipeline_build;
 pub(crate) mod pipeline_state;
 pub(crate) mod present;
+pub(crate) mod query;
 pub(crate) mod queue;
 pub(crate) mod resource;
 pub(crate) mod resources;
