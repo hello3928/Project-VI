@@ -523,25 +523,13 @@ fn mesh_clip_and_cull_distances_follow_the_clip_control_register() {
     );
 }
 
-#[test]
-fn fixed_samplers_past_the_host_constants_come_from_the_sampler_table() {
-    // A texture from the table at user data 0, sampled at (v0, v1) with
-    // six samplers the code fixes (s[16:19] = k, 0, 0, 0).
-    let mut a = Asm::new();
-    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
-        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20));
-    for k in 0..6 {
-        a.w(asm::sop1(op::S_MOV_B32, 16, int(k + 1)))
-            .w(asm::sop1(op::S_MOV_B32, 17, int(0)))
-            .w(asm::sop1(op::S_MOV_B32, 18, int(0)))
-            .w(asm::sop1(op::S_MOV_B32, 19, int(0)))
-            .i(&asm::mimg(op::IMAGE_SAMPLE, 4, 0, 8, 16));
-    }
-    a.i(&asm::exp_mrt0(4)).end();
+/// Translates the pixel program `code` (barycentrics in v0-v1, a view
+/// table at user data 0, a float render target 0).
+fn table_pixel(code: Vec<u32>) -> Translation {
     let p = NativeProgram {
         stage: HwStage::Ps,
         wave: WaveSize::Wave32,
-        code: a.words(),
+        code,
         vgprs: 8,
         sgprs: None,
         lds_bytes: None,
@@ -566,7 +554,43 @@ fn fixed_samplers_past_the_host_constants_come_from_the_sampler_table() {
         outputs: &outputs,
         ..Signatures::default()
     };
-    let t = translate(&p, sigs, &Options::default()).expect("translates");
+    translate(&p, sigs, &Options::default()).expect("translates")
+}
+
+#[test]
+fn a_gather_writes_four_texels_whatever_channel_it_picks() {
+    // image_gather4_lz v[4:7], v[0:1], s[8:15], s[16:19] dmask:0x2 (green)
+    // with a fixed sampler; exp mrt0 v4-v7.
+    let mut gather = asm::mimg(0x47, 4, 0, 8, 16);
+    gather[0] = gather[0] & !(0xF << 8) | 0x2 << 8;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20));
+    for s in 16..20 {
+        a.w(asm::sop1(op::S_MOV_B32, s, int(0)));
+    }
+    a.i(&gather).i(&asm::exp_mrt0(4)).end();
+    let t = table_pixel(a.words());
+    assert!(t.source.contains("GatherGreen"), "{}", t.source);
+    compile(&t);
+}
+
+#[test]
+fn fixed_samplers_past_the_host_constants_come_from_the_sampler_table() {
+    // A texture from the table at user data 0, sampled at (v0, v1) with
+    // six samplers the code fixes (s[16:19] = k, 0, 0, 0).
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20));
+    for k in 0..6 {
+        a.w(asm::sop1(op::S_MOV_B32, 16, int(k + 1)))
+            .w(asm::sop1(op::S_MOV_B32, 17, int(0)))
+            .w(asm::sop1(op::S_MOV_B32, 18, int(0)))
+            .w(asm::sop1(op::S_MOV_B32, 19, int(0)))
+            .i(&asm::mimg(op::IMAGE_SAMPLE, 4, 0, 8, 16));
+    }
+    a.i(&asm::exp_mrt0(4)).end();
+    let t = table_pixel(a.words());
     let in_constants = t
         .interface
         .host_constants

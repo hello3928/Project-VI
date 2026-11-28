@@ -380,13 +380,28 @@ fn sample(
     out.pure.push(format!(
         "[branch] if (ts != 0xFFFFFFFFu && ss != 0xFFFFFFFFu) {{ {ty}<float4> T = ResourceDescriptorHeap[NonUniformResourceIndex(ts)]; {sampler_ty} S = SamplerDescriptorHeap[NonUniformResourceIndex(ss)]; {r} = T.{call}; }} }}"
     ));
-    write_channels(cx, op, i, &r, &mut out);
+    if kind == ImageKind::Gather {
+        write_gather(cx, op, i, &r, &mut out);
+    } else {
+        write_channels(cx, op, i, &r, &mut out);
+    }
     Ok(out)
 }
 
 /// Writes the channels of `dmask` from the `float4` `r` (or `uint4` bits).
 fn write_channels(cx: &Cx<'_>, op: &Op, i: &Image, r: &str, out: &mut OpOut) {
     let chans: Vec<usize> = (0..4).filter(|c| i.dmask >> c & 1 != 0).collect();
+    write_these(cx, op, i, r, &chans, out);
+}
+
+/// The four texels of a gather: its mask picks the channel gathered, and
+/// all four values are written.
+fn write_gather(cx: &Cx<'_>, op: &Op, i: &Image, r: &str, out: &mut OpOut) {
+    write_these(cx, op, i, r, &[0, 1, 2, 3], out);
+}
+
+/// Writes components `chans` of the `float4` `r` to the data VGPRs.
+fn write_these(cx: &Cx<'_>, op: &Op, i: &Image, r: &str, chans: &[usize], out: &mut OpOut) {
     let comp = ["x", "y", "z", "w"];
     if i.d16 {
         let dsts = data_dsts(cx, op, i, chans.len().div_ceil(2));
