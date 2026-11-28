@@ -32,6 +32,32 @@ pub(crate) struct Sections {
     views: Views,
 }
 
+/// What a view is made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Made {
+    /// A run of committed memory.
+    Committed,
+    /// One physical page.
+    Page,
+    /// A part of a committed view that stays while the view is cut.
+    Cut,
+}
+
+/// The views made so far, by what each was made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ViewsMade {
+    /// Runs of committed memory ([`crate::console::ConsoleMemory::commit`]).
+    pub committed: u64,
+    /// Physical pages, one each
+    /// ([`crate::console::ConsoleMemory::map_pages`]).
+    pub pages: u64,
+    /// Parts of committed views mapped again when the view is cut.
+    pub cut: u64,
+    /// Physical pages a mapping left as they were, because each showed
+    /// the same page already: no view made, none unmapped.
+    pub pages_kept: u64,
+}
+
 /// The views of console memory, counted against their ceiling.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Views {
@@ -43,6 +69,8 @@ pub(crate) struct Views {
     pub(crate) ceiling: usize,
     /// New views refused at the ceiling.
     pub(crate) refused: u64,
+    /// Views made so far, by what for.
+    pub(crate) made: ViewsMade,
 }
 
 impl Sections {
@@ -57,6 +85,7 @@ impl Sections {
                 peak: 0,
                 ceiling: view_ceiling,
                 refused: 0,
+                made: ViewsMade::default(),
             },
         }
     }
@@ -130,8 +159,8 @@ impl Sections {
         self.find(id).map(|i| &self.entries[i].section)
     }
 
-    /// Counts a new view showing `len` bytes of `id`.
-    pub(crate) fn add_mapped(&mut self, id: SectionId, len: u64) {
+    /// Counts a new view showing `len` bytes of `id`, made for `made`.
+    pub(crate) fn add_mapped(&mut self, id: SectionId, len: u64, made: Made) {
         let found = self.find(id);
         debug_assert!(found.is_some(), "a view shows a section the table holds");
         if let Some(i) = found {
@@ -139,6 +168,17 @@ impl Sections {
         }
         self.views.now += 1;
         self.views.peak = self.views.peak.max(self.views.now);
+        let counted = &mut self.views.made;
+        match made {
+            Made::Committed => counted.committed += 1,
+            Made::Page => counted.pages += 1,
+            Made::Cut => counted.cut += 1,
+        }
+    }
+
+    /// Counts a physical page a mapping left as it was.
+    pub(crate) fn page_kept(&mut self) {
+        self.views.made.pages_kept += 1;
     }
 
     /// Counts a view unmapped, the moment it is.

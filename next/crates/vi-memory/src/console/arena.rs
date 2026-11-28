@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use crate::console::gaps::Gap;
-use crate::console::sections::Sections;
+use crate::console::sections::{Made, Sections};
 use crate::console::{MAX_RESERVATIONS, Reservation};
 use crate::error::{MemoryError, Result};
 use crate::section::Section;
@@ -126,8 +126,8 @@ impl Arena {
         Some(self.reservations.remove(index))
     }
 
-    /// Maps a new view of `len` bytes of `section` from `offset` at `at`
-    /// and counts it in `sections`.
+    /// Maps a new view of `len` bytes of `section` from `offset` at `at`,
+    /// made for `made`, and counts it in `sections`.
     ///
     /// # Errors
     /// [`MemoryError::ViewsFull`] at the view ceiling (counted there);
@@ -139,9 +139,10 @@ impl Arena {
         section: &Section,
         offset: u64,
         len: u64,
+        made: Made,
     ) -> Result<()> {
         sections.view_room(1)?;
-        self.map_again(sections, at, section, offset, len)
+        self.map_counted(sections, at, section, offset, len, made)
     }
 
     /// Maps and counts a view of memory that was shown there a moment ago
@@ -155,9 +156,22 @@ impl Arena {
         offset: u64,
         len: u64,
     ) -> Result<()> {
+        self.map_counted(sections, at, section, offset, len, Made::Cut)
+    }
+
+    /// Maps a view and counts it, made for `made`.
+    fn map_counted(
+        &mut self,
+        sections: &mut Sections,
+        at: TitleAddress,
+        section: &Section,
+        offset: u64,
+        len: u64,
+        made: Made,
+    ) -> Result<()> {
         self.space
             .map(at, section, SectionOffset::new(offset), len)?;
-        sections.add_mapped(section.id(), len);
+        sections.add_mapped(section.id(), len, made);
         Ok(())
     }
 

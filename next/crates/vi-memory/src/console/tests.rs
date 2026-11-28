@@ -122,6 +122,12 @@ fn unmapping_the_middle_of_a_view_keeps_its_ends() {
     let (last, offset) = memory.lookup(page(at, 3)).unwrap();
     assert_eq!((first, offset.get()), (last, 3 * PAGE_SIZE));
     assert_eq!((memory.stats().views, memory.stats().sections), (2, 1));
+    let made = ViewsMade {
+        committed: 1,
+        cut: 2,
+        ..ViewsMade::default()
+    };
+    assert_eq!(memory.stats().views_made, made, "both ends mapped again");
     memory.release(at).unwrap();
     assert_empty(&memory);
 }
@@ -140,6 +146,12 @@ fn physical_pages_are_one_view_each_and_change_alone() {
     memory.map_pages(page(at, 1), &numbers[3..]).unwrap();
     let stats = memory.stats();
     assert_eq!((stats.views, stats.peak_views), (3, 3), "no view cut");
+    let made = ViewsMade {
+        pages: 4,
+        pages_kept: 3,
+        ..ViewsMade::default()
+    };
+    assert_eq!(stats.views_made, made);
     write_physical(&resolve(&memory, &numbers[3..]), 0, &[9]).unwrap();
     assert_eq!(byte_at(&memory, page(at, 1)), 9, "the new page shows");
     memory.unmap(page(at, 1), PAGE_SIZE).unwrap();

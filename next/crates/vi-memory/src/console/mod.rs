@@ -37,7 +37,8 @@
 //! Every table has a ceiling ([`MAX_SECTIONS`], [`MAX_RESERVATIONS`],
 //! [`Limits::physical_pages`], [`Limits::views`]), is allocated once
 //! and refuses past it; [`ConsoleMemory::stats`] counts what each holds,
-//! the most views held at once, and the views refused.
+//! the most views held at once, the views refused, and the views made by
+//! what each was made for (committed runs, physical pages, cut parts).
 //!
 //! What this module does not do: open sections as GPU heaps. Opening one
 //! is [`ConsoleMemory::open_gpu_heap`], which nothing calls yet: on the
@@ -59,6 +60,7 @@ use std::sync::Arc;
 pub use gaps::{MAX_GAP_WAIT, RECENT_GAPS, fault_handler_registered, retried_faults};
 pub use page_io::{PhysicalPage, write_physical};
 pub use physical::PageNumber;
+pub use sections::ViewsMade;
 
 use crate::error::{MemoryError, Result};
 use crate::gpu::{GpuDevice, MAX_HEAP_BYTES, SectionHeap};
@@ -68,7 +70,7 @@ use crate::units::{PAGE_SIZE, SectionId, SectionOffset, TitleAddress, check_alig
 use arena::Arena;
 use gaps::GapHandler;
 use physical::PageSlots;
-use sections::Sections;
+use sections::{Made, Sections};
 
 /// The most sections console memory holds at once.
 pub const MAX_SECTIONS: usize = 4_096;
@@ -166,6 +168,8 @@ pub struct MemoryStats {
     pub view_ceiling: usize,
     /// New views refused at that ceiling so far.
     pub refused_views: u64,
+    /// Views made so far, by what each was made for.
+    pub views_made: ViewsMade,
     /// Reservations in both arenas.
     pub reservations: usize,
     /// Physical page numbers held by the title.
@@ -232,6 +236,7 @@ impl ConsoleMemory {
             peak_views: views.peak,
             view_ceiling: views.ceiling,
             refused_views: views.refused,
+            views_made: views.made,
             reservations,
             physical_pages: self.pages.used(),
             physical_page_ceiling: self.pages.capacity(),
@@ -695,7 +700,7 @@ fn commit_run(
         let piece = (len - done).min(MAX_PIECE_BYTES);
         let section = sections.insert(Section::new(piece, Backing::Committed)?)?;
         let start = TitleAddress::new(at.get() + done);
-        let mapped = arena.map(sections, start, &section, 0, piece);
+        let mapped = arena.map(sections, start, &section, 0, piece, Made::Committed);
         sections.drop_unused(section.id());
         mapped?;
         done += piece;
@@ -718,6 +723,7 @@ fn map_each(
         let address = TitleAddress::new(at.get() + k * PAGE_SIZE);
         let shown = arena.space().lookup(address);
         if shown == Some((id, SectionOffset::new(offset))) {
+            sections.page_kept();
             continue;
         }
         if shown.is_some() {
@@ -727,7 +733,7 @@ fn map_each(
             .get(id)
             .map(Arc::clone)
             .ok_or(MemoryError::UnknownPage { page: number.get() })?;
-        arena.map(sections, address, &section, offset, PAGE_SIZE)?;
+        arena.map(sections, address, &section, offset, PAGE_SIZE, Made::Page)?;
     }
     Ok(())
 }
