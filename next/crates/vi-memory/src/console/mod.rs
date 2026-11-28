@@ -19,7 +19,9 @@
 //!   be, `SPIKE.md`), so a large allocation is several sections. Mapping
 //!   them in a reservation ([`ConsoleMemory::map_pages`]) maps views, one
 //!   per run of consecutive pages of one section; the same page mapped at
-//!   two addresses is two views of one section: aliasing.
+//!   two addresses is two views of one section: aliasing. Pages are also
+//!   written by number, mapped or not ([`write_physical`], for
+//!   `DirectStorage`).
 //! - **Lifetimes.** A section lives while a page number of it is held or
 //!   a view shows it, and no longer; releasing a reservation unmaps every
 //!   view in it. Dropping [`ConsoleMemory`] releases everything.
@@ -36,6 +38,7 @@
 //! only, and takes `&mut self`: the caller serialises calls.
 
 mod arena;
+mod page_io;
 mod physical;
 mod sections;
 
@@ -44,6 +47,7 @@ mod tests;
 
 use std::sync::Arc;
 
+pub use page_io::{PhysicalPage, write_physical};
 pub use physical::PageNumber;
 
 use crate::error::{MemoryError, Result};
