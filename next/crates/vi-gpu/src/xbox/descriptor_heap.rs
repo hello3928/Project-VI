@@ -366,12 +366,26 @@ fn stride_table(
 }
 
 /// Registers a shader-visible heap of `count` descriptors with the
-/// device's cache of `kind`, its slot table in a buffer shaders read
-/// (made before the cache's lock is taken).
+/// device's cache of `kind`, its slot table in a buffer shaders read, and
+/// for views its written-view slot table too (made before the cache's
+/// lock is taken). A heap whose written table is not made works without
+/// one; programs that read that table skip their draws.
 fn register(device: &DeviceRef, kind: CacheKind, count: u32) -> Result<TitleHeapId, GpuError> {
     let gpu = device.gpu();
     let memory = table_memory(gpu.device(), count)?;
-    gpu.cache(kind).add_title_heap_in(memory)
+    let written = if kind == CacheKind::Views {
+        Some(table_memory(gpu.device(), count)?)
+    } else {
+        None
+    };
+    let mut cache = gpu.cache(kind);
+    let heap = cache.add_title_heap_in(memory)?;
+    if let Some(written) = written
+        && let Err(error) = cache.add_written_table(heap, written)
+    {
+        tracing::warn!(%error, "a view heap has no written-view slot table");
+    }
+    Ok(heap)
 }
 
 /// What the resource at `this` is, for a view; `None` for null.

@@ -71,11 +71,12 @@ pub(crate) fn fixed_sampler_words() -> [SamplerWords; 6] {
 const BIND_HLSL: &str = r"
 cbuffer UserData : register(b0) { uint4 u[8]; };
 StructuredBuffer<uint> ViewSlots : register(t0, space1);
+StructuredBuffer<uint> WrittenSlots : register(t5, space1);
 StructuredBuffer<uint2> Pages : register(t2, space1);
 cbuffer Host : register(b1, space1) { uint4 h[2]; };
 [numthreads(1, 1, 1)]
 void main() {
-    RWByteAddressBuffer view = ResourceDescriptorHeap[ViewSlots[u[0].x]];
+    RWByteAddressBuffer view = ResourceDescriptorHeap[WrittenSlots[u[0].x]];
     view.Store(0, u[0].y);
     uint64_t address = (uint64_t(u[0].w) << 32) | u[0].z;
     uint64_t base = (uint64_t(h[0].y) << 32) | h[0].x;
@@ -103,6 +104,7 @@ float4 main() : SV_Target {
 const FIXED_SAMPLER_HLSL: &str = r"
 cbuffer UserData : register(b0) { uint4 u[8]; };
 StructuredBuffer<uint> ViewSlots : register(t0, space1);
+StructuredBuffer<uint> WrittenSlots : register(t5, space1);
 StructuredBuffer<uint> FixedSamplers : register(t4, space1);
 static const float2 UV[6] = {
     float2(1.0 + 5.5 / 64.0, 3.5 / 32.0),
@@ -115,7 +117,7 @@ static const float2 UV[6] = {
 [numthreads(1, 1, 1)]
 void main() {
     Texture2D<float4> tex = ResourceDescriptorHeap[ViewSlots[u[0].x]];
-    RWByteAddressBuffer result = ResourceDescriptorHeap[ViewSlots[u[0].x + 1]];
+    RWByteAddressBuffer result = ResourceDescriptorHeap[WrittenSlots[u[0].x + 1]];
     [unroll] for (uint k = 0; k < 6; k++) {
         SamplerState s = SamplerDescriptorHeap[FixedSamplers[k]];
         uint4 c = uint4(round(tex.SampleLevel(s, UV[k], 0) * 255.0));
@@ -127,10 +129,11 @@ void main() {
 const TYPED_WRITE_HLSL: &str = r"
 cbuffer UserData : register(b0) { uint4 u[8]; };
 StructuredBuffer<uint> ViewSlots : register(t0, space1);
+StructuredBuffer<uint> WrittenSlots : register(t5, space1);
 [numthreads(4, 1, 1)]
 void main(uint i : SV_DispatchThreadID) {
-    RWBuffer<float4> src = ResourceDescriptorHeap[ViewSlots[u[0].x]];
-    RWBuffer<float4> dst = ResourceDescriptorHeap[ViewSlots[u[0].x + 2]];
+    RWBuffer<float4> src = ResourceDescriptorHeap[WrittenSlots[u[0].x]];
+    RWBuffer<float4> dst = ResourceDescriptorHeap[WrittenSlots[u[0].x + 2]];
     float4 v = src[i];
     dst[i] = float4(v.y, v.x, v.w * 0.5, 1.0);
 }
@@ -139,10 +142,11 @@ void main(uint i : SV_DispatchThreadID) {
 const TYPED_READ_HLSL: &str = r"
 cbuffer UserData : register(b0) { uint4 u[8]; };
 StructuredBuffer<uint> ViewSlots : register(t0, space1);
+StructuredBuffer<uint> WrittenSlots : register(t5, space1);
 [numthreads(4, 1, 1)]
 void main(uint i : SV_DispatchThreadID) {
     Buffer<float4> src = ResourceDescriptorHeap[ViewSlots[u[0].x]];
-    RWByteAddressBuffer result = ResourceDescriptorHeap[ViewSlots[u[0].x + 1]];
+    RWByteAddressBuffer result = ResourceDescriptorHeap[WrittenSlots[u[0].x + 1]];
     result.Store(i * 4, asuint(src[i].y));
 }
 ";
@@ -219,7 +223,8 @@ fn bind_interface() -> Interface {
         kind: ViewKind::Raw,
         writes: true,
     }];
-    interface.view_slots = true;
+    interface.view_slots = interface.views.iter().any(|v| !v.unordered());
+    interface.written_view_slots = interface.views.iter().any(ViewUse::unordered);
     interface.page_table = true;
     interface.host_constants = vec![
         (0, HostConstant::PageBaseLow),
@@ -249,7 +254,8 @@ fn table_interface(hash: u64, views: &[(ViewKind, u32, bool)]) -> Interface {
             writes,
         })
         .collect();
-    interface.view_slots = true;
+    interface.view_slots = interface.views.iter().any(|v| !v.unordered());
+    interface.written_view_slots = interface.views.iter().any(ViewUse::unordered);
     interface
 }
 

@@ -293,21 +293,19 @@ fn a_descriptor_read_by_one_program_and_written_by_another_keeps_both_views() {
         }
     };
     read_back(&mut runner);
+    let read = gpu.cache(CacheKind::Views).counts();
     runner.dispatch(heap, writer, start, 1);
     assert_eq!(title_bytes(address(buffers[2]), 1), [1], "written");
     let made = gpu.cache(CacheKind::Views).counts();
-    assert!(
-        made.twins >= 1,
-        "the source's read and written views are twins"
+    assert_eq!(
+        made.twins, read.twins,
+        "the source's written view is in the written-view slot table, its read view in the view slot table: no twins"
     );
     read_back(&mut runner);
+    runner.dispatch(heap, writer, start, 1);
     let after = gpu.cache(CacheKind::Views).counts();
     assert_eq!(after.misses, made.misses, "nothing made again");
-    assert_eq!(
-        after.swaps,
-        made.swaps + 1,
-        "the entry names the read view again"
-    );
+    assert_eq!(after.swaps, made.swaps, "no entry switches its view");
     assert_eq!(after.twins, made.twins);
     runner.release();
     for object in [reader, writer, heap].into_iter().chain(buffers) {

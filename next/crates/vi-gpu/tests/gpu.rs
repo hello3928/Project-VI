@@ -6,8 +6,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use vi_gpu::descriptor::{
-    BufferView, CacheKind, ConsoleView, DescriptorCache, Format, ResourceId, Sampler, Swizzle,
-    ViewMaker, Wrap, encode_sampler, encode_view,
+    Access, BufferView, CacheKind, ConsoleView, DescriptorCache, Format, ResourceId, Sampler,
+    Swizzle, ViewMaker, ViewRef, Wrap, encode_sampler, encode_view,
 };
 use vi_gpu::{AdapterChoice, CommandKind, CommandPool, GpuError, HostDevice, Queue, ShaderHashes};
 use windows::Win32::Graphics::Direct3D12::{
@@ -212,6 +212,71 @@ fn views_are_made_on_first_use_reused_evicted_and_released_to_zero() {
         "{counts:?}"
     );
     assert_eq!(counts.title_heaps, 0);
+}
+
+/// The host slot of view `index` of `heap` for `access`, made (as no
+/// resource) if need be.
+fn slot_for(
+    cache: &mut DescriptorCache,
+    heap: vi_gpu::descriptor::TitleHeapId,
+    (index, words): (u32, &[u32; 8]),
+    access: Access,
+    use_at: u64,
+) -> (u32, bool) {
+    match cache
+        .begin_view(heap, index, words, access, use_at)
+        .expect("a view of the heap")
+    {
+        ViewRef::Hit(slot) => (slot.index(), false),
+        ViewRef::Make { claim, .. } => {
+            let slot = cache.finish(&claim, None, use_at).expect("the claim");
+            (slot.index(), true)
+        }
+    }
+}
+
+#[test]
+fn a_descriptor_read_and_written_has_a_view_in_each_slot_table() {
+    let Some((device, _gpu)) = device() else {
+        return;
+    };
+    let mut cache = DescriptorCache::new(&device, CacheKind::Views, 8, 64).unwrap();
+    let heap = cache
+        .add_title_heap_in(vi_gpu::descriptor::table_memory(device.device(), 16).unwrap())
+        .unwrap();
+    let written = vi_gpu::descriptor::table_memory(device.device(), 16).unwrap();
+    cache.add_written_table(heap, written).unwrap();
+    assert!(
+        cache
+            .bind_written_table(heap, vi_gpu::submit::Lists::NONE)
+            .is_some()
+    );
+    let words = buffer_words(0x5000, 8);
+    let (read, made) = slot_for(&mut cache, heap, (3, &words), Access::Read, 1);
+    assert!(made);
+    let (write, made) = slot_for(&mut cache, heap, (3, &words), Access::Write, 1);
+    assert!(made && write != read);
+    assert_eq!(
+        cache.title_entry(heap, 3),
+        Some(read),
+        "the view slot table"
+    );
+    assert_eq!(cache.written_entry(heap, 3), Some(write), "the written one");
+    // Each access finds its own view again, and neither entry switches.
+    assert_eq!(
+        slot_for(&mut cache, heap, (3, &words), Access::Read, 2),
+        (read, false)
+    );
+    assert_eq!(
+        slot_for(&mut cache, heap, (3, &words), Access::Write, 2),
+        (write, false)
+    );
+    let counts = cache.counts();
+    assert_eq!((counts.twins, counts.swaps, counts.title_heaps), (0, 0, 1));
+    cache.remove_title_heap(heap, 2).unwrap();
+    cache.set_completed(2);
+    let counts = cache.counts();
+    assert_eq!((counts.live, counts.title_heaps, counts.free), (0, 0, 8));
 }
 
 #[test]

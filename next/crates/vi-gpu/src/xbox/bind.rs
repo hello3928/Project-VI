@@ -21,8 +21,10 @@
 //!    and instance, and in dwords 4-7 its own (the host slot of a sampler
 //!    its code fixes, the title address of a heap).
 //!
-//! Then the slot tables of the list's two heaps, the page table and the
-//! view-stride table, and each translated stage's fixed-sampler table
+//! Then the slot tables of the list's two heaps (the view heap's two: its
+//! shader resource views, and its unordered access views in the
+//! written-view slot table), the page table and the view-stride table,
+//! and each translated stage's fixed-sampler table
 //! (made the first time its program draws, kept by the program after:
 //! `crate::xbox::fixed_samplers`). A table the list has no heap for, or a
 //! stage that fixes no samplers there, is bound to the page table's buffer
@@ -360,10 +362,17 @@ fn bind_tables(
         heap.and_then(|h| gpu.cache(kind).bind_table(h.cached, lists))
     };
     let views = table(heaps.views.as_ref(), CacheKind::Views);
+    let written = heaps.views.as_ref().and_then(|h| {
+        gpu.cache(CacheKind::Views)
+            .bind_written_table(h.cached, lists)
+    });
     let samplers = table(heaps.samplers.as_ref(), CacheKind::Samplers);
     let strides = heaps.views.as_ref().and_then(TitleHeap::strides_address);
     if views.is_none() && build.interfaces().any(|i| i.view_slots) {
         return Err(Unbound::NoHeap("view"));
+    }
+    if written.is_none() && build.interfaces().any(|i| i.written_view_slots) {
+        return Err(Unbound::NoHeap("written-view"));
     }
     if samplers.is_none() && build.interfaces().any(|i| i.sampler_slots) {
         return Err(Unbound::NoHeap("sampler"));
@@ -377,6 +386,7 @@ fn bind_tables(
         (layout.sampler_slots, samplers.unwrap_or(page_table)),
         (layout.page_table, page_table),
         (layout.view_strides, strides.unwrap_or(page_table)),
+        (layout.written_view_slots, written.unwrap_or(page_table)),
     ];
     for (parameter, address) in bindings {
         set_root_srv(list, set, parameter, address);
