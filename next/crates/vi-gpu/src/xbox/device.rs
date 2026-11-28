@@ -41,7 +41,8 @@ use crate::xbox::object::{
     self, E_INVALIDARG, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table, This, guard,
 };
 use crate::xbox::{
-    CONSOLE, descriptor_heap, dxgi, fence, frame, indirect, list, pipeline, queue, resource,
+    CONSOLE, descriptor_heap, dxgi, fence, frame, indirect, list, page_pool, pipeline, query,
+    queue, resource,
 };
 
 /// What device creation returns when no host device can be made.
@@ -396,11 +397,16 @@ static FUNCTIONS: Table = {
     f[29] = resource::create_placed as *const (); // 0xe8
     f[36] = fence::create as *const (); // 0x120
     f[37] = removed_reason as *const (); // 0x128
+    f[39] = query::create as *const (); // 0x138
     f[41] = indirect::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
     f[61] = descriptor_heap::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
+    f[70] = descriptor_heap::create_placed_srv as *const (); // 0x230
+    f[71] = descriptor_heap::create_placed_uav as *const (); // 0x238
     f[73] = list::create_list_x as *const (); // 0x248
+    f[74] = page_pool::register as *const (); // 0x250
+    f[75] = page_pool::unregister as *const (); // 0x258
     // CreateCommittedResourceX: PC's description plus compression
     // options, which the host has no use for.
     f[76] = resource::create_committed as *const (); // 0x260
@@ -409,6 +415,7 @@ static FUNCTIONS: Table = {
     f[80] = frame::wait as *const (); // 0x280
     f[81] = frame::statistics as *const (); // 0x288
     f[86] = pipeline::create_stream as *const (); // 0x2b0
+    f[108] = resource::allocation_info2 as *const (); // 0x360
     f[127] = resource::create_committed3 as *const (); // 0x3f8
     f[133] = resource::create_at_address as *const (); // 0x428
     Table(f)

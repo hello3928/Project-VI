@@ -21,7 +21,9 @@
 //! * [`network`]: networking, initialised and offline;
 //! * [`package`]: the title's own installation, complete;
 //! * [`local_storage`]: persistent local storage, a drive of its own;
-//! * [`display`]: HDR, which is off.
+//! * [`display`]: HDR, which is off;
+//! * [`system`]: the console's identity, a retail sandbox, and the
+//!   title's id.
 //!
 //! What the title's manifest says about it is [`manifest`]'s. Any other
 //! (provider, interface) pair fails with
@@ -41,6 +43,7 @@ pub(crate) mod object;
 pub(crate) mod package;
 pub(crate) mod pool;
 pub(crate) mod queue;
+pub(crate) mod system;
 pub(crate) mod task_api;
 pub(crate) mod user;
 
@@ -156,6 +159,7 @@ fn interfaces() -> impl Iterator<Item = &'static Interface> {
         .chain(&package::INTERFACES)
         .chain(&local_storage::INTERFACES)
         .chain(&display::INTERFACES)
+        .chain(&system::INTERFACES)
 }
 
 /// Our object for `(provider, interface)`, if we serve it.

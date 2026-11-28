@@ -3,8 +3,8 @@
 //! fixed root signatures it is bound with, and the tables and memory a
 //! draw binds.
 //!
-//! - [`interface`]: the GPU side's mirror of `vi_shader::Interface`, the
-//!   one place the two meet.
+//! - [`interface`]: `vi_shader::Interface`, which both sides use, and
+//!   what this crate needs of it.
 //! - [`root`]: the fixed root signatures, one per stage set.
 //! - [`user_data`]: the title's root arguments, and the user data (`b0`)
 //!   assembled from them.
@@ -23,7 +23,7 @@ pub mod root;
 pub mod user_data;
 
 pub use interface::{
-    ABI_VERSION, HOST_CONSTANT_DWORDS, HostConstant, Interface, MAX_USER_DATA, SamplerUse,
-    UserData, UserSource, VertexInput, ViewKind, ViewUse,
+    ABI_VERSION, HOST_CONSTANT_DWORDS, HostConstant, Interface, MAX_USER_DATA, ProgramStage,
+    SamplerUse, UserData, UserSource, VertexInput, ViewKind, ViewUse,
 };
 pub use root::{RootSignatures, StageSet};

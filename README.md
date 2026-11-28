@@ -9,6 +9,7 @@ Rewritten for speed and stability: NVIDIA GPUs, frame rate and memory first.
 [![Status](https://img.shields.io/badge/status-pre--alpha-orange?style=for-the-badge)](#-status)
 [![World FPS](https://img.shields.io/badge/world-~1%E2%80%934.5%20fps-red?style=for-the-badge)](#-performance)
 [![Shaders](https://img.shields.io/badge/shaders-98.6%25%20on%20NVIDIA-brightgreen?style=for-the-badge)](#-translation-coverage)
+[![Rewrite](https://img.shields.io/badge/rewrite-M3%20booting-yellow?style=for-the-badge)](#-the-rewrite-next)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=for-the-badge)](LICENSE)
 
 [![Rust](https://img.shields.io/badge/rust-1.98.1-dea584?logo=rust&logoColor=white)](rust-toolchain.toml)
@@ -16,6 +17,7 @@ Rewritten for speed and stability: NVIDIA GPUs, frame rate and memory first.
 [![D3D12](https://img.shields.io/badge/Direct3D%2012-SM%206.6%20%2B%20mesh%20shaders-76b900)](#requirements)
 
 [Status](#-status) •
+[Rewrite](#-the-rewrite-next) •
 [Coverage](#-translation-coverage) •
 [Performance](#-performance) •
 [Roadmap](#-roadmap) •
@@ -35,7 +37,7 @@ Rewritten for speed and stability: NVIDIA GPUs, frame rate and memory first.
 
 ## 📊 Status
 
-*As of 2026-11-28.*
+*As of 2026-11-28. This section is the current runtime (`crates/`); the from-scratch rewrite has [its own section](#-the-rewrite-next).*
 
 The title's own x86-64 code runs unchanged inside our process. Project VI supplies the Xbox platform underneath it and converts the title's data for the PC: shaders and pipelines ahead of time where it can, everything else on first use. See [docs/architecture.md](docs/architecture.md).
 
@@ -71,7 +73,54 @@ The title's own x86-64 code runs unchanged inside our process. Project VI suppli
 
 ---
 
+## 🧱 The rewrite (`next/`)
+
+Project VI is being rewritten from scratch in [`next/`](next/), designed around what the current runtime taught us. The central change: the CPU and the GPU share **one copy** of the game's memory, so the shadow copies, change tracking and copy-back that cost the current runtime most of its frame time and gigabytes of memory are gone. Every line follows a strict [coding standard](next/docs/coding-standard.md) in the spirit of NASA/JPL's *Power of Ten*: no recursion, bounded loops, no allocation on hot paths, no leaks. See [next/docs/architecture.md](next/docs/architecture.md).
+
+*As of 2026-11-28, on an RTX 3060 (driver 616.92) and title 1.0.2.1. About 101,000 lines of Rust and 681 tests, all passing under `clippy -D warnings` with pedantic lints.*
+
+### Milestones
+
+| | Milestone | State | Where it stands |
+|---|---|:---:|---|
+| M0 | Workspace, architecture, coding standard | ✅ | CI builds, lints and tests `next/` on its own |
+| M1 | Load: map the title, bind every import | 🟡 | 922 of 924 imports bind; the last 2 are D3D12.X functions being written |
+| M2 | Memory: one copy shared by CPU and GPU | ✅ | Works at full PCIe speed (25.9 GB/s in, 23.7 GB/s out), no leak across process exit |
+| M3 | Boot: the title runs to its first window | ✅ | The title runs its frame loop and presents steadily at about 29 fps (3,298 frames over 113 s, no device removal); the screen stays black until its pipelines translate (M4) |
+| M4 | Shaders: translate the title's programs | 🟡 | Decode 100 %, structuring 96.5 %, HLSL and DXC 20 % (below) |
+| M5 | First frames: menus at 30 fps | ❌ | Pipelines, textures, render targets and present are in; waits on M4 (the first three graphics pipelines fail on a vertex-to-pixel parameter mismatch) |
+| M6 | The world, measured against the current runtime | ❌ | |
+| M7 | Replace the current runtime | ❌ | |
+
+### Progress
+
+| Area | Done | Progress |
+|---|---:|---|
+| Imports bound (`pvi-next run`) | 922 / 924 | `████████████████████` 99.8 % |
+| Shader programs decoded | 26,698 / 26,698 | `████████████████████` 100 % |
+| Shader programs structured | 25,762 / 26,698 | `███████████████████░` 96.5 % |
+| Shader programs translated to HLSL, compiled and validated | 5,119 / 25,516 | `████░░░░░░░░░░░░░░░░` 20.1 % |
+
+The shader counts come from the user's own shader pack, over every program in it. Mesh programs (8,291) are not translated to HLSL yet; they are the largest part of the remaining 80 %.
+
+### Crates
+
+| Crate | State | What it has |
+|---|:---:|---|
+| `vi-core` | ✅ | Config, the repository guard, rate-limited warnings |
+| `vi-image` | ✅ | PE parsing, mapping, relocation, import binding, TLS, crash reporter. Every image of the title maps and binds |
+| `vi-memory` | ✅ | Sections shared by CPU and GPU, the console memory API, the page table |
+| `vi-hle` | 🟡 | Threads, sync, files, memory, audio, input, offline networking, DirectStorage, the GDK runtime areas, run-time DLL loading, an always-responsive window |
+| `vi-formats` | ✅ | Texture layouts and tiling, BCPack, zlib, XMA2, Opus, each checked against a reference |
+| `vi-shader` | 🟡 | Container, GFX10 decoder, CFG, SSA, structuring, resource tracing, HLSL, DXC |
+| `vi-gpu` | 🟡 | Descriptors on use, submission without waiting, breadcrumbs, zero-copy buffers, pipelines, textures, render targets, present |
+| `pvi-next` | 🟡 | `run` maps, binds and runs the title |
+
+---
+
 ## 🧩 Translation coverage
+
+*The current runtime (`crates/`). The rewrite's shader progress is [above](#progress).*
 
 Shaders are the part most likely to break a picture: a program that doesn't translate means its draws are dropped.
 
@@ -135,9 +184,14 @@ The title caps itself at **30 fps**, so the target is **33.3 ms a frame**. Measu
 - [x] **Wave64 compute on 32-lane GPUs:** +70 compute pipelines, none lost
 - [ ] **Native Windows frame budget** on the RTX 3060
 - [x] **PGO trained on game runs:** the profile is written before the title's process ends
+- [x] **Rewrite from scratch** in [`next/`](next/): architecture, coding standard, the workspace (M0); one memory shared by CPU and GPU, proven on the RTX 3060 (M2)
+- [ ] **Rewrite: load and boot** (M1, M3): 922 of 924 imports bind; the title's code runs to pipeline creation
+- [ ] **Rewrite: shaders** (M4): structuring at 96.5 %, HLSL and DXC at 20 %, mesh programs next
 
 ### Project VI: next
 
+- [ ] **Rewrite: menus at 30 fps** (M5), then the world measured against the current runtime (M6)
+- [x] **Frame-rate setting** in `pvi-next`, for testing only: `PVI_FRAME_INTERVAL=60` (any rate from 10 to 1000) or `uncapped` replaces the title's 30 fps, since the frame clock it waits on is ours. The title's physics follow its frame rate, so anything but 30 runs the game faster or slower
 - [ ] **Exact cross-half compute on 32-lane GPUs:** the 345 programs that exchange across the halves, translated exactly instead of refused or approximated
 - [ ] **Video memory growth** over long sessions: find what grows and fix it
 - [ ] **Our own shader translation:** the 21 programs refused for other reasons (lane-mask joins of untracked masks, lane masks read as data, `v_permlanex16_b32`, a partial-channel image store, barycentrics read directly), and the 71 mesh programs over the 32 KB output limit
@@ -145,6 +199,7 @@ The title caps itself at **30 fps**, so the target is **33.3 ms a frame**. Measu
 
 ### Later
 
+- [ ] **Frame generation (FSR 3):** 60 fps on screen while the title still runs at 30. The title already hands colour, depth and motion vectors to its FidelityFX upscaler every frame; that call feeds FSR 3's frame interpolation, which runs on any recent GPU (DLSS Frame Generation needs RTX 40 or newer). Latency stays at the 30 fps level
 - [ ] Ray-traced shadows and indirect light: the title's BVH builder
 - [ ] Merged geometry stages (195 programs)
 - [ ] Audio reverb, trigger rumble, HDR, real GPU queries

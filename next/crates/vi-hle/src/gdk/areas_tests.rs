@@ -7,7 +7,9 @@ use windows_sys::core::GUID;
 
 use super::async_call::AsyncBlock;
 use super::object::{AreaObject, This, method};
-use super::{display, gdk, local_storage, network, package, query_api_impl, task_api, user};
+use super::{
+    display, gdk, local_storage, network, package, query_api_impl, system, task_api, user,
+};
 use crate::com::{E_ABORT, E_FAIL, E_NOT_SUFFICIENT_BUFFER, E_NOTIMPL, HRESULT, S_OK};
 
 /// The object `QueryApiImpl` serves for the pair.
@@ -279,4 +281,38 @@ fn hdr_stays_off() {
     let area = query(display::HDR_PROVIDER, display::HDR_IID);
     let hdr = slot::<Hdr>(area, 0x20)(area, 0, std::ptr::null_mut());
     assert_eq!(hdr, display::HDR_DISABLED);
+}
+
+#[test]
+fn the_system_area_reports_a_retail_console_and_the_title_id() {
+    type Getter = extern "system" fn(This, usize, *mut u8, *mut usize) -> HRESULT;
+    type TitleId = extern "system" fn(This, *mut u32) -> HRESULT;
+    let area = query(system::PROVIDER, system::IID_2026);
+    let mut buffer = [0xffu8; 64];
+    let mut used = 0;
+    let sandbox = slot::<Getter>(area, 0x20);
+    assert_eq!(
+        sandbox(area, buffer.len(), buffer.as_mut_ptr(), &raw mut used),
+        S_OK
+    );
+    assert_eq!((&buffer[..used], used), (&b"RETAIL\0"[..], 7));
+    // Too small a buffer is refused and nothing is written.
+    let mut small = [0xffu8; 4];
+    assert_eq!(
+        sandbox(area, small.len(), small.as_mut_ptr(), &raw mut used),
+        E_NOT_SUFFICIENT_BUFFER
+    );
+    assert_eq!(small, [0xff; 4]);
+    for (offset, len) in [(0x18, 39), (0x28, 45)] {
+        let getter = slot::<Getter>(area, offset);
+        assert_eq!(
+            getter(area, buffer.len(), buffer.as_mut_ptr(), &raw mut used),
+            S_OK
+        );
+        assert_eq!((used, buffer[used - 1]), (len, 0), "slot {offset:#x}");
+    }
+    let title = query(system::TITLE_PROVIDER, system::TITLE_IID);
+    let mut id = 1;
+    assert_eq!(slot::<TitleId>(title, 0x18)(title, &raw mut id), S_OK);
+    assert_eq!(id, gdk().manifest().title_id);
 }

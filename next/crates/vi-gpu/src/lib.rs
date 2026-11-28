@@ -2,7 +2,9 @@
 //! on use, submission without waiting, breadcrumbs for every command
 //! (`docs/architecture.md`).
 //!
-//! - [`device`]: the host device, its adapter and capabilities, DRED.
+//! - [`device`]: the host device, its adapter and capabilities, DRED;
+//!   [`debug_layer`] the D3D12 debug layer and GPU-based validation, and
+//!   their messages in our log.
 //! - [`descriptor`]: the console's descriptor words, and the host heap
 //!   that caches the ones draws reference.
 //! - [`submit`]: pooled command lists and a queue that never waits.
@@ -14,6 +16,8 @@
 //! - [`texture`]: host textures, detiled from title memory on the CPU and
 //!   again when it changes.
 //! - [`shader`]: the translator seam pipelines are built through, and
+//!   [`hlsl_translator`] the translator runners install (`vi_shader` and
+//!   DXC); and
 //!   [`binding`]: the binding contract's GPU side (the interface a
 //!   translation declares, the fixed root signatures, user data, slot and
 //!   page tables).
@@ -32,10 +36,12 @@
 pub mod binding;
 pub mod breadcrumbs;
 pub mod buffer;
+pub mod debug_layer;
 pub mod descriptor;
 pub mod device;
 pub mod dred;
 mod error;
+pub mod hlsl_translator;
 mod os;
 pub mod section;
 pub mod shader;
@@ -45,6 +51,8 @@ mod window;
 pub mod xbox;
 
 pub use breadcrumbs::{CommandKind, ListProgress, Marker, ShaderHashes};
+pub use debug_layer::{DebugCounts, DebugOptions};
 pub use device::{AdapterChoice, Caps, HostDevice, PORTABLE_VIEW_DESCRIPTORS};
 pub use error::{GpuError, Result};
+pub use hlsl_translator::HlslTranslator;
 pub use submit::{CommandPool, DeviceLostReport, Queue, Recording, Ticket};

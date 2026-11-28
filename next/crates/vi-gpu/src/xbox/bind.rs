@@ -5,17 +5,24 @@
 //! For each program, in order:
 //! 1. its user data is assembled from the bind point's root arguments
 //!    ([`crate::binding::user_data::assemble`]);
-//! 2. each view and sampler it declares is referenced in the device's
-//!    caches at its title index (the table base in its user data, plus its
-//!    index), which writes its host slot into the heap's slot table; a
-//!    view not yet made is made here, with no cache lock held;
+//! 2. each view and sampler it declares at a fixed index is referenced in
+//!    the device's caches at its title index (the table base in its user
+//!    data, plus its index), which writes its host slot into the heap's
+//!    slot table and its stride into the view-stride table; a view not yet
+//!    made is made here, with no cache lock held. Raw buffer views are
+//!    unordered access views, read or written. Views and samplers read at
+//!    computed indices are not made here: the program reads what the slot
+//!    table holds (zeros for a view no draw made), counted;
 //! 3. its user data is bound: root constants for compute, a root CBV in
-//!    the user-data ring for the other stages.
+//!    the user-data ring for the other stages;
+//! 4. its host constants: the page table's base, the draw's first vertex
+//!    and instance, and in dwords 4-7 its own (the host slot of a sampler
+//!    its code fixes, the title address of a heap).
 //!
 //! Then the slot tables of the list's two heaps, the page table and the
-//! host constants. A table the list has no heap for is bound to the page
-//! table's buffer (any valid address; a program that declares it reads
-//! it makes the draw skip instead). A draw whose binding fails is
+//! view-stride table. A table the list has no heap for is bound to the
+//! page table's buffer (any valid address; a program that declares it
+//! reads it makes the draw skip instead). A draw whose binding fails is
 //! skipped and counted by the caller, never recorded half bound.
 //!
 //! The host heaps are set once per recording, before the first root
@@ -26,7 +33,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12DescriptorHeap, ID3D12GraphicsCommandList,
 };
 
-use crate::binding::interface::{HostConstant, Interface, MAX_USER_DATA};
+use crate::binding::interface::{HostConstant, Interface, MAX_USER_DATA, ViewKind, host_stage};
 use crate::binding::user_data::{Heaps, RootArgs, assemble};
 use crate::binding::{HOST_CONSTANT_DWORDS, StageSet};
 use crate::descriptor::{
@@ -36,6 +43,7 @@ use crate::descriptor::{
 use crate::error::{GpuError, Result};
 use crate::submit::Recording;
 use crate::xbox::descriptor_heap::{self, TitleHeap};
+use crate::xbox::fixed_samplers::fixed_sampler;
 use crate::xbox::gpu::Gpu;
 use crate::xbox::list_commands::DrawState;
 use crate::xbox::pipeline_build::Build;
@@ -70,7 +78,7 @@ pub(crate) struct DrawValues {
 }
 
 /// The list's two title heaps, as the binding needs them.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct ListHeaps {
     views: Option<TitleHeap>,
     samplers: Option<TitleHeap>,
@@ -79,8 +87,8 @@ struct ListHeaps {
 impl ListHeaps {
     fn spans(&self) -> Heaps {
         Heaps {
-            views: self.views.map(|h| h.span),
-            samplers: self.samplers.map(|h| h.span),
+            views: self.views.as_ref().map(|h| h.span),
+            samplers: self.samplers.as_ref().map(|h| h.span),
         }
     }
 }
@@ -116,11 +124,11 @@ pub(crate) fn bind(
             epoch: recording.epoch(),
             textures: &mut draw.textures,
         };
-        let data = program_data(gpu, uses, interface, args, heaps)?;
+        let data = program_data(gpu, uses, interface, args, &heaps)?;
         bind_user_data(gpu, recording, draw, set, interface, &data)?;
+        bind_host_constants(gpu, list, set, interface, &heaps, values)?;
     }
-    bind_tables(gpu, list, set, build, heaps)?;
-    bind_host_constants(gpu, list, set, values);
+    bind_tables(gpu, list, set, build, &heaps)?;
     Ok(())
 }
 
@@ -203,33 +211,44 @@ fn program_data(
     mut uses: Uses<'_>,
     interface: &Interface,
     args: &RootArgs,
-    heaps: ListHeaps,
+    heaps: &ListHeaps,
 ) -> core::result::Result<[u32; MAX_USER_DATA], Unbound> {
-    let epoch = uses.epoch;
     let (data, missed) = assemble(interface, args, heaps.spans());
     if missed.unset + missed.outside > 0 {
         gpu.note_unresolved(missed.unset + missed.outside);
     }
     let base = |dword: u8| data.get(usize::from(dword)).copied().unwrap_or(0);
+    let mut computed = 0;
     for view in &interface.views {
-        let heap = heaps.views.ok_or(Unbound::NoHeap("view"))?;
-        let index = base(view.table_dword).wrapping_add(view.index);
-        let access = if view.writes {
+        let heap = heaps.views.as_ref().ok_or(Unbound::NoHeap("view"))?;
+        let Some(at) = view.index else {
+            computed += 1;
+            continue;
+        };
+        let index = base(view.table_dword).wrapping_add(at);
+        let access = if view.writes || view.kind == ViewKind::Raw {
             Access::Write
         } else {
             Access::Read
         };
-        match reference_view(gpu, heap, index, access, epoch) {
+        match reference_view(gpu, heap, index, access, uses.epoch) {
             Ok(slot) => uses.texture(gpu, slot, access),
             Err(error) => gpu.note_unmade(&error),
         }
     }
     for sampler in &interface.samplers {
-        let heap = heaps.samplers.ok_or(Unbound::NoHeap("sampler"))?;
-        let index = base(sampler.table_dword).wrapping_add(sampler.index);
-        if let Err(error) = reference_sampler(gpu, heap, index, epoch) {
+        let heap = heaps.samplers.as_ref().ok_or(Unbound::NoHeap("sampler"))?;
+        let Some(at) = sampler.index else {
+            computed += 1;
+            continue;
+        };
+        let index = base(sampler.table_dword).wrapping_add(at);
+        if let Err(error) = reference_sampler(gpu, heap, index, uses.epoch) {
             gpu.note_unmade(&error);
         }
+    }
+    if computed > 0 {
+        gpu.note_computed(computed);
     }
     Ok(data)
 }
@@ -237,13 +256,14 @@ fn program_data(
 /// The host slot of view `index` of title heap `heap`, made if need be.
 fn reference_view(
     gpu: &Gpu,
-    heap: TitleHeap,
+    heap: &TitleHeap,
     index: u32,
     access: Access,
     epoch: u64,
 ) -> Result<HostSlot> {
     let id = heap.cached;
     let words: ViewWords = heap.view_words(index)?;
+    heap.note_stride(index, &words);
     let begun = gpu
         .cache(CacheKind::Views)
         .begin_view(id, index, &words, access, epoch)?;
@@ -263,7 +283,7 @@ fn reference_view(
 }
 
 /// The host slot of sampler `index` of title heap `heap`, made if need be.
-fn reference_sampler(gpu: &Gpu, heap: TitleHeap, index: u32, epoch: u64) -> Result<HostSlot> {
+fn reference_sampler(gpu: &Gpu, heap: &TitleHeap, index: u32, epoch: u64) -> Result<HostSlot> {
     let id: TitleHeapId = heap.cached;
     let words = heap.sampler_words(index)?;
     let begun = gpu
@@ -287,7 +307,9 @@ fn bind_user_data(
     interface: &Interface,
     data: &[u32; MAX_USER_DATA],
 ) -> core::result::Result<(), Unbound> {
-    let parameter = set.user_data(interface.stage).ok_or(Unbound::NoStage)?;
+    let parameter = set
+        .user_data(host_stage(interface.stage))
+        .ok_or(Unbound::NoStage)?;
     let list = recording.list();
     if set == StageSet::Compute {
         // SAFETY: root constants of the bound root signature, from a live
@@ -307,31 +329,36 @@ fn bind_user_data(
     Ok(())
 }
 
-/// Binds the slot tables and the page table.
+/// Binds the slot tables, the page table and the view-stride table.
 fn bind_tables(
     gpu: &Gpu,
     list: &ID3D12GraphicsCommandList,
     set: StageSet,
     build: &Build,
-    heaps: ListHeaps,
+    heaps: &ListHeaps,
 ) -> core::result::Result<(), Unbound> {
     let page_table = gpu.page_table().gpu_address();
-    let table = |heap: Option<TitleHeap>, kind: CacheKind| {
+    let table = |heap: Option<&TitleHeap>, kind: CacheKind| {
         heap.and_then(|h| gpu.cache(kind).table_address(h.cached))
     };
-    let views = table(heaps.views, CacheKind::Views);
-    let samplers = table(heaps.samplers, CacheKind::Samplers);
+    let views = table(heaps.views.as_ref(), CacheKind::Views);
+    let samplers = table(heaps.samplers.as_ref(), CacheKind::Samplers);
+    let strides = heaps.views.as_ref().and_then(TitleHeap::strides_address);
     if views.is_none() && build.interfaces().any(|i| i.view_slots) {
         return Err(Unbound::NoHeap("view"));
     }
     if samplers.is_none() && build.interfaces().any(|i| i.sampler_slots) {
         return Err(Unbound::NoHeap("sampler"));
     }
+    if strides.is_none() && build.interfaces().any(|i| i.view_strides) {
+        return Err(Unbound::NoHeap("view-stride"));
+    }
     let layout = set.layout();
     let bindings = [
         (layout.view_slots, views.unwrap_or(page_table)),
         (layout.sampler_slots, samplers.unwrap_or(page_table)),
         (layout.page_table, page_table),
+        (layout.view_strides, strides.unwrap_or(page_table)),
     ];
     for (parameter, address) in bindings {
         if set == StageSet::Compute {
@@ -346,20 +373,59 @@ fn bind_tables(
     Ok(())
 }
 
-/// Binds the host constants.
+/// The value of one of a program's own host constants (dwords 4-7).
+fn program_constant(
+    gpu: &Gpu,
+    constant: HostConstant,
+    heaps: &ListHeaps,
+) -> core::result::Result<u32, Unbound> {
+    let half = |address: u64, high: bool| {
+        let half = if high { address >> 32 } else { address };
+        u32::try_from(half & 0xffff_ffff).unwrap_or(0)
+    };
+    match constant {
+        HostConstant::ImmediateSampler(words) => Ok(fixed_sampler(gpu, &words)?.index()),
+        HostConstant::HeapAddress { samplers, high } => {
+            let (heap, what) = if samplers {
+                (heaps.samplers.as_ref(), "sampler")
+            } else {
+                (heaps.views.as_ref(), "view")
+            };
+            let heap = heap.ok_or(Unbound::NoHeap(what))?;
+            Ok(half(heap.span.start, high))
+        }
+        HostConstant::PageBaseLow
+        | HostConstant::PageBaseHigh
+        | HostConstant::VertexBase
+        | HostConstant::InstanceBase => Ok(0),
+    }
+}
+
+/// Binds `interface`'s host constants: the host's four, then its own.
 fn bind_host_constants(
     gpu: &Gpu,
     list: &ID3D12GraphicsCommandList,
     set: StageSet,
+    interface: &Interface,
+    heaps: &ListHeaps,
     values: DrawValues,
-) {
+) -> core::result::Result<(), Unbound> {
+    let Some(parameter) = set.host_constants(host_stage(interface.stage)) else {
+        return Err(Unbound::NoStage);
+    };
     let base = gpu.page_table().base().unwrap_or(0);
     let mut constants = [0u32; HOST_CONSTANT_DWORDS];
-    constants[HostConstant::PageBaseLow as usize] = u32::try_from(base & 0xffff_ffff).unwrap_or(0);
-    constants[HostConstant::PageBaseHigh as usize] = u32::try_from(base >> 32).unwrap_or(0);
-    constants[HostConstant::VertexBase as usize] = values.vertex_base;
-    constants[HostConstant::InstanceBase as usize] = values.instance_base;
-    let parameter = set.layout().host_constants;
+    constants[0] = u32::try_from(base & 0xffff_ffff).unwrap_or(0);
+    constants[1] = u32::try_from(base >> 32).unwrap_or(0);
+    constants[2] = values.vertex_base;
+    constants[3] = values.instance_base;
+    for &(dword, constant) in &interface.host_constants {
+        if constant.fixed_dword().is_none()
+            && let Some(to) = constants.get_mut(usize::from(dword))
+        {
+            *to = program_constant(gpu, constant, heaps)?;
+        }
+    }
     let count = u32::try_from(HOST_CONSTANT_DWORDS).unwrap_or(0);
     if set == StageSet::Compute {
         // SAFETY: root constants of the bound root signature from a live
@@ -373,6 +439,7 @@ fn bind_host_constants(
             list.SetGraphicsRoot32BitConstants(parameter, count, constants.as_ptr().cast(), 0);
         };
     }
+    Ok(())
 }
 
 #[cfg(test)]

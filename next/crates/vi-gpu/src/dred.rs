@@ -4,8 +4,17 @@
 //!
 //! DRED's own breadcrumbs count D3D12 operations (draws, barriers,
 //! copies), not our commands; they complement ours (`crate::breadcrumbs`)
-//! when a removal happens between our markers. Read only on the failure
-//! path; it allocates.
+//! when a removal happens between our markers. Each unfinished list is
+//! reported with the operations around its first unfinished one
+//! ([`OPS_BEFORE`] before, [`OPS_FROM`] from it), as
+//! `D3D12_AUTO_BREADCRUMB_OP` numbers: `[ops from #k: 46 15 >26 ...]`
+//! marks the first unfinished with `>`.
+//!
+//! Our lists are pooled: DRED shows a list's latest recording, which may
+//! be one still being recorded or waiting to run, not the one the GPU was
+//! running. A list "unfinished at op 46" (`BEGIN_COMMAND_LIST`) has not
+//! started, and says only that the GPU stopped before it. Read only on
+//! the failure path; it allocates.
 
 use core::fmt;
 
@@ -20,6 +29,12 @@ const MAX_DRED_LISTS: usize = 64;
 /// The longest list name read, in UTF-16 units.
 const MAX_NAME_UNITS: usize = 256;
 
+/// Operations kept before a list's first unfinished one.
+pub const OPS_BEFORE: u32 = 24;
+
+/// Operations kept from a list's first unfinished one on.
+pub const OPS_FROM: u32 = 16;
+
 /// One list as DRED tracked it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DredList {
@@ -31,6 +46,12 @@ pub struct DredList {
     pub completed: u32,
     /// The first unfinished operation, as `D3D12_AUTO_BREADCRUMB_OP`.
     pub next_operation: Option<i32>,
+    /// The operations around it, as `D3D12_AUTO_BREADCRUMB_OP`: from
+    /// [`OPS_BEFORE`] before it to [`OPS_FROM`] from it, the first at
+    /// index `history_start` of the list.
+    pub history: Vec<i32>,
+    /// The index in the list of the first operation of `history`.
+    pub history_start: u32,
 }
 
 /// What DRED reported.
@@ -52,6 +73,14 @@ impl fmt::Display for DredReport {
             write!(f, "; {} {}/{}", list.name, list.completed, list.operations)?;
             if let Some(op) = list.next_operation {
                 write!(f, " next op {op}")?;
+            }
+            if !list.history.is_empty() {
+                write!(f, " [ops from #{}:", list.history_start)?;
+                for (at, op) in (list.history_start..).zip(&list.history) {
+                    let mark = if at == list.completed { " >" } else { " " };
+                    write!(f, "{mark}{op}")?;
+                }
+                write!(f, "]")?;
             }
         }
         Ok(())
@@ -93,19 +122,27 @@ fn list_of(node: &D3D12_AUTO_BREADCRUMB_NODE) -> Option<DredList> {
     if completed >= node.BreadcrumbCount {
         return None;
     }
-    let next_operation = if node.pCommandHistory.is_null() {
-        None
-    } else {
-        let at = usize::try_from(completed).ok()?;
-        // SAFETY: the history holds `BreadcrumbCount` operations and
-        // `completed` is below it.
-        Some(unsafe { node.pCommandHistory.wrapping_add(at).read() }.0)
-    };
+    let history_start = completed.saturating_sub(OPS_BEFORE);
+    let end = completed.saturating_add(OPS_FROM).min(node.BreadcrumbCount);
+    let mut history = Vec::new();
+    if !node.pCommandHistory.is_null() {
+        for at in history_start..end {
+            let at = usize::try_from(at).ok()?;
+            // SAFETY: the history holds `BreadcrumbCount` operations and
+            // `at` is below it.
+            history.push(unsafe { node.pCommandHistory.wrapping_add(at).read() }.0);
+        }
+    }
+    let next_operation = usize::try_from(completed - history_start)
+        .ok()
+        .and_then(|at| history.get(at).copied());
     Some(DredList {
         name: wide_name(node.pCommandListDebugNameW.0),
         operations: node.BreadcrumbCount,
         completed,
         next_operation,
+        history,
+        history_start,
     })
 }
 
@@ -154,10 +191,13 @@ mod tests {
             (list.completed, list.operations, list.next_operation),
             (1, 2, Some(5))
         );
+        assert_eq!((list.history_start, &list.history[..]), (0, &[1, 5][..]));
         let report = DredReport {
             lists: vec![list],
             page_fault: Some(0x1000),
         };
-        assert!(report.to_string().contains("page fault at 0x1000"));
+        let text = report.to_string();
+        assert!(text.contains("page fault at 0x1000"), "{text}");
+        assert!(text.contains("[ops from #0: 1 >5]"), "{text}");
     }
 }

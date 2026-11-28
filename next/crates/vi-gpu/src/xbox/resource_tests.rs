@@ -189,6 +189,49 @@ fn allocation_info_places_resources_one_after_another() {
     assert_eq!(info.size, u64::MAX);
 }
 
+#[test]
+fn allocation_info2_also_says_where_each_resource_goes() {
+    let mut info = AllocationInfo::default();
+    let first = ResourceDesc1 {
+        desc: buffer_desc(100),
+        ..ResourceDesc1::default()
+    };
+    let second = ResourceDesc1 {
+        desc: buffer_desc(3 * KIB_64),
+        ..ResourceDesc1::default()
+    };
+    let unset = AllocationInfo1 {
+        offset: 1,
+        alignment: 1,
+        size: 1,
+    };
+    let mut each = [unset; 2];
+    let descs = [first, second];
+    let out = allocation_info2(
+        &raw mut info,
+        core::ptr::null_mut(),
+        0,
+        2,
+        descs.as_ptr(),
+        each.as_mut_ptr(),
+    );
+    assert_eq!(out, &raw mut info);
+    assert_eq!((info.size, info.alignment), (4 * KIB_64, KIB_64));
+    assert_eq!((each[0].offset, each[0].size), (0, KIB_64));
+    assert_eq!((each[1].offset, each[1].size), (KIB_64, 3 * KIB_64));
+    let bad = [ResourceDesc1::default(), first];
+    allocation_info2(
+        &raw mut info,
+        core::ptr::null_mut(),
+        0,
+        2,
+        bad.as_ptr(),
+        each.as_mut_ptr(),
+    );
+    assert_eq!(info.size, u64::MAX);
+    assert_eq!(each[1].offset, u64::MAX, "nothing after one with no size");
+}
+
 /// Waits, at most ten seconds, for the title fence `fence` to reach
 /// `value`.
 pub(crate) fn wait_fence(fence: This, value: u64) {

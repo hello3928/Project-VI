@@ -5,7 +5,8 @@
 //! up a title's: the crash reporter (`crashes.log` in the title's data
 //! folder) knows every image, the virtual drives are mounted, the title's
 //! allocation hooks (`__XMemAllocationHooks__`) and its command line are
-//! installed, timers are fine-grained, and the images are the runtime's
+//! installed, timers are fine-grained, the shader translator
+//! (`vi_gpu::HlslTranslator`) is installed, and the images are the runtime's
 //! title thread setup, so every thread the title makes gets their TLS.
 //! The title's main thread then starts with the executable's stack size:
 //! TLS callbacks and `DllMain`s for process attach, then the entry point
@@ -128,6 +129,9 @@ pub fn execute(
     let stack = stack_size(images.exe());
     rt.set_title_images(Arc::clone(&images))?;
     crate::interrupt::install()?;
+    if vi_gpu::xbox::install_translator(Box::new(vi_gpu::HlslTranslator)).is_err() {
+        tracing::debug!("a shader translator is installed already");
+    }
     let main = rt.start_main_thread(stack)?;
     println!("started        main thread, {} KiB of stack", stack >> 10);
     let code = wait_for_end(rt);

@@ -435,31 +435,112 @@ pub(crate) extern "system" fn allocation_info(
     })
 }
 
+/// `D3D12_RESOURCE_DESC1`: the plain description, then the sampler
+/// feedback mip region (not needed: no feedback maps are made).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ResourceDesc1 {
+    pub(crate) desc: ResourceDesc,
+    feedback_region: [u32; 3],
+}
+
+const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+
+/// Where one resource goes in a placement (`D3D12_RESOURCE_ALLOCATION_INFO1`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AllocationInfo1 {
+    offset: u64,
+    alignment: u64,
+    size: u64,
+}
+
+/// `GetResourceAllocationInfo2(visible, count, descs, each)` (0x360):
+/// [`allocation_info`] of the newer descriptions, also writing where
+/// each resource goes into `each` (when not null).
+pub(crate) extern "system" fn allocation_info2(
+    out: *mut AllocationInfo,
+    _device: This,
+    _visible: u32,
+    count: u32,
+    descs: *const ResourceDesc1,
+    each: *mut AllocationInfo1,
+) -> *mut AllocationInfo {
+    guard(out, || {
+        let descs = match usize::try_from(count) {
+            Ok(n) if n > 0 && !descs.is_null() => {
+                // SAFETY: the title passes `count` descriptions.
+                unsafe { core::slice::from_raw_parts(descs, n) }
+            }
+            _ => &[],
+        };
+        let info = placed_in_order(descs.iter().map(|d| &d.desc), |at, one| {
+            if !each.is_null() {
+                // SAFETY: the title passes room for `count` placements,
+                // and `at` is below it.
+                unsafe { each.wrapping_add(at).write_unaligned(one) };
+            }
+        });
+        if !out.is_null() {
+            // SAFETY: checked non-null; the caller passes room for one.
+            unsafe { out.write(info) };
+        }
+        out
+    })
+}
+
 /// The size and alignment of `descs` placed in order; D3D12's
 /// `u64::MAX` size for one without a size.
 fn placed_one_after_another(descs: &[ResourceDesc]) -> AllocationInfo {
-    let failed = AllocationInfo {
-        size: u64::MAX,
-        alignment: 0,
-    };
+    placed_in_order(descs.iter(), |_, _| {})
+}
+
+/// The size and alignment of `descs` placed in order, telling `each`
+/// where each goes; D3D12's `u64::MAX` size (and offsets from the first
+/// without a size on) when one has no size.
+fn placed_in_order<'a>(
+    descs: impl Iterator<Item = &'a ResourceDesc>,
+    mut each: impl FnMut(usize, AllocationInfo1),
+) -> AllocationInfo {
     let mut info = AllocationInfo {
         size: 0,
         alignment: KIB_64,
     };
-    for desc in descs {
-        let Some(f) = layout::footprint(desc) else {
-            return failed;
+    let mut failed = false;
+    for (at, desc) in descs.enumerate() {
+        let placed = layout::footprint(desc).filter(|_| !failed).and_then(|f| {
+            let offset = info.size.checked_next_multiple_of(f.alignment)?;
+            Some((f, offset, offset.checked_add(f.size)?))
+        });
+        let Some((f, offset, end)) = placed else {
+            failed = true;
+            each(
+                at,
+                AllocationInfo1 {
+                    offset: u64::MAX,
+                    alignment: 0,
+                    size: u64::MAX,
+                },
+            );
+            continue;
         };
-        let Some(end) = info
-            .size
-            .checked_next_multiple_of(f.alignment)
-            .and_then(|at| at.checked_add(f.size))
-        else {
-            return failed;
-        };
+        each(
+            at,
+            AllocationInfo1 {
+                offset,
+                alignment: f.alignment,
+                size: f.size,
+            },
+        );
         info = AllocationInfo {
             size: end,
             alignment: info.alignment.max(f.alignment),
+        };
+    }
+    if failed {
+        return AllocationInfo {
+            size: u64::MAX,
+            alignment: 0,
         };
     }
     info
