@@ -567,25 +567,54 @@ pub fn write_sampler(
     unsafe { device.CreateSampler(&raw const *sampler, at) };
 }
 
-/// How a program uses a view: one host descriptor reads, another writes,
-/// for the same console words.
+/// How a program uses a view, which decides the host descriptor: for the
+/// same console words, one reads, another writes, and a typed view of a
+/// buffer is of its format where the others are raw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
-    /// A shader resource view.
+    /// A shader resource view: a texture, or a raw or structured buffer.
     Read,
-    /// An unordered access view.
+    /// An unordered access view: a texture, or a raw or structured buffer.
     Write,
+    /// A typed shader resource view of a buffer, of its descriptor's
+    /// format (`Buffer<float4>`).
+    TypedRead,
+    /// A typed unordered access view of a buffer, of its descriptor's
+    /// format (`RWBuffer<float4>`).
+    TypedWrite,
 }
 
-/// A view's words as the book keys them: a written view's key has the top
-/// bit of word 7 flipped (a bit buffer descriptors leave zero), so a slot
-/// made for reading is not taken for writing. A descriptor read and
-/// written by turns is remade each time.
+impl Access {
+    /// Whether it is an unordered access view.
+    #[must_use]
+    pub fn writes(self) -> bool {
+        matches!(self, Self::Write | Self::TypedWrite)
+    }
+
+    /// Whether it is a typed buffer view.
+    #[must_use]
+    pub fn typed(self) -> bool {
+        matches!(self, Self::TypedRead | Self::TypedWrite)
+    }
+
+    /// The bits of word 7 its key flips, of the top two.
+    fn key_bits(self) -> u32 {
+        match self {
+            Self::Read => 0,
+            Self::Write => 1 << 31,
+            Self::TypedRead => 1 << 30,
+            Self::TypedWrite => 3 << 30,
+        }
+    }
+}
+
+/// A view's words as the book keys them: word 7's two top bits flipped
+/// by the access ([`Access::key_bits`]), so a slot made for one access is
+/// never taken for another. A descriptor used by turns with two accesses
+/// is remade each time.
 fn view_key(words: &ViewWords, access: Access) -> ViewWords {
     let mut key = *words;
-    if access == Access::Write {
-        key[7] ^= 1 << 31;
-    }
+    key[7] ^= access.key_bits();
     key
 }
 

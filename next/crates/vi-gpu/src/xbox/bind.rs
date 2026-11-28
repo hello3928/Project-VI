@@ -10,7 +10,9 @@
 //!    data, plus its index), which writes its host slot into the heap's
 //!    slot table and its stride into the view-stride table; a view not yet
 //!    made is made here, with no cache lock held. Raw buffer views are
-//!    unordered access views, read or written. Views and samplers read at
+//!    unordered access views, read or written; typed buffer views are of
+//!    the descriptor's format, unordered access views in a program that
+//!    writes one (its interface marks them written). Views and samplers read at
 //!    computed indices are not made here: the program reads what the slot
 //!    table holds (zeros for a view no draw made), counted;
 //! 3. its user data is bound: root constants for compute, a root CBV in
@@ -192,12 +194,11 @@ impl Uses<'_> {
         let Some(texture) = gpu.resources().texture_by_id(id) else {
             return;
         };
-        let state = match access {
-            Access::Read => D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-            Access::Write => {
-                texture.mark_gpu_written();
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-            }
+        let state = if access.writes() {
+            texture.mark_gpu_written();
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE
         };
         let required = self
             .textures
@@ -230,11 +231,7 @@ fn program_data(
             continue;
         };
         let index = base(view.table_dword).wrapping_add(at);
-        let access = if view.writes || view.kind == ViewKind::Raw {
-            Access::Write
-        } else {
-            Access::Read
-        };
+        let access = view_access(view.kind, view.writes);
         match reference_view(gpu, heap, index, access, uses.epoch) {
             Ok(slot) => uses.texture(gpu, slot, access),
             Err(error) => gpu.note_unmade(&error),
@@ -255,6 +252,19 @@ fn program_data(
         gpu.note_computed(computed);
     }
     Ok(data)
+}
+
+/// The host view a program reads a view of `kind` through, written when
+/// `writes`: raw buffers are always unordered access views.
+fn view_access(kind: ViewKind, writes: bool) -> Access {
+    match (kind, writes) {
+        (ViewKind::Raw, _) | (ViewKind::Texture(_) | ViewKind::TextureUint(_), true) => {
+            Access::Write
+        }
+        (ViewKind::Typed, false) => Access::TypedRead,
+        (ViewKind::Typed, true) => Access::TypedWrite,
+        (ViewKind::Texture(_) | ViewKind::TextureUint(_), false) => Access::Read,
+    }
 }
 
 /// The host slot of view `index` of title heap `heap`, made if need be.

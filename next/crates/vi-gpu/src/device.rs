@@ -14,8 +14,9 @@
 //! [`Caps`] is what the rest of the crate designs around rather than
 //! discovers: the wave lane counts (32 on NVIDIA, 32 or 64 on AMD), whether
 //! the CPU can write video memory directly (`ReBAR`, as D3D12's GPU upload
-//! heaps), and how many view descriptors one shader-visible heap may hold
-//! (1,000,000 on NVIDIA, the floor every binding tier guarantees).
+//! heaps), how many view descriptors one shader-visible heap may hold
+//! (1,000,000 on NVIDIA, the floor every binding tier guarantees), and
+//! which formats a typed buffer view can have, read or written.
 //!
 //! Everything here owns its COM objects; dropping the device releases
 //! them. What this module does not do: make queues, lists or heaps
@@ -28,8 +29,14 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_D3D12_OPTIONS19,
     D3D12_FEATURE_DATA_ARCHITECTURE1, D3D12_FEATURE_DATA_D3D12_OPTIONS,
     D3D12_FEATURE_DATA_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS3,
-    D3D12_FEATURE_DATA_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS19, D3D12CreateDevice,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS19,
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FORMAT_SUPPORT1_BUFFER,
+    D3D12_FORMAT_SUPPORT1_SHADER_LOAD, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+    D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD, D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE, D3D12CreateDevice,
     D3D12GetDebugInterface, ID3D12Device, ID3D12DeviceRemovedExtendedDataSettings,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32_UINT,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
@@ -37,6 +44,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 use crate::debug_layer::{self, DebugCounts, DebugOptions, MessageSink};
+use crate::descriptor::host::mapped_formats;
 use crate::error::{GpuError, Result, hresult_bits};
 
 /// How many adapters are tried before WARP.
@@ -77,6 +85,14 @@ pub struct Caps {
     pub write_buffer_immediate: bool,
     /// Whether CPU and GPU share one memory (WARP, integrated GPUs).
     pub uma: bool,
+    /// The GFX10 unified formats (bit `n` for format `n`) a typed buffer
+    /// view can be read in, as a shader resource view.
+    pub typed_srv_formats: u128,
+    /// The unified formats a typed buffer view can be read and written in,
+    /// as an unordered access view: typed loads and stores of the format
+    /// (beyond the three 32-bit formats every device loads, only with
+    /// `TypedUAVLoadAdditionalFormats`).
+    pub typed_uav_formats: u128,
 }
 
 /// The host D3D12 device and what is known about it.
@@ -319,7 +335,52 @@ fn query_caps(device: &ID3D12Device) -> Caps {
             & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT.0
             != 0,
         uma: architecture.UMA.as_bool(),
+        typed_srv_formats: typed_formats(device, |_, s1, _| s1 & BUFFER_LOAD == BUFFER_LOAD),
+        typed_uav_formats: typed_formats(device, |format, s1, s2| {
+            let loads = options.TypedUAVLoadAdditionalFormats.as_bool()
+                || [
+                    DXGI_FORMAT_R32_FLOAT,
+                    DXGI_FORMAT_R32_UINT,
+                    DXGI_FORMAT_R32_SINT,
+                ]
+                .contains(&format);
+            loads && s1 & BUFFER_UAV == BUFFER_UAV && s2 & UAV_LOAD_STORE == UAV_LOAD_STORE
+        }),
     }
+}
+
+/// What a format needs for a typed buffer shader resource view.
+const BUFFER_LOAD: i32 = D3D12_FORMAT_SUPPORT1_BUFFER.0 | D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0;
+
+/// What a format needs for a typed buffer unordered access view.
+const BUFFER_UAV: i32 =
+    D3D12_FORMAT_SUPPORT1_BUFFER.0 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+
+/// And for its typed loads and stores.
+const UAV_LOAD_STORE: i32 =
+    D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0;
+
+/// The unified formats this crate maps to DXGI (bit `n` for format `n`)
+/// for which `usable(format, support1, support2)` holds, as `device`
+/// reports the format's support; a format it does not report is not
+/// usable.
+fn typed_formats(device: &ID3D12Device, usable: impl Fn(DXGI_FORMAT, i32, i32) -> bool) -> u128 {
+    let mut out = 0u128;
+    for (number, format) in mapped_formats() {
+        let mut data = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: format,
+            ..Default::default()
+        };
+        let size = u32::try_from(size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>()).unwrap_or(0);
+        // SAFETY: fills `data`, of the size given, on a live device.
+        let asked = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut data).cast(), size)
+        };
+        if asked.is_ok() && number.0 < 128 && usable(format, data.Support1.0, data.Support2.0) {
+            out |= 1 << number.0;
+        }
+    }
+    out
 }
 
 /// The view-heap cap from what options 19 reported (0: nothing): a

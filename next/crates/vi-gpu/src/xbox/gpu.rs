@@ -24,7 +24,7 @@ use crate::buffer::{BufferHome, HostBuffer};
 use crate::descriptor::{
     CacheKind, DescriptorCache, MAX_HOST_SAMPLER_SLOTS, SlotCounts, TableMemory,
 };
-use crate::device::HostDevice;
+use crate::device::{Caps, HostDevice};
 use crate::error::Result;
 use crate::section::{SectionBuffer, SectionCounts, SectionHeaps};
 use crate::submit::{CommandPool, MAX_COMMAND_LISTS, PoolCounts, Recording};
@@ -121,6 +121,7 @@ impl Recorded {
 #[derive(Debug)]
 pub(crate) struct Gpu {
     device: ID3D12Device,
+    caps: Caps,
     pool: CommandPool,
     fences: FenceWatch,
     resources: Mutex<Resources>,
@@ -136,9 +137,8 @@ pub(crate) struct Gpu {
     targets: TargetHeaps,
     page_pools: Mutex<PagePools>,
     fixed_samplers: FixedSamplers,
-    /// Views programs index by computed indices are not made by the
-    /// binding.
-    computed: RateLimited,
+    /// What the binding of draws counts.
+    notes: BindNotes,
     /// Frames presented.
     presents: AtomicU64,
     /// Draws and dispatches recorded, for the frame line.
@@ -158,12 +158,35 @@ pub(crate) struct Gpu {
     no_buffer: RateLimited,
     /// A title buffer got a copied home.
     copied: RateLimited,
+}
+
+/// What the binding of draws counts, each logged at most once a second.
+#[derive(Debug)]
+struct BindNotes {
+    /// Views programs index by computed indices are not made by the
+    /// binding.
+    computed: RateLimited,
     /// User data whose root argument was not set or not in a heap.
     unresolved: RateLimited,
     /// A view or sampler a program declares could not be made.
     unmade: RateLimited,
     /// A draw's programs could not be bound.
     unbound: RateLimited,
+}
+
+impl Default for BindNotes {
+    fn default() -> Self {
+        Self {
+            computed: RateLimited::new(
+                "views read at computed indices are bound as the slot table holds them",
+            ),
+            unresolved: RateLimited::new(
+                "user data whose root argument the title did not set, or not in its heap, read as 0",
+            ),
+            unmade: RateLimited::new("a view or sampler a program reads could not be made"),
+            unbound: RateLimited::new("a draw's programs could not be bound; it was skipped"),
+        }
+    }
 }
 
 impl Gpu {
@@ -192,6 +215,7 @@ impl Gpu {
         let roots = Arc::new(RootSignatures::new(host.device())?);
         Ok(Self {
             device: host.device().clone(),
+            caps: host.caps(),
             pool: CommandPool::new(host, MAX_COMMAND_LISTS)?,
             fences: FenceWatch::new()?,
             resources: Mutex::new(Resources::default()),
@@ -207,9 +231,7 @@ impl Gpu {
             targets: TargetHeaps::new(host.device())?,
             page_pools: Mutex::new(PagePools::default()),
             fixed_samplers: FixedSamplers::new(host.device())?,
-            computed: RateLimited::new(
-                "views read at computed indices are bound as the slot table holds them",
-            ),
+            notes: BindNotes::default(),
             presents: AtomicU64::new(0),
             recorded: Recorded::default(),
             hash_budget: AtomicU64::new(HASH_BUDGET),
@@ -228,17 +250,17 @@ impl Gpu {
             copied: RateLimited::new(
                 "a title buffer is not in memory that opens as a heap; it is copied in",
             ),
-            unresolved: RateLimited::new(
-                "user data whose root argument the title did not set, or not in its heap, read as 0",
-            ),
-            unmade: RateLimited::new("a view or sampler a program reads could not be made"),
-            unbound: RateLimited::new("a draw's programs could not be bound; it was skipped"),
         })
     }
 
     /// The host device.
     pub(crate) fn device(&self) -> &ID3D12Device {
         &self.device
+    }
+
+    /// What the host device can do.
+    pub(crate) fn caps(&self) -> Caps {
+        self.caps
     }
 
     /// The host heap of the cache of `kind`.
@@ -279,8 +301,8 @@ impl Gpu {
     /// Counts a draw whose programs read views at computed indices, which
     /// the binding does not make; logged at most once a second.
     pub(crate) fn note_computed(&self, views: usize) {
-        if let Some(draws) = self.computed.tick() {
-            tracing::debug!(draws, views, "{}", self.computed.message());
+        if let Some(draws) = self.notes.computed.tick() {
+            tracing::debug!(draws, views, "{}", self.notes.computed.message());
         }
     }
 
@@ -363,24 +385,24 @@ impl Gpu {
     /// Counts `count` user-data dwords that read as 0 for want of their
     /// root argument; logged at most once a second.
     pub(crate) fn note_unresolved(&self, count: u32) {
-        if let Some(draws) = self.unresolved.tick() {
-            tracing::debug!(draws, last = count, "{}", self.unresolved.message());
+        if let Some(draws) = self.notes.unresolved.tick() {
+            tracing::debug!(draws, last = count, "{}", self.notes.unresolved.message());
         }
     }
 
     /// Counts a draw whose programs could not be bound (it is skipped as
     /// well); logged at most once a second.
     pub(crate) fn note_unbound(&self, why: &crate::xbox::bind::Unbound) {
-        if let Some(count) = self.unbound.tick() {
-            tracing::debug!(%why, count, "{}", self.unbound.message());
+        if let Some(count) = self.notes.unbound.tick() {
+            tracing::debug!(%why, count, "{}", self.notes.unbound.message());
         }
     }
 
     /// Counts a view or sampler that could not be made; logged at most
     /// once a second.
     pub(crate) fn note_unmade(&self, error: &crate::GpuError) {
-        if let Some(count) = self.unmade.tick() {
-            tracing::debug!(%error, count, "{}", self.unmade.message());
+        if let Some(count) = self.notes.unmade.tick() {
+            tracing::debug!(%error, count, "{}", self.notes.unmade.message());
         }
     }
 

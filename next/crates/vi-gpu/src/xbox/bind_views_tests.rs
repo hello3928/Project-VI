@@ -1,6 +1,7 @@
 //! What version 3 of the binding contract added, bound end to end on the
 //! real GPU (WARP when there is none): fixed samplers read from the
-//! fixed-sampler table. The programs are HLSL of our own
+//! fixed-sampler table, and typed buffer views read and written in their
+//! formats. The programs are HLSL of our own
 //! (`crate::xbox::test_programs`) and every descriptor is made by the
 //! title's own calls here; the tests skip without DXC (or a device).
 
@@ -12,7 +13,9 @@ use crate::xbox::device::gpu_of;
 use crate::xbox::layout::ResourceDesc;
 use crate::xbox::object::{Hresult, S_OK, This};
 use crate::xbox::resource::tests::{committed_buffer, title_bytes, wait_fence};
-use crate::xbox::test_programs::{FIXED_SAMPLER_PROGRAM, FIXED_SAMPLES, SAMPLED_SIZE, installed};
+use crate::xbox::test_programs::{
+    FIXED_SAMPLER_PROGRAM, FIXED_SAMPLES, SAMPLED_SIZE, TYPED_WRITE_PROGRAM, installed,
+};
 use crate::xbox::testing::{Status, device, iid, method, release, serial};
 
 type CreateCommitted = extern "system" fn(
@@ -186,6 +189,76 @@ fn a_compute_program_samples_with_the_fixed_samplers_of_its_table() {
     );
     runner.release();
     for object in [pipeline, heap, result, texture] {
+        release(object, 1);
+    }
+    release(device, 1);
+}
+
+/// Element `i` of the typed source: `(i 16, i 32 + 1, 191, 2 (i 8 + 2))`
+/// over 255, each exact as 8-bit UNORM once halved where the program
+/// halves it.
+fn source(i: u32) -> [f32; 4] {
+    let unorm = |n: u32| f32::from(u8::try_from(n).unwrap()) / 255.0;
+    [
+        unorm(i * 16),
+        unorm(i * 32 + 1),
+        unorm(191),
+        2.0 * unorm(i * 8 + 2),
+    ]
+}
+
+/// A source buffer of four RGBA32F elements, a raw result and an RGBA8
+/// destination, viewed at entries 0, 1 and 2 of a new view heap: the
+/// heap, its start, and the three buffers.
+fn typed_views(device: This) -> (This, u64, [This; 3]) {
+    let buffers = [0; 3].map(|_| committed_buffer(device, 256));
+    for buffer in buffers {
+        title_bytes(address(buffer), 256).fill(0);
+    }
+    for i in 0..4u32 {
+        let at = address(buffers[0]) + u64::from(i) * 16;
+        let bytes: Vec<u8> = source(i).iter().flat_map(|f| f.to_le_bytes()).collect();
+        title_bytes(at, 16).copy_from_slice(&bytes);
+    }
+    let (heap, start) = view_heap(device);
+    // R32G32B32A32_FLOAT and R8G8B8A8_UNORM buffer views of 4 elements.
+    let source_view = [2u32, 1, 0x1688, 0, 0, 0, 4, 0, 0, 0];
+    let destination_view = [28u32, 1, 0, 0, 4, 0, 0, 0, 0, 0];
+    method::<CreateSrv>(device, 0x90)(device, buffers[0], &raw const source_view, start);
+    let create_uav = method::<CreateUav>(device, 0x98);
+    let none = core::ptr::null_mut();
+    create_uav(device, buffers[1], none, &raw const RAW_VIEW, start + 32);
+    create_uav(
+        device,
+        buffers[2],
+        none,
+        &raw const destination_view,
+        start + 64,
+    );
+    (heap, start, buffers)
+}
+
+#[test]
+fn a_program_writing_a_typed_view_writes_its_format_and_the_cpu_reads_it_back() {
+    let _serial = serial();
+    if !installed() {
+        return;
+    }
+    let Some(device) = device() else {
+        return;
+    };
+    let (heap, start, buffers) = typed_views(device);
+    let pipeline = compute_pipeline(device, TYPED_WRITE_PROGRAM);
+    let mut runner = Runner::new(device);
+    runner.dispatch(heap, pipeline, start, 1);
+    for i in 0..4u32 {
+        let expected = [i * 32 + 1, i * 16, i * 8 + 2, 255].map(|b| u8::try_from(b).unwrap());
+        let at = address(buffers[2]) + u64::from(i) * 4;
+        assert_eq!(title_bytes(at, 4), expected, "element {i}");
+    }
+    assert_eq!(word(address(buffers[2]) + 16), 0, "nothing past the view");
+    runner.release();
+    for object in [pipeline, heap].into_iter().chain(buffers) {
         release(object, 1);
     }
     release(device, 1);

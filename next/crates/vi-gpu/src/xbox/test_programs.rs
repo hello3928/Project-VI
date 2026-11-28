@@ -30,6 +30,11 @@ pub(crate) const FLAT_COLOUR: &[u8] = b"a pixel program of one colour";
 /// the raw view 1.
 pub(crate) const FIXED_SAMPLER_PROGRAM: &[u8] = b"a compute program of fixed samplers";
 
+/// A compute program writing a typed view: element `i` of view 2 of its
+/// table is `(y, x, w / 2, 1)` of element `i` of view 0, both typed and
+/// so both unordered access views; four threads.
+pub(crate) const TYPED_WRITE_PROGRAM: &[u8] = b"a compute program writing a typed view";
+
 /// The texture [`FIXED_SAMPLER_PROGRAM`] samples is this wide and high.
 pub(crate) const SAMPLED_SIZE: (u32, u32) = (64, 32);
 
@@ -112,6 +117,18 @@ void main() {
         uint4 c = uint4(round(tex.SampleLevel(s, UV[k], 0) * 255.0));
         result.Store(k * 4, c.x | c.y << 8 | c.z << 16 | c.w << 24);
     }
+}
+";
+
+const TYPED_WRITE_HLSL: &str = r"
+cbuffer UserData : register(b0) { uint4 u[8]; };
+StructuredBuffer<uint> ViewSlots : register(t0, space1);
+[numthreads(4, 1, 1)]
+void main(uint i : SV_DispatchThreadID) {
+    RWBuffer<float4> src = ResourceDescriptorHeap[ViewSlots[u[0].x]];
+    RWBuffer<float4> dst = ResourceDescriptorHeap[ViewSlots[u[0].x + 2]];
+    float4 v = src[i];
+    dst[i] = float4(v.y, v.x, v.w * 0.5, 1.0);
 }
 ";
 
@@ -275,6 +292,16 @@ fn programs() -> Option<Vec<(&'static [u8], Translated)>> {
         (
             FIXED_SAMPLER_PROGRAM,
             made(FIXED_SAMPLER_HLSL, "cs_6_6", fixed_sampler_interface())?,
+        ),
+        (
+            TYPED_WRITE_PROGRAM,
+            made(
+                TYPED_WRITE_HLSL,
+                "cs_6_6",
+                // In a program that writes a typed view, every typed view
+                // is written, as the translator marks them.
+                table_interface(5, &[(ViewKind::Typed, 0, true), (ViewKind::Typed, 2, true)]),
+            )?,
         ),
     ])
 }
