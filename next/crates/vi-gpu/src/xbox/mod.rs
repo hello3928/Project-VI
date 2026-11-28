@@ -16,6 +16,7 @@
 //!   resource takes; `resources`: the device's table of them;
 //!   `page_views`: the page table's views of title memory; `formats`: the
 //!   console's format numbers on the host.
+//! - `root_serialize`: `D3D12SerializeVersionedRootSignature`.
 //! - `pipeline`: root signatures and pipeline states; `pipeline_state`:
 //!   a graphics pipeline's fixed-function state; `pipeline_build`: the
 //!   thread that makes host pipelines with the installed translator
@@ -59,6 +60,7 @@ pub(crate) mod present;
 pub(crate) mod queue;
 pub(crate) mod resource;
 pub(crate) mod resources;
+pub(crate) mod root_serialize;
 pub(crate) mod targets;
 #[cfg(test)]
 pub(crate) mod test_programs;

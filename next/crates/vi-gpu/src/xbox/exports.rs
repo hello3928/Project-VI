@@ -5,7 +5,7 @@
 //! crate, and this crate does not depend on `vi-hle`; so the table is
 //! here and the resolver chain consults it (see [`lookup`]).
 
-use crate::xbox::device;
+use crate::xbox::{device, root_serialize};
 
 /// The DLL these exports belong to, as titles import it.
 pub const DLL: &str = "d3d12_xs.dll";
@@ -71,6 +71,10 @@ pub const EXPORTS: &[GpuExport] = &[
         "D3D12ConfigureVirtualMemoryX",
         device::configure_virtual_memory as *const (),
     ),
+    function(
+        "D3D12SerializeVersionedRootSignature",
+        root_serialize::serialize_versioned as *const (),
+    ),
     function("D3D12XboxCreateDevice", device::create_device as *const ()),
     GpuExport {
         name: "IID_ID3D12Device",
@@ -110,6 +114,7 @@ mod tests {
         assert_eq!(create.kind(), ExportKind::Function);
         assert_ne!(create.address(), 0);
         assert!(lookup("d3d12_xs", "IID_ID3D12Device").is_some());
+        assert!(lookup(DLL, "D3D12SerializeVersionedRootSignature").is_some());
         assert!(lookup("d3d12.dll", "D3D12XboxCreateDevice").is_none());
         assert!(lookup(DLL, "D3D12CreateDevice").is_none());
     }
