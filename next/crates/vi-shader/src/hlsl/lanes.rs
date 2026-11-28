@@ -1,0 +1,634 @@
+//! Ops that depend on how lanes form a wave: ballots, wave tests, lane
+//! reads and writes, the lane index (`v_mbcnt`), DPP, `v_permlane16`,
+//! `ds_swizzle` and `ds_bpermute`; and which values are the same in every
+//! lane.
+//!
+//! Lane reads use `WaveReadLaneAt` with the host lane: rows of 16 and
+//! groups of 32 lie within a host wave of 32 lanes, so DPP, permlanes and
+//! swizzles are exact everywhere. A source lane the host is not running
+//! (the console's inactive lanes) reads as out of range, from a ballot of
+//! the running lanes. What needs the other half of a split 64-lane wave
+//! (a ballot's other dword, a lane read across halves, the first active
+//! lane where the other half may hold it) is refused or, with
+//! [`super::Options::approximate_halves`], reads as if the other half were
+//! inactive. A `v_readfirstlane_b32` of a waterfall loop reads the lane's
+//! own value (the loop then runs once), and one of a value that is the
+//! same in every lane is that value.
+
+use super::emit::{Cx, OpOut, op_reg};
+use super::text::hex;
+use super::valu::{self, V};
+use super::{Halves, HostWave, Refusal, bools};
+use crate::cfg::BlockId;
+use crate::ir::{Op, OpClass, OpRef, RegFile, ValueId};
+use crate::isa::{Dpp8, Dpp16, Fields, Instruction, ValuExt};
+use crate::structure::{Bool, BranchKind, LaneExit, LaneOpKind};
+
+/// Rounds of the uniformity analysis.
+const MAX_UNIFORM_ROUNDS: usize = 64;
+
+/// Fails on a split wave unless the approximation is allowed.
+pub(super) fn cross(cx: &Cx<'_>, kind: LaneOpKind) -> Result<(), Refusal> {
+    if cx.halves == Halves::Split && !cx.p.options.approximate_halves {
+        return Err(Refusal::CrossHalf(kind));
+    }
+    Ok(())
+}
+
+/// The lanes running the current op on the host.
+fn active(cx: &mut Cx<'_>) -> Result<Bool, Refusal> {
+    let reach = cx.reach();
+    match cx.guard {
+        Some(g) => cx
+            .bools
+            .and(reach, g)
+            .map_err(|_| Refusal::Flow("a lane condition too large")),
+        _ => Ok(reach),
+    }
+}
+
+/// Fails unless every lane with `bits` set is running here.
+fn all_running(cx: &mut Cx<'_>, bits: Bool, what: &'static str) -> Result<(), Refusal> {
+    let too = |_| Refusal::Flow("a lane condition too large");
+    let a = active(cx)?;
+    // A wave running here meets the uniform conditions of getting here.
+    let here = cx.bools.exists_lane(a).map_err(too)?;
+    let within = cx.bools.and(bits, here).map_err(too)?;
+    let ok = cx.bools.implies(within, a).map_err(too)?;
+    if ok {
+        Ok(())
+    } else {
+        Err(Refusal::Form {
+            op: cx.cur_name(),
+            what,
+        })
+    }
+}
+
+/// Whether some lane of the wave has `bits` (a wave test as data).
+pub(super) fn wave_any(
+    cx: &mut Cx<'_>,
+    _at: OpRef,
+    bits: Bool,
+    kind: LaneOpKind,
+) -> Result<String, Refusal> {
+    cross(cx, kind)?;
+    all_running(cx, bits, "a wave test of lanes not running")?;
+    let e = bools::expr(cx, bits)?;
+    let t = cx.out.temp();
+    cx.out
+        .line(&format!("bool {t} = WaveActiveAnyTrue({e});"))?;
+    Ok(t)
+}
+
+/// Dword `dword` of a derived mask, as data: a ballot.
+pub(super) fn ballot(cx: &mut Cx<'_>, v: ValueId) -> Result<String, Refusal> {
+    let (lo, hi, bits) = *cx
+        .masks
+        .get(&v)
+        .ok_or(Refusal::Inconsistent("a ballot of data"))?;
+    let high = v == hi && v != lo;
+    all_running(cx, bits, "a ballot of lanes not running")?;
+    let e = bools::expr(cx, bits)?;
+    let b = cx.out.temp();
+    cx.out
+        .line(&format!("uint4 {b} = WaveActiveBallot({e});"))?;
+    Ok(match (cx.halves, high) {
+        (Halves::Whole | Halves::Single, false) => format!("{b}.x"),
+        (Halves::Whole, true) => format!("{b}.y"),
+        (Halves::Single, true) => "0u".into(),
+        (Halves::Split, _) => {
+            cross(cx, LaneOpKind::Ballot)?;
+            format!("(vi_half() == {}u ? {b}.x : 0u)", u32::from(high))
+        }
+    })
+}
+
+/// Lanes per host wave the program addresses: 32 unless it runs whole on
+/// a 64-lane host.
+fn host_lanes(cx: &Cx<'_>) -> u32 {
+    if cx.halves == Halves::Whole && cx.wave64 && cx.p.options.host_wave == HostWave::Lanes64 {
+        64
+    } else {
+        32
+    }
+}
+
+/// `own` read from host lane `src` where `valid` and the lane runs, else
+/// `fallback`; and the name of that condition. Wave operations sit in
+/// statements of their own: HLSL 2021 does not evaluate the right side of
+/// `&&` and `?:` in every lane.
+fn read_lane(
+    cx: &mut Cx<'_>,
+    own: &str,
+    src: &str,
+    valid: &str,
+    fallback: &str,
+    out: &mut OpOut,
+) -> (String, String) {
+    let running = cx.out.temp();
+    let t = cx.out.temp();
+    let ok = cx.out.temp();
+    let r = cx.out.temp();
+    out.pure
+        .push(format!("uint4 {running} = WaveActiveBallot(true);"));
+    out.pure.push(format!("uint {t} = {src};"));
+    out.pure
+        .push(format!("uint {r} = WaveReadLaneAt({own}, {t});"));
+    out.pure
+        .push(format!("bool {ok} = ({valid}) && vi_in({running}, {t});"));
+    (format!("({ok} ? {r} : {fallback})"), ok)
+}
+
+/// Source 0 of a DPP op, read from the lane its control selects; lanes
+/// whose source is out of range keep their destination unless
+/// `bound_ctrl` reads 0.
+pub(super) fn dpp_source(
+    cx: &mut Cx<'_>,
+    x: &V<'_>,
+    own: &str,
+    out: &mut OpOut,
+) -> Result<String, Refusal> {
+    match x.fields.ext {
+        Some(ValuExt::Dpp16(d)) => dpp16(cx, x, d, own, out),
+        Some(ValuExt::Dpp8(d)) => Ok(dpp8(cx, d, own, out)),
+        _ => Ok(own.to_owned()),
+    }
+}
+
+#[allow(
+    clippy::many_single_char_names,
+    reason = "sources are named as the ISA names them: a, b, c"
+)]
+/// The host lane a DPP16 control reads for lane `l`, and when it is in
+/// range; `None` for controls GFX10 does not have.
+fn dpp16_lane(c: u32, l: &str) -> Option<(String, String)> {
+    Some(match c {
+        0x000..=0x0FF => (
+            format!("(({l} & ~3u) | (({} >> (2u * ({l} & 3u))) & 3u))", hex(c)),
+            "true".to_owned(),
+        ),
+        0x101..=0x10F => {
+            let n = c & 15;
+            (
+                format!("({l} + {n}u)"),
+                format!("(({l} & 15u) + {n}u < 16u)"),
+            )
+        }
+        0x111..=0x11F => {
+            let n = c & 15;
+            (format!("({l} - {n}u)"), format!("(({l} & 15u) >= {n}u)"))
+        }
+        0x121..=0x12F => {
+            let n = c & 15;
+            (
+                format!("(({l} & ~15u) | ((({l} & 15u) + 16u - {n}u) & 15u))"),
+                "true".into(),
+            )
+        }
+        0x140 => (
+            format!("(({l} & ~15u) | (15u - ({l} & 15u)))"),
+            "true".into(),
+        ),
+        0x141 => (format!("(({l} & ~7u) | (7u - ({l} & 7u)))"), "true".into()),
+        0x150..=0x15F => (format!("(({l} & ~15u) | {}u)", c & 15), "true".into()),
+        0x160..=0x16F => (format!("({l} ^ {}u)", c & 15), "true".into()),
+        _ => return None,
+    })
+}
+
+fn dpp16(
+    cx: &mut Cx<'_>,
+    x: &V<'_>,
+    d: Dpp16,
+    own: &str,
+    out: &mut OpOut,
+) -> Result<String, Refusal> {
+    let l = "vi_hlane()";
+    let (src, valid) = dpp16_lane(u32::from(d.ctrl), l).ok_or(Refusal::Form {
+        op: x.name,
+        what: "a DPP control",
+    })?;
+    let fallback = if d.bound_ctrl { "0u" } else { own };
+    let (value, ok) = read_lane(cx, own, &src, &valid, fallback, out);
+    let mut enable = Vec::new();
+    if !d.bound_ctrl {
+        enable.push(ok);
+    }
+    if d.row_mask != 0xF {
+        enable.push(format!(
+            "((({} >> (({l} >> 4) & 3u)) & 1u) != 0u)",
+            d.row_mask
+        ));
+    }
+    if d.bank_mask != 0xF {
+        enable.push(format!(
+            "((({} >> (({l} >> 2) & 3u)) & 1u) != 0u)",
+            d.bank_mask
+        ));
+    }
+    if !enable.is_empty() {
+        out.enable = Some(enable.join(" && "));
+    }
+    Ok(value)
+}
+
+fn dpp8(cx: &mut Cx<'_>, d: Dpp8, own: &str, out: &mut OpOut) -> String {
+    let l = "vi_hlane()";
+    let src = format!(
+        "(({l} & ~7u) | (({} >> (3u * ({l} & 7u))) & 7u))",
+        hex(d.sel)
+    );
+    read_lane(cx, own, &src, "true", "0u", out).0
+}
+
+/// The lane ops of the vector ALU; `None` for other ops.
+pub(super) fn valu(cx: &mut Cx<'_>, x: &V<'_>) -> Result<Option<OpOut>, Refusal> {
+    Ok(Some(match x.name {
+        "v_readfirstlane_b32" => read_first(cx, x)?,
+        "v_readlane_b32" => read_lane_op(cx, x)?,
+        "v_writelane_b32" => write_lane(cx, x)?,
+        "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => mbcnt(cx, x)?,
+        "v_permlane16_b32" | "v_permlanex16_b32" => permlane(cx, x)?,
+        _ => return Ok(None),
+    }))
+}
+
+fn src_value(cx: &Cx<'_>, x: &V<'_>, k: usize) -> Result<ValueId, Refusal> {
+    let o = x
+        .fields
+        .src
+        .get(k)
+        .copied()
+        .flatten()
+        .ok_or(Refusal::Inconsistent("a lane op source"))?;
+    let reg = op_reg(o, 0).ok_or(Refusal::Form {
+        op: x.name,
+        what: "a constant source",
+    })?;
+    cx.p.ir
+        .read(x.op, reg)
+        .ok_or(Refusal::Inconsistent("a lane op read"))
+}
+
+fn sgpr_dst(cx: &Cx<'_>, x: &V<'_>) -> Result<Option<ValueId>, Refusal> {
+    valu::dst_value(cx, x, 0)
+}
+
+fn read_first(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
+    let mut out = OpOut {
+        unguarded: true,
+        ..OpOut::default()
+    };
+    let Some(dst) = sgpr_dst(cx, x)? else {
+        return Ok(out);
+    };
+    let o = x.fields.src[0].ok_or(Refusal::Inconsistent("v_readfirstlane source"))?;
+    let s = cx.operand(x.op, o, 0)?;
+    let uniform = op_reg(o, 0).is_none()
+        || src_value(cx, x, 0).is_ok_and(|v| cx.uniform.get(v.index()) == Some(&true));
+    if cx.waterfall_reads.contains(&x.at) || uniform {
+        out.def(dst, s);
+        return Ok(out);
+    }
+    cross(cx, LaneOpKind::ReadFirstLane)?;
+    let e = match cx.guard.filter(|&g| g != Bool::TRUE) {
+        None => format!("WaveReadLaneFirst({s})"),
+        Some(g) => {
+            let g = bools::expr(cx, g)?;
+            format!("WaveReadLaneAt({s}, vi_first_lane(WaveActiveBallot({g})))")
+        }
+    };
+    out.def(dst, e);
+    Ok(out)
+}
+
+fn read_lane_op(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
+    let mut out = OpOut {
+        unguarded: true,
+        ..OpOut::default()
+    };
+    let Some(dst) = sgpr_dst(cx, x)? else {
+        return Ok(out);
+    };
+    let s = cx.operand(
+        x.op,
+        x.fields.src[0].ok_or(Refusal::Inconsistent("v_readlane source"))?,
+        0,
+    )?;
+    let lane = cx.operand(
+        x.op,
+        x.fields.src[1].ok_or(Refusal::Inconsistent("v_readlane lane"))?,
+        0,
+    )?;
+    if cx.halves == Halves::Split {
+        cross(cx, LaneOpKind::ReadLane)?;
+    }
+    let mask = host_lanes(cx) - 1;
+    out.def(dst, format!("WaveReadLaneAt({s}, {lane} & {mask}u)"));
+    Ok(out)
+}
+
+fn write_lane(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
+    let mut out = OpOut {
+        unguarded: true,
+        ..OpOut::default()
+    };
+    let Some(dst) = valu::dst_value(cx, x, 0)? else {
+        return Ok(out);
+    };
+    let s = cx.operand(
+        x.op,
+        x.fields.src[0].ok_or(Refusal::Inconsistent("v_writelane value"))?,
+        0,
+    )?;
+    let lane = cx.operand(
+        x.op,
+        x.fields.src[1].ok_or(Refusal::Inconsistent("v_writelane lane"))?,
+        0,
+    )?;
+    let old = valu::merge_half(cx, x.op, dst, "0u", false)
+        .map(|_| ())
+        .and_then(|()| old_of(cx, x.op, dst))?;
+    let mask = if cx.wave64 { 63 } else { 31 };
+    out.def(
+        dst,
+        format!("(vi_lane == ({lane} & {mask}u) ? {s} : {old})"),
+    );
+    Ok(out)
+}
+
+fn old_of(cx: &mut Cx<'_>, op: &Op, v: ValueId) -> Result<String, Refusal> {
+    let reg = cx.reg(v)?;
+    let old =
+        cx.p.ir
+            .keeps(op)
+            .iter()
+            .find(|u| u.reg == reg)
+            .map(|u| u.value)
+            .or_else(|| cx.p.ir.read(op, reg));
+    old.map_or(Ok("0u".into()), |o| cx.val(o))
+}
+
+fn mbcnt(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
+    let mut out = OpOut::default();
+    let mask = cx.operand(
+        x.op,
+        x.fields.src[0].ok_or(Refusal::Inconsistent("v_mbcnt mask"))?,
+        0,
+    )?;
+    let add = valu::source(cx, x, 1, super::valu_ops::Ty::U32, &mut out)?;
+    let below = if x.name.contains("_lo_") {
+        "(vi_lane < 32u ? (1u << vi_lane) - 1u : 0xFFFFFFFFu)"
+    } else {
+        "(vi_lane < 32u ? 0u : (1u << (vi_lane - 32u)) - 1u)"
+    };
+    valu::write(
+        cx,
+        x,
+        super::valu_ops::Ty::U32,
+        &format!("countbits({mask} & {below}) + {add}"),
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+fn permlane(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
+    let mut out = OpOut::default();
+    let own = cx.operand(
+        x.op,
+        x.fields.src[0].ok_or(Refusal::Inconsistent("v_permlane source"))?,
+        0,
+    )?;
+    let s1 = cx.operand(
+        x.op,
+        x.fields.src[1].ok_or(Refusal::Inconsistent("v_permlane select"))?,
+        0,
+    )?;
+    let s2 = cx.operand(
+        x.op,
+        x.fields.src[2].ok_or(Refusal::Inconsistent("v_permlane select"))?,
+        0,
+    )?;
+    let l = "vi_hlane()";
+    let sel = format!(
+        "((({l} & 15u) < 8u ? {s1} >> (4u * ({l} & 7u)) : {s2} >> (4u * ({l} & 7u))) & 15u)"
+    );
+    let row = if x.name == "v_permlanex16_b32" {
+        format!("(({l} & ~15u) ^ 16u)")
+    } else {
+        format!("({l} & ~15u)")
+    };
+    let bound = x.fields.mods.opsel & 2 != 0;
+    let old = match valu::dst_value(cx, x, 0)? {
+        Some(d) => old_of(cx, x.op, d)?,
+        None => "0u".into(),
+    };
+    let fallback = if bound { "0u".to_owned() } else { old };
+    let (value, _) = read_lane(
+        cx,
+        &own,
+        &format!("({row} | {sel})"),
+        "true",
+        &fallback,
+        &mut out,
+    );
+    valu::write(cx, x, super::valu_ops::Ty::U32, &value, &mut out)?;
+    Ok(out)
+}
+
+/// `ds_swizzle_b32` and `ds_bpermute_b32`.
+pub(super) fn ds_lanes(
+    cx: &mut Cx<'_>,
+    _at: OpRef,
+    op: &Op,
+    inst: &Instruction,
+) -> Result<OpOut, Refusal> {
+    let Fields::Ds(d) = inst.fields else {
+        return Err(Refusal::Inconsistent("a DS op without DS fields"));
+    };
+    let mut out = OpOut::default();
+    let dst = d
+        .dst
+        .and_then(|o| op_reg(o, 0))
+        .and_then(|r| cx.p.ir.write(op, r));
+    let Some(dst) = dst else {
+        return Ok(out);
+    };
+    let l = "vi_hlane()";
+    let (own, src) = match inst.name() {
+        "ds_swizzle_b32" => {
+            let own = cx.operand(
+                op,
+                d.addr.ok_or(Refusal::Inconsistent("ds_swizzle source"))?,
+                0,
+            )?;
+            let offset = u32::from(d.offset0) | u32::from(d.offset1) << 8;
+            (own, swizzle_lane(l, offset)?)
+        }
+        "ds_bpermute_b32" => {
+            let addr = cx.operand(
+                op,
+                d.addr.ok_or(Refusal::Inconsistent("ds_bpermute address"))?,
+                0,
+            )?;
+            let own = cx.operand(
+                op,
+                d.data[0].ok_or(Refusal::Inconsistent("ds_bpermute data"))?,
+                0,
+            )?;
+            if cx.halves == Halves::Split {
+                cross(cx, LaneOpKind::Permute)?;
+            }
+            let mask = host_lanes(cx) - 1;
+            (
+                own,
+                format!(
+                    "((({addr} + {}u) >> 2) & {mask}u)",
+                    u32::from(d.offset0) | u32::from(d.offset1) << 8
+                ),
+            )
+        }
+        name => return Err(Refusal::Opcode(name)),
+    };
+    let (value, _) = read_lane(cx, &own, &src, "true", "0u", &mut out);
+    out.def(dst, value);
+    Ok(out)
+}
+
+fn swizzle_lane(l: &str, offset: u32) -> Result<String, Refusal> {
+    if offset >= 0xE000 {
+        return Err(Refusal::Form {
+            op: "ds_swizzle_b32",
+            what: "an FFT or rotate mode",
+        });
+    }
+    if offset & 0x8000 != 0 {
+        return Ok(format!(
+            "(({l} & ~3u) | (({} >> (2u * ({l} & 3u))) & 3u))",
+            hex(offset & 0xFF)
+        ));
+    }
+    let (and, or, xor) = (offset & 0x1F, offset >> 5 & 0x1F, offset >> 10 & 0x1F);
+    Ok(format!(
+        "(({l} & ~31u) | ((({l} & {and}u) | {or}u) ^ {xor}u))"
+    ))
+}
+
+/// Which values are the same in every lane, optimistically, refined to a
+/// fixed point.
+pub(super) fn find_uniform(cx: &mut Cx<'_>) -> Result<(), Refusal> {
+    let ir = cx.p.ir;
+    let group_input = cx.stage == super::Stage::Mesh;
+    for u in ir.inputs() {
+        // A mesh program's v5 is the group id times the group size.
+        let uniform = group_input && u.reg == crate::ir::Reg::vgpr(5);
+        if u.reg.file() == RegFile::Vector && !uniform {
+            set(&mut cx.uniform, u.value, false);
+        }
+    }
+    for _ in 0..MAX_UNIFORM_ROUNDS {
+        let mut changed = false;
+        for &b in cx.p.cfg.reverse_post_order() {
+            changed |= uniform_block(cx, b)?;
+        }
+        if !changed {
+            return Ok(());
+        }
+    }
+    Err(Refusal::Inconsistent("uniformity did not settle"))
+}
+
+fn set(u: &mut [bool], v: ValueId, to: bool) -> bool {
+    match u.get_mut(v.index()) {
+        Some(slot) if *slot && !to => {
+            *slot = false;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn divergent_join(cx: &Cx<'_>, b: BlockId) -> bool {
+    let Some(block) = cx.p.ir.block(b) else {
+        return true;
+    };
+    block.preds.iter().any(|p| {
+        matches!(
+            cx.p.structured.blocks().get(p.index()).map(|l| l.exit),
+            Some(LaneExit::Branch {
+                kind: BranchKind::Lane,
+                ..
+            })
+        )
+    })
+}
+
+fn uniform_block(cx: &mut Cx<'_>, b: BlockId) -> Result<bool, Refusal> {
+    let ir = cx.p.ir;
+    let block = ir.block(b).ok_or(Refusal::Inconsistent("a block"))?;
+    let mut changed = false;
+    let join = divergent_join(cx, b);
+    for phi in &block.phis {
+        let args_uniform = ir
+            .args(phi)
+            .iter()
+            .all(|a| cx.uniform.get(a.value.index()) == Some(&true));
+        if join || !args_uniform {
+            changed |= set(&mut cx.uniform, phi.value, false);
+        }
+    }
+    let lanes =
+        cx.p.structured
+            .blocks()
+            .get(b.index())
+            .map(|l| l.guards.clone())
+            .unwrap_or_default();
+    for (i, op) in block.ops.iter().enumerate() {
+        let at = OpRef {
+            block: b,
+            op: u32::try_from(i).unwrap_or(u32::MAX),
+        };
+        let uniform = op_uniform(cx, at, op, lanes.get(i).copied().flatten());
+        if !uniform {
+            for w in ir.writes(op) {
+                let scalar_result = w.reg.file() != RegFile::Vector && op.class == OpClass::Vector;
+                let keep = scalar_result && !cx.waterfall_reads.contains(&at);
+                if !keep {
+                    changed |= set(&mut cx.uniform, w.value, false);
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
+
+fn op_uniform(cx: &Cx<'_>, at: OpRef, op: &Op, guard: Option<Bool>) -> bool {
+    let ir = cx.p.ir;
+    if cx.waterfall_reads.contains(&at) {
+        return false;
+    }
+    let lane_dependent = cx.lane_ops.get(&at).is_some_and(|k| {
+        k.iter().any(|k| {
+            matches!(
+                k,
+                LaneOpKind::LaneIndex
+                    | LaneOpKind::Permute
+                    | LaneOpKind::Dpp
+                    | LaneOpKind::WriteLane
+            )
+        })
+    });
+    if lane_dependent || matches!(op.class, OpClass::Interp) {
+        return false;
+    }
+    if let Some(g) = guard
+        && !cx.bools.is_uniform(g)
+    {
+        return false;
+    }
+    ir.reads(op)
+        .iter()
+        .filter(|u| !u.reg.is_exec())
+        .all(|u| cx.is_mask(u.value) || cx.uniform.get(u.value.index()) == Some(&true))
+}

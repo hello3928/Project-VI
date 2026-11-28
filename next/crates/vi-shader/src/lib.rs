@@ -15,10 +15,21 @@
 //! Everything here reads untrusted input: sizes and counts are checked
 //! against named limits, and malformed data is an error, never a panic.
 
-#![forbid(unsafe_code)]
+// Unsafe code is forbidden, except in the DXC wrapper (`dxc`), which
+// loads Microsoft's compiler DLLs and calls their COM interfaces. With
+// the `dxc` feature off, the crate forbids it outright.
+#![cfg_attr(not(feature = "dxc"), forbid(unsafe_code))]
+#![cfg_attr(feature = "dxc", deny(unsafe_code))]
 
 pub mod cfg;
 pub mod container;
+#[cfg(feature = "dxc")]
+#[allow(
+    unsafe_code,
+    reason = "loads the DXC DLLs and calls their COM interfaces"
+)]
+pub mod dxc;
+pub mod hlsl;
 pub mod ir;
 pub mod isa;
 pub mod resource;

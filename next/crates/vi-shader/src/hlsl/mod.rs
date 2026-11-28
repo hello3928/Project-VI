@@ -1,0 +1,190 @@
+//! HLSL output: a structured, resource-traced program as HLSL source for
+//! a vertex, pixel, compute or mesh shader, following the binding
+//! contract (`docs/shader-abi.md`), and the [`Interface`] it declares.
+//!
+//! The program stays in SSA form: every value is a `uint` named after its
+//! [`ValueId`] (`x12`), assigned where it is defined; phis are copies on
+//! the edges into their block. Lane masks have no data form: a mask is the
+//! lane's own bit ([`crate::structure::Bool`]), built from atoms that are
+//! either expressions over values or `bool`s assigned where they arise
+//! (`a3`). A vector op runs in every lane that reaches it; its guard picks
+//! the new or the kept value, and only side effects (stores, atomics,
+//! exports) sit under an `if`. Control flow is rebuilt as `if`/`else` and
+//! `for (;;)` with `break` and `continue` ([`flow`]).
+//!
+//! Lanes: a 64-lane program on a 32-lane host runs as two 32-lane halves
+//! ([`Halves`]). Operations within a row, a quad or a half are exact;
+//! those that exchange across the halves are refused
+//! ([`Refusal::CrossHalf`]) unless [`Options::approximate_halves`] lets
+//! each half act as if the other were inactive. Graphics stages, and
+//! groups of at most 32 threads, use one half only, which the console
+//! itself can run (a wave with half its lanes), so they are exact.
+//!
+//! Relies on the front end ([`crate::ir`], [`crate::structure`],
+//! [`crate::resource`]); does not compile (see [`crate::dxc`]).
+
+mod bools;
+mod emit;
+mod flow;
+mod image;
+mod interface;
+mod lanes;
+mod memory;
+mod prelude;
+mod refusal;
+mod salu;
+mod stage;
+mod text;
+mod valu;
+mod valu_ops;
+
+#[cfg(all(test, feature = "dxc"))]
+mod census_tests;
+#[cfg(all(test, feature = "dxc"))]
+#[allow(unsafe_code, reason = "the D3D12 test host calls D3D12")]
+mod gpu_host;
+#[cfg(all(test, feature = "dxc"))]
+mod gpu_tests;
+
+#[cfg(test)]
+mod tests;
+
+pub use interface::{
+    ABI_VERSION, FIRST_PROGRAM_CONSTANT, HOST_CONSTANT_DWORDS, HostConstant, Interface,
+    MAX_USER_DATA, MeshLimits, PixelOutput, SamplerUse, Stage, TextureDim, UserData, UserSource,
+    VertexInput, ViewKind, ViewUse, program_hash,
+};
+pub use refusal::Refusal;
+
+use crate::cfg::Cfg;
+use crate::container::{NativeProgram, ShaderContainer, SignatureElement};
+use crate::ir::{Ir, IrOptions};
+use crate::isa::Program;
+use crate::resource;
+use crate::structure::Structured;
+
+/// The largest HLSL source written.
+pub const MAX_SOURCE_BYTES: usize = 16 << 20;
+/// Host constants (`b1, space1`): eight dwords.
+pub const MAX_HOST_CONSTANTS: usize = 8;
+/// User-data dwords (`b0`): 32 root constants.
+pub const MAX_USER_DWORDS: u8 = 32;
+
+/// Lanes per wave on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostWave {
+    /// 32 lanes (NVIDIA, Intel; AMD in wave32 mode).
+    Lanes32,
+    /// 64 lanes (AMD in wave64 mode).
+    Lanes64,
+}
+
+/// How a 64-lane program runs on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Halves {
+    /// The host has the program's wave size.
+    Whole,
+    /// A 32-lane host runs the console wave's lanes 0-31 only: graphics
+    /// stages, and groups of at most 32 threads.
+    Single,
+    /// A 32-lane host runs the console wave as two halves.
+    Split,
+}
+
+/// Translation options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Options {
+    /// The host's wave size.
+    pub host_wave: HostWave,
+    /// Lets a half of a split 64-lane wave act as if the other half were
+    /// inactive, instead of refusing ops that exchange across the halves.
+    pub approximate_halves: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            host_wave: HostWave::Lanes32,
+            approximate_halves: false,
+        }
+    }
+}
+
+/// The signatures of the container a program came from.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Signatures<'a> {
+    /// `ISG1`.
+    pub inputs: &'a [SignatureElement],
+    /// `OSG1`.
+    pub outputs: &'a [SignatureElement],
+    /// `PSG1`.
+    pub primitive_outputs: &'a [SignatureElement],
+}
+
+impl<'a> Signatures<'a> {
+    /// The signatures of `c`.
+    #[must_use]
+    pub fn of(c: &'a ShaderContainer) -> Self {
+        Signatures {
+            inputs: &c.inputs,
+            outputs: &c.outputs,
+            primitive_outputs: &c.primitive_outputs,
+        }
+    }
+}
+
+/// A translated program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Translation {
+    /// The HLSL source.
+    pub source: String,
+    /// What it declares.
+    pub interface: Interface,
+}
+
+impl Translation {
+    /// The arguments DXC compiles the source with (beside entry point and
+    /// profile): HLSL 2021, f32 denormals flushed as the console's float
+    /// mode does, 64-bit integers and full optimisation.
+    #[must_use]
+    pub fn compile_arguments() -> &'static [&'static str] {
+        &["-HV", "2021", "-denorm", "ftz", "-O3", "-Qstrip_reflect"]
+    }
+}
+
+/// Translates `program` (with its container's signatures) to HLSL.
+///
+/// # Errors
+///
+/// [`Refusal`] with the reason when the program, or something in it, has
+/// no translation.
+pub fn translate(
+    program: &NativeProgram,
+    signatures: Signatures<'_>,
+    options: &Options,
+) -> Result<Translation, Refusal> {
+    let code = program.patched_code();
+    let decoded = Program::decode(&code, program.wave)?;
+    let cfg = Cfg::build(&decoded)?;
+    let ir = Ir::build(
+        &decoded,
+        &cfg,
+        IrOptions {
+            vgprs: program.vgprs.max(1),
+        },
+    )?;
+    let structured = Structured::build(&decoded, &cfg, &ir)?;
+    let resources = resource::trace(&decoded, &ir, program.stage, &program.user_data)?;
+    let parts = emit::Parts {
+        native: program,
+        code: &code,
+        program: &decoded,
+        cfg: &cfg,
+        ir: &ir,
+        structured: &structured,
+        resources: &resources,
+        signatures,
+        options: *options,
+    };
+    emit::emit(&parts)
+}

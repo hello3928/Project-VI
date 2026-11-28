@@ -624,7 +624,7 @@ impl<'a> Tracer<'a> {
         self.params.iter().find_map(|p| {
             let first = u32::from(self.stage.user_sgpr(p.user_data));
             let n = u32::from(sgpr);
-            (first <= n && n < first.saturating_add(p.sgprs)).then_some(ParamRef {
+            (first <= n && n < first.saturating_add(p.sgprs)).then(|| ParamRef {
                 slot: p.slot,
                 kind: p.kind,
                 dword: n - first,

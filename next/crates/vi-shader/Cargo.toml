@@ -7,9 +7,20 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["dxc"]
+# The DXC wrapper (`dxc`): loads dxcompiler.dll and dxil.dll, the crate's
+# only unsafe code. Without it the crate forbids unsafe code.
+dxc = ["dep:windows"]
+
 [dependencies]
 thiserror.workspace = true
 tracing.workspace = true
+# DXC's COM interfaces and DLL loading, for the `dxc` feature.
+windows = { workspace = true, optional = true, features = [
+    "Win32_Graphics_Direct3D_Dxc",
+    "Win32_System_LibraryLoader",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

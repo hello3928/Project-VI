@@ -1,0 +1,1034 @@
+//! Memory: scalar loads, buffer and global accesses, LDS, and where each
+//! descriptor comes from.
+//!
+//! A descriptor loaded from a table (`s_load` at a table base plus a
+//! constant or computed offset) is not loaded: each dword the load would
+//! write holds its own byte address instead, and an access through it
+//! reads `ResourceDescriptorHeap[ViewSlots[address / 32]]` (samplers:
+//! `/ 16`). Those dwords may be copied and patched by scalar ops but never
+//! read as data ([`check_descriptor_values`]). A buffer descriptor in
+//! registers (built around a root descriptor's address, or loaded as data)
+//! is decoded where it is used: base, stride and records, and the access
+//! goes through the page table to the section holding the address. Loads
+//! from the program's own code (constant tables after it, through
+//! `s_getpc_b64`) read a copy of the code. LDS is group-shared memory,
+//! bounds checked as the console does (reads 0, writes dropped).
+
+use std::collections::{HashMap, HashSet};
+
+use super::Refusal;
+use super::emit::{Cx, OpOut, Reader, op_reg};
+use super::interface::{HostConstant, UserSource, ViewKind};
+use super::text::hex;
+use crate::container::RootKind;
+use crate::ir::{Op, OpClass, OpRef, Reg, ValueId};
+use crate::isa::shape::{BufferKind, FlatKind, Shape, SmemKind};
+use crate::isa::{Buffer, Fields, Flat, Instruction, Operand};
+use crate::resource::{Base, Role, Source};
+
+/// The high dword `s_getpc_b64` gives: no title address has it, so an
+/// address with it is in the program's code.
+pub(super) const CODE_HIGH: u32 = 0xC0DE_0000;
+
+/// Where an access's descriptor comes from.
+#[derive(Debug, Clone)]
+pub(super) enum Desc {
+    /// In a table: the expression of its byte address, the user-data
+    /// dword of the table base, and its constant byte offset in the table
+    /// where the code fixes it.
+    Table {
+        address: String,
+        table: u8,
+        offset: Option<i64>,
+    },
+    /// In registers: the values of its dwords.
+    Words(Vec<ValueId>),
+    /// Constants in the code.
+    Constant([u32; 4]),
+}
+
+/// The descriptor loads, by op, and the table each reads.
+fn descriptor_loads(cx: &Cx<'_>) -> HashMap<OpRef, u8> {
+    let res = cx.p.resources;
+    let mut out = HashMap::new();
+    for u in res.uses() {
+        let Source::Loaded { load, .. } = u.source else {
+            continue;
+        };
+        if u.role == Role::GlobalBase {
+            continue;
+        }
+        let Some(l) = res.scalar_loads().iter().find(|l| l.at == load) else {
+            continue;
+        };
+        if let Base::UserData {
+            sgpr,
+            param: Some(p),
+        } = l.base
+            && matches!(
+                p.kind,
+                RootKind::Table | RootKind::ResourceHeap | RootKind::SamplerHeap
+            )
+            && let Some(d) = user_dword(cx, sgpr)
+        {
+            out.insert(load, d);
+        }
+    }
+    out
+}
+
+/// The user-data dword SGPR `sgpr` holds.
+fn user_dword(cx: &Cx<'_>, sgpr: u8) -> Option<u8> {
+    let first = cx.p.native.stage.user_sgpr(0);
+    u8::try_from(u16::from(sgpr).checked_sub(first)?).ok()
+}
+
+/// Finds the descriptor loads whose dwords some op reads as data (a
+/// texture's size, a null test): those dwords are loaded from the title's
+/// heap through the page table, at the heap address the host passes.
+pub(super) fn check_descriptor_values(cx: &mut Cx<'_>) -> Result<(), Refusal> {
+    cx.desc_loads = descriptor_loads(cx);
+    let ir = cx.p.ir;
+    let loads: Vec<OpRef> = cx.desc_loads.keys().copied().collect();
+    for at in loads {
+        let op = cx.op_at(at)?;
+        let mut work: Vec<ValueId> = ir.writes(op).iter().map(|w| w.value).collect();
+        let mut seen: HashSet<ValueId> = work.iter().copied().collect();
+        let bound = ir.values().len() + 1;
+        for _ in 0..bound {
+            let Some(v) = work.pop() else {
+                break;
+            };
+            let mut data = false;
+            for r in cx.readers_of(v).to_vec() {
+                let next = match r {
+                    Reader::Phi(p) => vec![p],
+                    Reader::Branch(_) => {
+                        data = true;
+                        Vec::new()
+                    }
+                    Reader::Op(r) => {
+                        let next = descriptor_reader(cx, r)?;
+                        data |= next.is_none();
+                        next.unwrap_or_default()
+                    }
+                };
+                work.extend(next.into_iter().filter(|n| seen.insert(*n)));
+            }
+            if data {
+                cx.desc_data.insert(at);
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a reader of descriptor dwords passes them on to; `None` when it
+/// reads them as data.
+fn descriptor_reader(cx: &Cx<'_>, at: OpRef) -> Result<Option<Vec<ValueId>>, Refusal> {
+    let ir = cx.p.ir;
+    let op = cx.op_at(at)?;
+    match op.class {
+        OpClass::VectorMemory | OpClass::ScalarMemory => Ok(Some(Vec::new())),
+        OpClass::Scalar => {
+            let mut next = Vec::new();
+            for w in ir.writes(op) {
+                if w.reg == Reg::SCC && cx.is_read(w.value) {
+                    return Ok(None);
+                }
+                next.push(w.value);
+            }
+            Ok(Some(next))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The descriptor of `role` at `at`.
+pub(super) fn descriptor(cx: &mut Cx<'_>, at: OpRef, role: Role) -> Result<Desc, Refusal> {
+    let res = cx.p.resources;
+    let u = res
+        .uses()
+        .iter()
+        .find(|u| u.at == at && u.role == role)
+        .ok_or(Refusal::Inconsistent(
+            "an access without a traced descriptor",
+        ))?;
+    match u.source {
+        Source::Loaded { load, first, .. } => {
+            let Some(&table) = cx.desc_loads.get(&load) else {
+                return Err(Refusal::Descriptor("a descriptor loaded from memory"));
+            };
+            let lop = cx.op_at(load)?;
+            let w =
+                cx.p.ir
+                    .writes(lop)
+                    .get(usize::from(first))
+                    .map(|w| w.value)
+                    .ok_or(Refusal::Inconsistent("a descriptor dword"))?;
+            let address = format!("(d{} + {}u)", w.0, 4 * u32::from(first));
+            let offset = res
+                .scalar_loads()
+                .iter()
+                .find(|l| l.at == load)
+                .and_then(|l| match l.offset {
+                    crate::resource::Offset::Constant(c) => Some(c + 4 * i64::from(first)),
+                    crate::resource::Offset::Dynamic { .. } => None,
+                });
+            Ok(Desc::Table {
+                address,
+                table,
+                offset,
+            })
+        }
+        Source::Constant => {
+            let mut words = [0u32; 4];
+            for (slot, o) in words.iter_mut().zip(&u.words) {
+                if let Some(crate::resource::Origin::Constant(c)) = res.origin(*o) {
+                    *slot = c;
+                }
+            }
+            Ok(Desc::Constant(words))
+        }
+        _ => {
+            let words = register_words(cx, at, role)?;
+            let constants: Vec<u32> = words.iter().filter_map(|&w| cx.constant_of(w)).collect();
+            match <[u32; 4]>::try_from(constants.as_slice()) {
+                Ok(c) if role == Role::Sampler => Ok(Desc::Constant(c)),
+                _ => Ok(Desc::Words(words)),
+            }
+        }
+    }
+}
+
+/// The values of a descriptor operand's registers.
+fn register_words(cx: &Cx<'_>, at: OpRef, role: Role) -> Result<Vec<ValueId>, Refusal> {
+    let op = cx.op_at(at)?;
+    let inst = cx.inst(op)?;
+    let operand = rsrc_operand(inst, role).ok_or(Refusal::Inconsistent("a descriptor operand"))?;
+    let mut words = Vec::new();
+    for d in 0..operand.count() {
+        let reg = op_reg(operand, d).ok_or(Refusal::Inconsistent("a descriptor register"))?;
+        words.push(
+            cx.p.ir
+                .read(op, reg)
+                .ok_or(Refusal::Inconsistent("a descriptor read"))?,
+        );
+    }
+    Ok(words)
+}
+
+fn rsrc_operand(inst: &Instruction, role: Role) -> Option<Operand> {
+    match (inst.fields, role) {
+        (Fields::Buffer(b), _) => Some(b.rsrc),
+        (Fields::Image(i), Role::Sampler) => i.sampler,
+        (Fields::Image(i), _) => Some(i.rsrc),
+        (Fields::Smem(s), _) => s.base,
+        (Fields::Flat(f), _) => f.saddr,
+        _ => None,
+    }
+}
+
+/// The view index of a table descriptor: its address over the entry size.
+/// The table index of a view (or sampler) table descriptor, its address
+/// over the entry size, and the index within the table where it is fixed.
+pub(super) fn view_index(
+    cx: &mut Cx<'_>,
+    address: &str,
+    table: u8,
+    offset: Option<i64>,
+    samplers: bool,
+) -> Result<(String, Option<u32>), Refusal> {
+    let source = cx
+        .iface
+        .user_data
+        .iter()
+        .find(|u| u.dword == table)
+        .map(|u| u.source);
+    if !matches!(source, Some(UserSource::TableBase { samplers: s, .. }) if s == samplers) {
+        return Err(Refusal::Descriptor("a table read as views and samplers"));
+    }
+    let shift = if samplers { 4 } else { 5 };
+    let index = offset.and_then(|o| u32::try_from(o >> shift).ok());
+    Ok((format!("({address} >> {shift})"), index))
+}
+
+/// A 64-bit address as `(lo, hi)` plus a byte offset, with the carry.
+fn offset_address(lo: &str, hi: &str, add: &str) -> (String, String) {
+    (
+        format!("({lo} + {add})"),
+        format!("({hi} + (({lo} + {add}) < {lo} ? 1u : 0u))"),
+    )
+}
+
+/// The byte offset an SMEM op adds: its immediate and SOFFSET.
+fn smem_offset(cx: &mut Cx<'_>, op: &Op, s: &crate::isa::Smem) -> Result<String, Refusal> {
+    let imm = hex(s.offset.cast_unsigned());
+    Ok(match s.soffset {
+        Some(o) => format!("({imm} + {})", cx.operand(op, o, 0)?),
+        None => imm,
+    })
+}
+
+pub(super) fn smem(
+    cx: &mut Cx<'_>,
+    at: OpRef,
+    op: &Op,
+    inst: &Instruction,
+) -> Result<OpOut, Refusal> {
+    let (Fields::Smem(s), Shape::Smem(shape)) = (inst.fields, inst.op.shape) else {
+        return Err(Refusal::Inconsistent("an SMEM op without SMEM fields"));
+    };
+    let mut out = OpOut::default();
+    match shape.kind {
+        SmemKind::Load => {}
+        SmemKind::NoOperand | SmemKind::Probe | SmemKind::AddressOnly => return Ok(out),
+        _ => return Err(Refusal::Opcode(inst.name())),
+    }
+    let data = s
+        .data
+        .ok_or(Refusal::Inconsistent("an SMEM load without data"))?;
+    let base = s
+        .base
+        .ok_or(Refusal::Inconsistent("an SMEM load without a base"))?;
+    let off = smem_offset(cx, op, &s)?;
+    let dwords = data.count();
+    if shape.base == 4 {
+        return scalar_buffer(cx, at, op, data, &off);
+    }
+    let lo = cx.operand(op, base, 0)?;
+    let hi = cx.operand(op, base, 1)?;
+    let from_code =
+        cx.p.resources
+            .scalar_loads()
+            .iter()
+            .any(|l| l.at == at && l.base == Base::Code);
+    if cx.desc_loads.contains_key(&at) {
+        return descriptor_load(cx, at, op, data, &format!("({lo} + {off})"));
+    }
+    for k in 0..dwords {
+        let Some(v) = cx.dst(op, data, k)? else {
+            continue;
+        };
+        let add = format!("({off} + {}u)", 4 * u32::from(k));
+        let e = if from_code {
+            cx.st.code = true;
+            format!("vi_code_word((({lo} + {add}) & ~3u) >> 2)")
+        } else {
+            cx.iface.page_table = true;
+            let (l, h) = offset_address(&lo, &hi, &format!("({add} & ~3u)"));
+            format!("vi_mem_load({l} & ~3u, {h})")
+        };
+        out.def(v, e);
+    }
+    Ok(out)
+}
+
+/// A descriptor load from a table: its byte address in the heap, kept in
+/// `d<first value>`, and the dwords themselves only where something reads
+/// them as data.
+fn descriptor_load(
+    cx: &mut Cx<'_>,
+    at: OpRef,
+    op: &Op,
+    data: Operand,
+    addr: &str,
+) -> Result<OpOut, Refusal> {
+    let mut out = OpOut::default();
+    let first = cx
+        .dst(op, data, 0)?
+        .ok_or(Refusal::Inconsistent("a descriptor load without dword 0"))?;
+    out.pure.push(format!("d{} = {addr};", first.0));
+    cx.addr_vars.push(first.0);
+    if !cx.desc_data.contains(&at) {
+        return Ok(out);
+    }
+    let table = cx.desc_loads.get(&at).copied().unwrap_or(0);
+    let sampler = cx.iface.user_data.iter().any(|u| {
+        u.dword == table && matches!(u.source, UserSource::TableBase { samplers: true, .. })
+    });
+    let (lo, hi) = (
+        HostConstant::HeapAddress {
+            samplers: sampler,
+            high: false,
+        },
+        HostConstant::HeapAddress {
+            samplers: sampler,
+            high: true,
+        },
+    );
+    let klo = cx
+        .iface
+        .host_constant(lo)
+        .ok_or(Refusal::Descriptor("more host constants than eight"))?;
+    let khi = cx
+        .iface
+        .host_constant(hi)
+        .ok_or(Refusal::Descriptor("more host constants than eight"))?;
+    cx.iface.page_table = true;
+    for k in 0..data.count() {
+        if let Some(v) = cx.dst(op, data, k)? {
+            let (l, h) = offset_address(
+                &format!("vi_hc({klo})"),
+                &format!("vi_hc({khi})"),
+                &format!("(d{} + {}u)", first.0, 4 * u32::from(k)),
+            );
+            out.def(v, format!("vi_mem_load({l}, {h})"));
+        }
+    }
+    Ok(out)
+}
+
+/// `s_buffer_load_*`: a constant buffer read.
+fn scalar_buffer(
+    cx: &mut Cx<'_>,
+    at: OpRef,
+    op: &Op,
+    data: Operand,
+    off: &str,
+) -> Result<OpOut, Refusal> {
+    let mut out = OpOut::default();
+    let desc = descriptor(cx, at, Role::ScalarBuffer)?;
+    let mem = BufferAccess::of(cx, &desc, false)?;
+    for k in 0..data.count() {
+        let Some(v) = cx.dst(op, data, k)? else {
+            continue;
+        };
+        let addr = format!("((({off}) & ~3u) + {}u)", 4 * u32::from(k));
+        out.def(v, mem.load(&addr, &addr));
+    }
+    Ok(out)
+}
+
+/// How a buffer access reaches memory.
+pub(super) enum BufferAccess {
+    /// A raw view: the view index.
+    View { index: String },
+    /// Title memory: base address, stride and records of the descriptor.
+    Memory {
+        lo: String,
+        hi: String,
+        stride: String,
+        records: String,
+    },
+}
+
+impl BufferAccess {
+    pub fn of(cx: &mut Cx<'_>, desc: &Desc, writes: bool) -> Result<BufferAccess, Refusal> {
+        match desc {
+            Desc::Table {
+                address,
+                table,
+                offset,
+            } => {
+                let (index, fixed) = view_index(cx, address, *table, *offset, false)?;
+                cx.iface.add_view(*table, fixed, ViewKind::Raw, writes);
+                Ok(BufferAccess::View { index })
+            }
+            Desc::Words(w) if w.len() >= 4 => {
+                cx.iface.page_table = true;
+                cx.iface.page_writes |= writes;
+                let (w0, w1, w2) = (cx.val(w[0])?, cx.val(w[1])?, cx.val(w[2])?);
+                Ok(BufferAccess::Memory {
+                    lo: w0,
+                    hi: format!("({w1} & 0xFFFFu)"),
+                    stride: format!("(({w1} >> 16) & 0x3FFFu)"),
+                    records: w2,
+                })
+            }
+            _ => Err(Refusal::Descriptor("a buffer descriptor of this kind")),
+        }
+    }
+
+    /// The dword at byte `addr`; `bound` is what the records limit.
+    pub fn load(&self, addr: &str, bound: &str) -> String {
+        match self {
+            BufferAccess::View { index } => format!("vi_view_load({index}, {addr})"),
+            BufferAccess::Memory {
+                lo, hi, records, ..
+            } => {
+                let (l, h) = offset_address(lo, hi, addr);
+                format!("({bound} < {records} ? vi_mem_load({l}, {h}) : 0u)")
+            }
+        }
+    }
+
+    /// Stores `v` at byte `addr` (bytes `mask` of the dword).
+    pub fn store(&self, addr: &str, bound: &str, v: &str, mask: &str) -> String {
+        match self {
+            BufferAccess::View { index } => format!("vi_view_store({index}, {addr}, {v}, {mask});"),
+            BufferAccess::Memory {
+                lo, hi, records, ..
+            } => {
+                let (l, h) = offset_address(lo, hi, addr);
+                format!("if ({bound} < {records}) vi_mem_store({l}, {h}, {v}, {mask});")
+            }
+        }
+    }
+
+    /// An atomic `op` at byte `addr`, returning the old value.
+    pub fn atomic(&self, op: u32, addr: &str, bound: &str, v: &str, cmp: &str) -> String {
+        match self {
+            BufferAccess::View { index } => {
+                format!("vi_view_atomic({op}u, {index}, {addr}, {v}, {cmp})")
+            }
+            BufferAccess::Memory {
+                lo, hi, records, ..
+            } => {
+                let (l, h) = offset_address(lo, hi, addr);
+                format!("({bound} < {records} ? vi_mem_atomic({op}u, {l}, {h}, {v}, {cmp}) : 0u)")
+            }
+        }
+    }
+}
+
+/// Atomic operations, as the prelude's `vi_*_atomic` number them.
+const ATOMICS: &[(&str, u32)] = &[
+    ("add", 0),
+    ("sub", 1),
+    ("smin", 2),
+    ("umin", 3),
+    ("smax", 4),
+    ("umax", 5),
+    ("and", 6),
+    ("or", 7),
+    ("xor", 8),
+    ("swap", 9),
+    ("cmpswap", 10),
+    ("min_i32", 2),
+    ("min_u32", 3),
+    ("max_i32", 4),
+    ("max_u32", 5),
+    ("add_u32", 0),
+    ("sub_u32", 1),
+    ("and_b32", 6),
+    ("or_b32", 7),
+    ("xor_b32", 8),
+    ("wrxchg_rtn_b32", 9),
+];
+
+fn atomic_code(stem: &str) -> Option<u32> {
+    ATOMICS.iter().find(|(n, _)| *n == stem).map(|(_, c)| *c)
+}
+
+/// The buffer address parts of a MUBUF/MTBUF access: index and offset.
+fn buffer_address(cx: &mut Cx<'_>, op: &Op, b: &Buffer) -> Result<(String, String), Refusal> {
+    let mut next = 0u8;
+    let mut take = |cx: &mut Cx<'_>| -> Result<String, Refusal> {
+        let a = b.addr.ok_or(Refusal::Inconsistent("a buffer address"))?;
+        let e = cx.operand(op, a, next)?;
+        next += 1;
+        Ok(e)
+    };
+    let index = if b.idxen { take(cx)? } else { "0u".into() };
+    let voff = if b.offen { take(cx)? } else { "0u".into() };
+    let soff = cx.operand(op, b.soffset, 0)?;
+    Ok((index, format!("({voff} + {soff} + {}u)", b.offset)))
+}
+
+pub(super) fn buffer(
+    cx: &mut Cx<'_>,
+    at: OpRef,
+    op: &Op,
+    inst: &Instruction,
+) -> Result<OpOut, Refusal> {
+    let (Fields::Buffer(b), Shape::Buffer(shape)) = (inst.fields, inst.op.shape) else {
+        return Err(Refusal::Inconsistent("a buffer op without buffer fields"));
+    };
+    if shape.kind == BufferKind::Invalidate {
+        return Ok(OpOut::default());
+    }
+    if b.lds || b.tfe {
+        return Err(Refusal::Form {
+            op: inst.name(),
+            what: "LDS or TFE",
+        });
+    }
+    let name = inst.name();
+    let writes = shape.kind != BufferKind::Load;
+    let desc = descriptor(cx, at, Role::Buffer)?;
+    let (index, offset) = buffer_address(cx, op, &b)?;
+    if name.contains("_format_") {
+        return super::image::buffer_format(cx, op, inst, &b, &desc, (&index, &offset));
+    }
+    let mem = BufferAccess::of(cx, &desc, writes)?;
+    let (addr, bound) = linear(cx, &mem, &index, &offset, b.idxen);
+    match shape.kind {
+        BufferKind::Load => buffer_load(cx, op, name, b.data, &mem, (&addr, &bound)),
+        BufferKind::Store => buffer_store(cx, op, name, b.data, &mem, (&addr, &bound)),
+        _ => buffer_atomic(cx, op, name, b, &mem, (&addr, &bound)),
+    }
+}
+
+/// The byte address in the buffer, and the value the records bound.
+pub(super) fn linear(
+    cx: &mut Cx<'_>,
+    mem: &BufferAccess,
+    index: &str,
+    offset: &str,
+    idxen: bool,
+) -> (String, String) {
+    match mem {
+        BufferAccess::View { index: view } => {
+            if !idxen {
+                return (offset.to_owned(), offset.to_owned());
+            }
+            cx.iface.view_strides = true;
+            (
+                format!("({index} * vi_view_stride({view}) + {offset})"),
+                "0u".into(),
+            )
+        }
+        BufferAccess::Memory { stride, .. } => {
+            let addr = format!("({index} * {stride} + {offset})");
+            let bound = if idxen {
+                index.to_owned()
+            } else {
+                offset.to_owned()
+            };
+            (addr, bound)
+        }
+    }
+}
+
+fn data_dst(
+    cx: &Cx<'_>,
+    op: &Op,
+    data: Option<Operand>,
+    k: u8,
+) -> Result<Option<ValueId>, Refusal> {
+    match data {
+        Some(d) => cx.dst(op, d, k),
+        None => Ok(None),
+    }
+}
+
+/// Bytes and sign of a sub-dword access.
+fn sub_dword(name: &str) -> Option<(u32, bool)> {
+    [
+        ("ubyte", 1, false),
+        ("sbyte", 1, true),
+        ("ushort", 2, false),
+        ("sshort", 2, true),
+        ("byte", 1, false),
+        ("short", 2, false),
+    ]
+    .iter()
+    .find(|(n, ..)| name.ends_with(n) || name.contains(&format!("_{n}_")))
+    .map(|&(_, b, s)| (b, s))
+}
+
+fn buffer_load(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    name: &'static str,
+    data: Option<Operand>,
+    mem: &BufferAccess,
+    (addr, bound): (&str, &str),
+) -> Result<OpOut, Refusal> {
+    let mut out = OpOut::default();
+    if name.contains("d16") {
+        return Err(Refusal::Form {
+            op: "buffer_load",
+            what: "a 16-bit load",
+        });
+    }
+    if let Some((bytes, signed)) = sub_dword(name) {
+        let v = data_dst(cx, op, data, 0)?.ok_or(Refusal::Inconsistent("a load destination"))?;
+        let word = mem.load(&format!("({addr} & ~3u)"), bound);
+        out.def(v, extract(&word, addr, bytes, signed));
+        return Ok(out);
+    }
+    let n = data.map_or(0, |d| d.count());
+    for k in 0..n {
+        if let Some(v) = data_dst(cx, op, data, k)? {
+            let a = format!("({addr} + {}u)", 4 * u32::from(k));
+            let b = if bound == "0u" {
+                "0u".to_owned()
+            } else {
+                format!("({bound} + {}u)", 4 * u32::from(k))
+            };
+            out.def(v, mem.load(&a, if bound == "0u" { "0u" } else { &b }));
+        }
+    }
+    Ok(out)
+}
+
+/// A byte or short from the dword `word` at byte address `addr`.
+fn extract(word: &str, addr: &str, bytes: u32, signed: bool) -> String {
+    let bits = bytes * 8;
+    let shift = format!("(({addr} & 3u) * 8u)");
+    if signed {
+        format!(
+            "asuint((asint({word} >> {shift}) << {}) >> {})",
+            32 - bits,
+            32 - bits
+        )
+    } else {
+        format!("(({word} >> {shift}) & {})", hex((1u32 << bits) - 1))
+    }
+}
+
+fn buffer_store(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    name: &'static str,
+    data: Option<Operand>,
+    mem: &BufferAccess,
+    (addr, bound): (&str, &str),
+) -> Result<OpOut, Refusal> {
+    let mut out = OpOut::default();
+    let d = data.ok_or(Refusal::Inconsistent("a store without data"))?;
+    if let Some((bytes, _)) = sub_dword(name) {
+        let v = cx.operand(op, d, 0)?;
+        let mask = hex((1u32 << (bytes * 8)) - 1);
+        let shift = format!("(({addr} & 3u) * 8u)");
+        out.effects.push(mem.store(
+            &format!("({addr} & ~3u)"),
+            bound,
+            &format!("(({v} & {mask}) << {shift})"),
+            &format!("({mask} << {shift})"),
+        ));
+        return Ok(out);
+    }
+    for k in 0..d.count() {
+        let v = cx.operand(op, d, k)?;
+        let a = format!("({addr} + {}u)", 4 * u32::from(k));
+        let b = if bound == "0u" {
+            "0u".to_owned()
+        } else {
+            format!("({bound} + {}u)", 4 * u32::from(k))
+        };
+        out.effects.push(mem.store(&a, &b, &v, "0xFFFFFFFFu"));
+    }
+    Ok(out)
+}
+
+#[allow(
+    clippy::many_single_char_names,
+    reason = "sources are named as the ISA names them: a, b, c"
+)]
+fn buffer_atomic(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    name: &'static str,
+    b: Buffer,
+    mem: &BufferAccess,
+    (addr, bound): (&str, &str),
+) -> Result<OpOut, Refusal> {
+    let stem = name.strip_prefix("buffer_atomic_").unwrap_or(name);
+    let code = atomic_code(stem).ok_or(Refusal::Opcode(name))?;
+    let d = b
+        .data
+        .ok_or(Refusal::Inconsistent("an atomic without data"))?;
+    let v = cx.operand(op, d, 0)?;
+    let cmp = if code == 10 {
+        cx.operand(op, d, 1)?
+    } else {
+        "0u".into()
+    };
+    let mut out = OpOut::default();
+    let e = mem.atomic(code, addr, bound, &v, &cmp);
+    match (b.cache.glc, cx.dst(op, d, 0)?) {
+        (true, Some(r)) => {
+            let name = cx.name_def(r)?;
+            out.effects.push(format!("{name} = {e};"));
+            out.effect_defs.push(r);
+        }
+        _ => out.effects.push(format!("{e};")),
+    }
+    Ok(out)
+}
+
+pub(super) fn flat(
+    cx: &mut Cx<'_>,
+    _at: OpRef,
+    op: &Op,
+    inst: &Instruction,
+) -> Result<OpOut, Refusal> {
+    let (Fields::Flat(f), Shape::Flat(shape)) = (inst.fields, inst.op.shape) else {
+        return Err(Refusal::Inconsistent("a flat op without flat fields"));
+    };
+    if inst.encoding != crate::isa::Encoding::Global || f.lds {
+        return Err(Refusal::Form {
+            op: inst.name(),
+            what: "flat or scratch memory",
+        });
+    }
+    let (lo, hi) = global_address(cx, op, &f)?;
+    cx.iface.page_table = true;
+    let words = BufferAccess::Memory {
+        lo,
+        hi,
+        stride: "0u".into(),
+        records: "0xFFFFFFFFu".into(),
+    };
+    let name = inst.name();
+    match shape.kind {
+        FlatKind::Load => buffer_load(cx, op, name, f.dst, &words, ("0u", "0u")),
+        FlatKind::Store => {
+            cx.iface.page_writes = true;
+            buffer_store(cx, op, name, f.data, &words, ("0u", "0u"))
+        }
+        _ => Err(Refusal::Opcode(name)),
+    }
+}
+
+/// A global access's 64-bit address: SADDR plus VADDR, or VADDR, plus
+/// the offset.
+fn global_address(cx: &mut Cx<'_>, op: &Op, f: &Flat) -> Result<(String, String), Refusal> {
+    let a = f.addr.ok_or(Refusal::Inconsistent("a global address"))?;
+    let off = hex(i32::from(f.offset).cast_unsigned());
+    let (lo, hi) = match f.saddr {
+        Some(s) => {
+            let (slo, shi) = (cx.operand(op, s, 0)?, cx.operand(op, s, 1)?);
+            offset_address(&slo, &shi, &cx.operand(op, a, 0)?)
+        }
+        None => (cx.operand(op, a, 0)?, cx.operand(op, a, 1)?),
+    };
+    Ok(offset_address(&lo, &hi, &off))
+}
+
+/// LDS: reads, writes and atomics on group-shared memory.
+pub(super) fn lds(
+    cx: &mut Cx<'_>,
+    _at: OpRef,
+    op: &Op,
+    inst: &Instruction,
+) -> Result<OpOut, Refusal> {
+    let (Fields::Ds(d), Shape::Ds(shape)) = (inst.fields, inst.op.shape) else {
+        return Err(Refusal::Inconsistent("a DS op without DS fields"));
+    };
+    let name = inst.name();
+    if d.gds || cx.st.lds_dwords == 0 {
+        return Err(Refusal::Form {
+            op: name,
+            what: "GDS, or LDS the program does not allocate",
+        });
+    }
+    cx.lds_used = true;
+    let addr = match d.addr {
+        Some(a) => cx.operand(op, a, 0)?,
+        None => "0u".into(),
+    };
+    let mut out = OpOut::default();
+    let unit = 4 * u32::from(shape.data_dwords.max(1));
+    if shape.pair {
+        let scale = if name.contains("st64") {
+            64 * unit
+        } else {
+            unit
+        };
+        let offs = [u32::from(d.offset0) * scale, u32::from(d.offset1) * scale];
+        lds_pair(cx, op, name, &d, &addr, offs, shape.data_dwords, &mut out)?;
+        return Ok(out);
+    }
+    let off = u32::from(d.offset0) | u32::from(d.offset1) << 8;
+    let a = format!("({addr} + {off}u)");
+    lds_single(cx, op, name, &d, &a, shape, &mut out)?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments, reason = "the parts of one DS access")]
+fn lds_pair(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    name: &'static str,
+    d: &crate::isa::Ds,
+    addr: &str,
+    offs: [u32; 2],
+    dwords: u8,
+    out: &mut OpOut,
+) -> Result<(), Refusal> {
+    let read = name.starts_with("ds_read2");
+    for (i, off) in offs.iter().enumerate() {
+        for k in 0..dwords {
+            let a = format!("({addr} + {}u)", off + 4 * u32::from(k));
+            let idx = u8::try_from(i).unwrap_or(0) * dwords + k;
+            if read {
+                let dst = d.dst.ok_or(Refusal::Inconsistent("ds_read2 destination"))?;
+                if let Some(v) = cx.dst(op, dst, idx)? {
+                    out.def(v, format!("vi_lds_load({a})"));
+                }
+            } else if name.starts_with("ds_write2") {
+                let data = d.data[i].ok_or(Refusal::Inconsistent("ds_write2 data"))?;
+                let v = cx.operand(op, data, k)?;
+                out.effects
+                    .push(format!("vi_lds_store({a}, {v}, 0xFFFFFFFFu);"));
+            } else {
+                return Err(Refusal::Opcode(name));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, reason = "the parts of one DS access")]
+fn lds_read(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    name: &'static str,
+    d: &crate::isa::Ds,
+    a: &str,
+    shape: crate::isa::shape::DsShape,
+    out: &mut OpOut,
+    rest: &str,
+) -> Result<(), Refusal> {
+    let dst = d.dst.ok_or(Refusal::Inconsistent("ds_read destination"))?;
+    if rest.contains("d16") {
+        return Err(Refusal::Form {
+            op: name,
+            what: "a 16-bit half",
+        });
+    }
+    let sub = [
+        ("_u8", 1, false),
+        ("_i8", 1, true),
+        ("_u16", 2, false),
+        ("_i16", 2, true),
+    ]
+    .iter()
+    .find(|(s, ..)| rest == *s)
+    .copied();
+    if let Some((_, bytes, signed)) = sub {
+        let v = cx
+            .dst(op, dst, 0)?
+            .ok_or(Refusal::Inconsistent("ds_read destination"))?;
+        out.def(
+            v,
+            extract(&format!("vi_lds_load({a} & ~3u)"), a, bytes, signed),
+        );
+        return Ok(());
+    }
+    for k in 0..shape.ret {
+        if let Some(v) = cx.dst(op, dst, k)? {
+            out.def(v, format!("vi_lds_load({a} + {}u)", 4 * u32::from(k)));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, reason = "the parts of one DS access")]
+fn lds_write(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    name: &'static str,
+    d: &crate::isa::Ds,
+    a: &str,
+    shape: crate::isa::shape::DsShape,
+    out: &mut OpOut,
+    rest: &str,
+) -> Result<(), Refusal> {
+    let data = d.data[0].ok_or(Refusal::Inconsistent("ds_write data"))?;
+    if rest.contains("d16") {
+        return Err(Refusal::Form {
+            op: name,
+            what: "a 16-bit half",
+        });
+    }
+    let bytes = match rest {
+        "_b8" => Some(1u32),
+        "_b16" => Some(2),
+        _ => None,
+    };
+    if let Some(bytes) = bytes {
+        let v = cx.operand(op, data, 0)?;
+        let mask = hex((1u32 << (bytes * 8)) - 1);
+        let shift = format!("(({a} & 3u) * 8u)");
+        out.effects.push(format!(
+            "vi_lds_store({a} & ~3u, ({v} & {mask}) << {shift}, {mask} << {shift});"
+        ));
+        return Ok(());
+    }
+    for k in 0..shape.data_dwords {
+        let v = cx.operand(op, data, k)?;
+        out.effects.push(format!(
+            "vi_lds_store({a} + {}u, {v}, 0xFFFFFFFFu);",
+            4 * u32::from(k)
+        ));
+    }
+    Ok(())
+}
+
+fn lds_single(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    name: &'static str,
+    d: &crate::isa::Ds,
+    a: &str,
+    shape: crate::isa::shape::DsShape,
+    out: &mut OpOut,
+) -> Result<(), Refusal> {
+    if let Some(rest) = name.strip_prefix("ds_read") {
+        return lds_read(cx, op, name, d, a, shape, out, rest);
+    }
+    if let Some(rest) = name.strip_prefix("ds_write") {
+        return lds_write(cx, op, name, d, a, shape, out, rest);
+    }
+    lds_atomic(cx, op, name, d, a, out)
+}
+
+#[allow(
+    clippy::many_single_char_names,
+    reason = "sources are named as the ISA names them: a, b, c"
+)]
+fn lds_atomic(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    name: &'static str,
+    d: &crate::isa::Ds,
+    a: &str,
+    out: &mut OpOut,
+) -> Result<(), Refusal> {
+    let body = name.strip_prefix("ds_").unwrap_or(name);
+    let (stem, rtn) = match body
+        .strip_suffix("_rtn_b32")
+        .or_else(|| body.strip_suffix("_rtn_u32"))
+        .or_else(|| body.strip_suffix("_rtn_i32"))
+    {
+        Some(s) => (s.to_owned(), true),
+        None => (
+            body.trim_end_matches("_u32")
+                .trim_end_matches("_i32")
+                .trim_end_matches("_b32")
+                .to_owned(),
+            false,
+        ),
+    };
+    let rtn = rtn || stem == "wrxchg";
+    let signed = name.ends_with("_i32");
+    let code = match (stem.as_str(), signed) {
+        ("add", _) => 0,
+        ("sub", _) => 1,
+        ("min", true) => 2,
+        ("min", false) => 3,
+        ("max", true) => 4,
+        ("max", false) => 5,
+        ("and", _) => 6,
+        ("or", _) => 7,
+        ("xor", _) => 8,
+        ("wrxchg", _) => 9,
+        ("cmpst", _) => 11,
+        _ => return Err(Refusal::Opcode(name)),
+    };
+    let v0 = match d.data[0] {
+        Some(o) => cx.operand(op, o, 0)?,
+        None => "0u".into(),
+    };
+    let v1 = match d.data[1] {
+        Some(o) => cx.operand(op, o, 0)?,
+        None => "0u".into(),
+    };
+    let e = format!("vi_lds_atomic({code}u, {a}, {v0}, {v1})");
+    let dst = d.dst.map(|o| cx.dst(op, o, 0)).transpose()?.flatten();
+    match (rtn, dst) {
+        (true, Some(r)) => {
+            let n = cx.name_def(r)?;
+            out.effects.push(format!("{n} = {e};"));
+            out.effect_defs.push(r);
+        }
+        _ => out.effects.push(format!("{e};")),
+    }
+    Ok(())
+}
