@@ -14,12 +14,11 @@
 //! device addresses, queues, results, tickets, ring positions, so the
 //! title's audio runs at the hardware's pace. Where the hardware turns
 //! bits into sound, a seam takes its place: [`xma::XmaDecoder`] and
-//! [`xapu::OpusDecoder`], whose installed implementations produce silence
-//! of the right length and count what they did, and the DSP's transforms,
-//! whose outputs are silence.
+//! [`xapu::OpusDecoder`], with `vi-formats`' XMA2 and Opus decoders
+//! installed ([`xma::FormatsXma`], [`xapu::FormatsOpus`]), and the DSP's
+//! transforms, whose outputs are silence.
 //!
-//! **What is unknown.** Real decoders for XMA and Opus belong in
-//! `vi-formats`; the DSP's impulse response layout is not known. SHAPE's
+//! **What is unknown.** The DSP's impulse response layout. SHAPE's
 //! rate conversion, EQ, filter and mixing units are not emulated, so
 //! voices routed through them would be silent even with a decoder.
 
@@ -39,8 +38,8 @@ use std::sync::atomic::AtomicU64;
 use crate::audio::dsp::Dsp;
 use crate::audio::heap::ApuHeap;
 use crate::audio::shape::ShapeContexts;
-use crate::audio::xapu::{SilentOpus, Xapu};
-use crate::audio::xma::{SilentXma, XmaDecoderFactory};
+use crate::audio::xapu::{FormatsOpus, Xapu};
+use crate::audio::xma::{FormatsXma, XmaDecoderFactory};
 
 /// The audio hardware's state.
 #[derive(Debug)]
@@ -61,14 +60,15 @@ impl Default for AudioHw {
 }
 
 impl AudioHw {
-    /// Hardware with an empty heap, no contexts, and the silent decoders.
+    /// Hardware with an empty heap, no contexts, and `vi-formats`' XMA2
+    /// and Opus decoders.
     #[must_use]
     pub fn new() -> Self {
         Self {
             heap: Arc::new(ApuHeap::new()),
             shape: ShapeContexts::default(),
-            xma_factory: SilentXma::boxed,
-            xapu: Xapu::new(SilentOpus::boxed),
+            xma_factory: FormatsXma::boxed,
+            xapu: Xapu::new(FormatsOpus::boxed),
             dsp: Dsp::new(),
             commands_seen: AtomicU64::new(0),
         }

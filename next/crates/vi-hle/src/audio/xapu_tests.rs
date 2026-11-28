@@ -160,6 +160,57 @@ fn bad_connections_are_refused() {
     assert_eq!(xapu.result_count(0), (0, 0));
 }
 
+/// The installed decoder turns an encoded tone into the samples
+/// `vi-formats` decodes it to, written interleaved into the output.
+#[test]
+fn the_installed_decoder_decodes_an_encoded_tone() {
+    let mut encoder =
+        opus_pure::OpusEncoder::new(48_000, 2, opus_pure::Application::Audio).unwrap();
+    let tone: Vec<f32> = (0..960 * 2)
+        .map(|i| {
+            let t = f64::from(u32::try_from(i / 2).unwrap()) / 48_000.0;
+            let sample = (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 0.5;
+            #[expect(clippy::cast_possible_truncation, reason = "a test signal in f32")]
+            let sample = sample as f32;
+            sample
+        })
+        .collect();
+    let mut packet = vec![0_u8; 1500];
+    let len = encoder.encode(&tone, 960, &mut packet).unwrap();
+    packet.truncate(len);
+    let xapu = Xapu::new(FormatsOpus::boxed);
+    let (handle, output) = xapu.connect(&input(1, 4, 0)).unwrap();
+    let base = output.memory.cast::<u8>();
+    // SAFETY: inside the connection memory.
+    unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, len) };
+    assert!(enqueue(&xapu, handle, &activate(0, 2)).is_ok());
+    let mut decode = process(0, base, 0x1000, 960);
+    decode.input_length = u32::try_from(len).unwrap();
+    assert!(enqueue(&xapu, handle, &decode).is_ok());
+    let results = [xapu.dequeue(handle), xapu.dequeue(handle)];
+    let (frames, error) = results[1].map(|r| (r.frames, r.error)).unwrap();
+    assert_eq!((frames, error), (960, S_OK));
+    let mut direct = vi_formats::opus::Decoder::new(2).unwrap();
+    let mut expected = vec![0.0_f32; 960 * 2];
+    assert_eq!(direct.decode(&packet, &mut expected), Ok(960));
+    // SAFETY: inside the connection memory.
+    let out = unsafe { std::slice::from_raw_parts(base.wrapping_add(0x1000), 960 * 8) };
+    let samples: Vec<f32> = out
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
+        .collect();
+    assert!(
+        samples
+            .iter()
+            .zip(&expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    assert!(samples.iter().any(|s| s.abs() > 0.1), "not silent");
+    assert_eq!(xapu.disconnect(handle), S_OK);
+}
+
 #[test]
 fn a_result_event_is_made_and_signalled() {
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
