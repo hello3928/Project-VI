@@ -430,8 +430,48 @@ fn show_a_refused_program() {
     }
 }
 
+/// The GPU side's hash of a container's bytes (`vi_gpu::shader_hash`),
+/// which its logs name pipelines' shaders by.
+fn container_hash(bytes: &[u8]) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = 0xcbf2_9ce4_8422_2325 ^ bytes.len() as u64;
+    let (words, rest) = bytes.as_chunks::<8>();
+    for w in words {
+        hash = (hash ^ u64::from_le_bytes(*w)).wrapping_mul(PRIME);
+    }
+    for &b in rest {
+        hash = (hash ^ u64::from(b)).wrapping_mul(PRIME);
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^ hash >> 33
+}
+
+/// The first program of the pack's container whose GPU-side hash is
+/// `want`.
+fn container_item(data: &[u8], want: &str) -> Option<Item> {
+    for at in find_all(data, MARKER) {
+        let Some(bytes) = record(data, at) else {
+            continue;
+        };
+        if format!("{:016x}", container_hash(&bytes)) != want {
+            continue;
+        }
+        let c = ShaderContainer::parse(&bytes).ok()?;
+        return c.programs.first().map(|p| Item {
+            program: p.clone(),
+            inputs: c.inputs.clone(),
+            outputs: c.outputs.clone(),
+            prims: c.primitive_outputs.clone(),
+        });
+    }
+    None
+}
+
 /// Debugging aid: `PVI_CENSUS_HASH=<program hash>` prints how long each
-/// stage of the translation takes for that program.
+/// stage of the translation takes for that program (a hash of its code,
+/// or the GPU side's hash of its container), and with `PVI_CENSUS_DUMP`
+/// writes its HLSL there and compiles it.
 #[test]
 fn time_one_program() {
     let (Some(path), Ok(want)) = (
@@ -441,10 +481,8 @@ fn time_one_program() {
         return;
     };
     let data = std::fs::read(&path).expect("readable pack");
-    let Some(item) = gather(&data, usize::MAX)
-        .into_iter()
-        .find(|i| format!("{:016x}", super::program_hash(&i.program.code)) == want)
-    else {
+    let Some(item) = find_item(&data, &want) else {
+        eprintln!("no program of that hash");
         return;
     };
     let p = &item.program;
@@ -461,6 +499,11 @@ fn time_one_program() {
     };
     let ir = crate::ir::Ir::build(&decoded, &cfg, options).expect("ir");
     lap("decode, graph and SSA");
+    if let Some(dir) = std::env::var_os("PVI_CENSUS_DUMP") {
+        let _ = std::fs::create_dir_all(&dir);
+        let path = std::path::Path::new(&dir).join(format!("{want}.ir.txt"));
+        let _ = std::fs::write(path, ir.text(&decoded));
+    }
     let st = crate::structure::Structured::build(&decoded, &cfg, &ir);
     lap("structure");
     let r = crate::resource::trace(&decoded, &ir, p.stage, &p.user_data);
@@ -481,5 +524,63 @@ fn time_one_program() {
         full.as_ref()
             .map(|t| t.source.len())
             .map_err(super::Refusal::reason)
+    );
+    if let Ok(t) = full {
+        dump_and_compile(&want, &t);
+    }
+}
+
+/// The program `want` names: in a container saved outside the
+/// repository (`PVI_CENSUS_CONTAINER`, as the title passed it; its compute
+/// program), by the GPU side's container hash, or by its code's hash.
+fn find_item(data: &[u8], want: &str) -> Option<Item> {
+    let saved = std::env::var_os("PVI_CENSUS_CONTAINER")
+        .and_then(|f| std::fs::read(f).ok())
+        .and_then(|b| ShaderContainer::parse(&b).ok())
+        .and_then(|c| {
+            let p = c
+                .programs
+                .iter()
+                .find(|p| p.stage == crate::container::HwStage::Cs)?;
+            Some(Item {
+                program: p.clone(),
+                inputs: c.inputs.clone(),
+                outputs: c.outputs.clone(),
+                prims: c.primitive_outputs.clone(),
+            })
+        });
+    saved.or_else(|| container_item(data, want)).or_else(|| {
+        gather(data, usize::MAX).into_iter().find(|i| {
+            // As stored, or as translated (`Interface::source_hash`).
+            let stored = super::program_hash(&i.program.code);
+            let patched = super::program_hash(&i.program.patched_code());
+            [stored, patched]
+                .iter()
+                .any(|h| format!("{h:016x}") == want)
+        })
+    })
+}
+
+/// Writes `t`'s HLSL to `PVI_CENSUS_DUMP` (outside the repository) and
+/// compiles it, printing the time.
+fn dump_and_compile(want: &str, t: &Translation) {
+    let (Some(dir), Ok(dxc)) = (std::env::var_os("PVI_CENSUS_DUMP"), Dxc::shared()) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let name = format!("{want}.{}.hlsl", t.interface.profile);
+    let _ = std::fs::write(std::path::Path::new(&dir).join(name), &t.source);
+    let job = Job {
+        source: &t.source,
+        entry: t.interface.entry,
+        profile: t.interface.profile,
+        arguments: Translation::compile_arguments(),
+    };
+    let started = Instant::now();
+    let r = dxc.compile(&job);
+    eprintln!(
+        "compile {:.3} s: {:?}",
+        started.elapsed().as_secs_f64(),
+        r.map(|c| c.dxil.len())
     );
 }
