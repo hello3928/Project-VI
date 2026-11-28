@@ -38,6 +38,7 @@ use crate::error::Result;
 use crate::section::{SectionBuffer, SectionCounts, SectionHeaps};
 use crate::submit::{CommandPool, Holders, Lists, MAX_COMMAND_LISTS, PoolCounts, Recording, Stamp};
 use crate::texture::HostTexture;
+use crate::xbox::capture;
 use crate::xbox::counters::CounterLine;
 use crate::xbox::fence_watch::FenceWatch;
 use crate::xbox::fixed_samplers::{FixedSamplers, MAX_DISTINCT_FIXED_SAMPLERS};
@@ -181,6 +182,8 @@ pub(crate) struct Gpu {
     no_buffer: RateLimited,
     /// A title buffer got a copied home.
     copied: RateLimited,
+    /// `PVI_CAPTURE`'s worker (`crate::xbox::capture`).
+    capture: Option<capture::Worker>,
 }
 
 /// What the binding of draws counts, each logged at most once a second.
@@ -274,7 +277,13 @@ impl Gpu {
             copied: RateLimited::new(
                 "a title buffer is not in memory that opens as a heap; it is copied in",
             ),
+            capture: capture::Worker::from_env(),
         })
+    }
+
+    /// The frame capture worker, when `PVI_CAPTURE` turns it on.
+    pub(crate) fn capture(&self) -> Option<&capture::Worker> {
+        self.capture.as_ref()
     }
 
     /// The host device.
