@@ -69,6 +69,18 @@ pub(crate) struct Guid {
     pub data4: [u8; 8],
 }
 
+impl std::fmt::Display for Guid {
+    /// The registry form, `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let d = self.data4;
+        write!(
+            f,
+            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            self.data1, self.data2, self.data3, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+        )
+    }
+}
+
 /// `IUnknown`'s identifier.
 pub(crate) const IID_IUNKNOWN: Guid = Guid {
     data1: 0,
@@ -162,6 +174,14 @@ mod tests {
         assert_eq!(E_INVALIDARG.cast_unsigned(), 0x8007_0057);
         assert_eq!(from_win32(38).cast_unsigned(), 0x8007_0026);
         assert_eq!(from_win32(0), S_OK);
+    }
+
+    #[test]
+    fn a_guid_shows_in_its_registry_form() {
+        assert_eq!(
+            IID_IUNKNOWN.to_string(),
+            "00000000-0000-0000-c000-000000000046"
+        );
     }
 
     #[test]
