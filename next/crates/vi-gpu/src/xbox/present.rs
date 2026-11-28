@@ -323,6 +323,7 @@ fn copy_and_present(
     // With vsync unless frames are uncapped (`frame::pacing`); a flip-model
     // swap chain shows at most one frame per vertical blank either way.
     let sync = u32::from(crate::xbox::frame::pacing().vsync());
+    tracing::trace!(index, sync, "present");
     // SAFETY: presents a live swap chain.
     let result = unsafe { presenter.swap.Present(sync, DXGI_PRESENT(0)) };
     result
