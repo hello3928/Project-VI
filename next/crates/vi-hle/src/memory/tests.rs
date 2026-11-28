@@ -150,6 +150,50 @@ fn the_titles_hooks_take_xmem_alloc_and_free_once_installed() {
     assert_empty(&memory);
 }
 
+/// Counts calls to the hook table test's routines.
+static TABLE_HOOKED: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn table_alloc(_size: usize, _attributes: u64) -> *mut c_void {
+    TABLE_HOOKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    std::ptr::without_provenance_mut(0x1234_0000)
+}
+
+unsafe extern "system" fn table_free(_address: *mut c_void, _attributes: u64) {
+    TABLE_HOOKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[test]
+fn a_hook_table_is_read_at_each_call_once_both_routines_are_set() {
+    let memory = memory();
+    let table = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    // SAFETY: our table, which outlives its installation below.
+    let hooks = unsafe { HookTable::new(table.as_ptr() as usize) };
+    memory.set_allocation_hook_table(hooks).unwrap();
+    assert!(memory.set_allocation_hook_table(hooks).is_err());
+
+    let at = alloc(&memory, 64, 0);
+    assert_ne!(
+        at as usize, 0x1234_0000,
+        "an empty table: the system allocator"
+    );
+    free(&memory, at, 0);
+    let routines = [
+        table_alloc as AllocRoutine as usize,
+        table_free as FreeRoutine as usize,
+    ];
+    for (slot, routine) in table.iter().zip(routines) {
+        slot.store(routine, std::sync::atomic::Ordering::SeqCst);
+    }
+    assert_eq!(alloc(&memory, 64, 0) as usize, 0x1234_0000);
+    free(&memory, std::ptr::null_mut(), 0);
+    assert_eq!(TABLE_HOOKED.load(std::sync::atomic::Ordering::SeqCst), 2);
+    memory.clear_allocation_hook_table();
+    let at = alloc(&memory, 64, 0);
+    assert_ne!(at as usize, 0x1234_0000);
+    free(&memory, at, 0);
+    assert_empty(&memory);
+}
+
 #[test]
 fn physical_pages_map_alias_unmap_and_free() {
     let memory = memory();

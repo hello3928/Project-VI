@@ -43,7 +43,7 @@ mod xmem;
 #[path = "tests.rs"]
 mod tests;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use vi_memory::MemoryError;
@@ -92,6 +92,56 @@ pub struct AllocationHooks {
     pub free: unsafe extern "system" fn(*mut core::ffi::c_void, u64),
 }
 
+/// The title's `__XMemAllocationHooks__` export: the address of its two
+/// routine pointers (allocate, then free). They are read at each call, so
+/// the title may fill them in as it initialises; until both are set,
+/// `XMemAlloc` and `XMemFree` use the system allocator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookTable(usize);
+
+impl HookTable {
+    /// The table at `address`.
+    ///
+    /// # Safety
+    ///
+    /// `address` is non-zero, 8-byte aligned and readable for two
+    /// pointers, each null or a routine of [`AllocationHooks`]' types, for
+    /// as long as the table is installed.
+    #[must_use]
+    pub const unsafe fn new(address: usize) -> Self {
+        Self(address)
+    }
+
+    /// The table's address.
+    #[must_use]
+    pub const fn address(self) -> usize {
+        self.0
+    }
+
+    /// The hooks, once the title has set both.
+    fn read(self) -> Option<AllocationHooks> {
+        let slots = self.0 as *const usize;
+        // SAFETY: readable for two pointers while installed (`new`); the
+        // title may write them, hence volatile reads.
+        let alloc = unsafe { slots.read_volatile() };
+        // SAFETY: as above.
+        let free = unsafe { slots.wrapping_add(1).read_volatile() };
+        if alloc == 0 || free == 0 {
+            return None;
+        }
+        // SAFETY: non-null routine pointers of these types (`new`).
+        let alloc = unsafe { std::mem::transmute::<usize, AllocRoutine>(alloc) };
+        // SAFETY: as above.
+        let free = unsafe { std::mem::transmute::<usize, FreeRoutine>(free) };
+        Some(AllocationHooks { alloc, free })
+    }
+}
+
+/// [`AllocationHooks::alloc`]'s type.
+type AllocRoutine = unsafe extern "system" fn(usize, u64) -> *mut core::ffi::c_void;
+/// [`AllocationHooks::free`]'s type.
+type FreeRoutine = unsafe extern "system" fn(*mut core::ffi::c_void, u64);
+
 /// What console memory holds, for the diagnostics line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TitleMemoryStats {
@@ -120,6 +170,8 @@ pub struct TitleMemory {
     heap: Mutex<HeapBlocks>,
     transferred: AtomicU64,
     hooks: OnceLock<AllocationHooks>,
+    /// A [`HookTable`]'s address, or 0; it wins over `hooks`.
+    hook_table: AtomicUsize,
 }
 
 impl Default for TitleMemory {
@@ -138,6 +190,7 @@ impl TitleMemory {
             heap: Mutex::new(HeapBlocks::new()),
             transferred: AtomicU64::new(0),
             hooks: OnceLock::new(),
+            hook_table: AtomicUsize::new(0),
         }
     }
 
@@ -151,6 +204,24 @@ impl TitleMemory {
         self.hooks
             .set(hooks)
             .map_err(|_| AlreadyInstalled("allocation hooks"))
+    }
+
+    /// Installs the title's hook table, which `XMemAlloc` and `XMemFree`
+    /// read at each call from then on.
+    ///
+    /// # Errors
+    ///
+    /// [`AlreadyInstalled`] while one is installed; it stays.
+    pub fn set_allocation_hook_table(&self, table: HookTable) -> Result<(), AlreadyInstalled> {
+        self.hook_table
+            .compare_exchange(0, table.0, Ordering::AcqRel, Ordering::Acquire)
+            .map(drop)
+            .map_err(|_| AlreadyInstalled("allocation hook table"))
+    }
+
+    /// Removes the hook table (before the image holding it is unmapped).
+    pub fn clear_allocation_hook_table(&self) {
+        self.hook_table.store(0, Ordering::Release);
     }
 
     /// What it holds now.
@@ -205,7 +276,10 @@ impl TitleMemory {
 
     /// The title's hooks, if installed.
     pub(crate) fn hooks(&self) -> Option<AllocationHooks> {
-        self.hooks.get().copied()
+        match self.hook_table.load(Ordering::Acquire) {
+            0 => self.hooks.get().copied(),
+            table => HookTable(table).read(),
+        }
     }
 
     /// Standard memory handed to the system so far.
