@@ -1,6 +1,7 @@
 //! A title thread keeps using its pages while another thread changes the
 //! mappings next to them (unmapping them one at a time or a run at once,
-//! mapping other pages there, or the same pages again): on the console
+//! mapping other pages there, or the same pages again, by number or as
+//! what other addresses show, as a tiled resource's mapping does): on the console
 //! that thread never notices. Here every physical page is a view of its
 //! own, so none of these changes touches the writer's page, and no fault
 //! handler is registered to hide it if one did.
@@ -36,6 +37,79 @@ const LIMITS: Limits = Limits {
     views: 4 * PAGES,
 };
 
+/// Page `k` of the range at `base`.
+fn shown(base: TitleAddress, k: usize) -> TitleAddress {
+    TitleAddress::new(base.get() + k as u64 * PAGE_SIZE)
+}
+
+/// One round of changes by page number around the writer's page.
+fn by_number(
+    memory: &mut ConsoleMemory,
+    at: TitleAddress,
+    pages: &[PageNumber],
+    spare: &[PageNumber],
+) {
+    let (cut, beside) = (shown(at, CUT), shown(at, BESIDE));
+    // The same pages over the whole range.
+    memory.map_pages(at, pages).expect("the range is remapped");
+    // One page of it again.
+    memory
+        .map_pages(cut, &pages[CUT..=CUT])
+        .expect("the range is remapped");
+    // One page unmapped, another mapped there, then its own again.
+    memory.unmap(cut, PAGE_SIZE).expect("the range is remapped");
+    memory
+        .map_pages(cut, &spare[..1])
+        .expect("the range is remapped");
+    memory
+        .map_pages(cut, &pages[CUT..=CUT])
+        .expect("the range is remapped");
+    // The page beside the writer's replaced, and put back.
+    memory
+        .map_pages(beside, &spare[1..])
+        .expect("the range is remapped");
+    memory
+        .map_pages(beside, &pages[BESIDE..=BESIDE])
+        .expect("the range is remapped");
+    // The pages up to the writer's unmapped in one call, their
+    // placeholders joined next to its view, and mapped again.
+    memory
+        .unmap(at, USED as u64 * PAGE_SIZE)
+        .expect("the range is remapped");
+    memory
+        .map_pages(at, &pages[..USED])
+        .expect("the range is remapped");
+}
+
+/// One round of changes as what other addresses show, as a tiled
+/// resource's page mapping makes them: the page beside the writer's
+/// replaced by a spare and put back, the cut page by itself, the run up
+/// to the writer's from the mirror, and the run around it with the
+/// writer's own page among them.
+fn as_shown(
+    memory: &mut ConsoleMemory,
+    at: TitleAddress,
+    mirror: TitleAddress,
+    spares: TitleAddress,
+) {
+    let (cut, beside) = (shown(at, CUT), shown(at, BESIDE));
+    memory
+        .map_shown(beside, &[shown(spares, 0)])
+        .expect("the range is remapped");
+    memory
+        .map_shown(beside, &[shown(mirror, BESIDE)])
+        .expect("the range is remapped");
+    memory
+        .map_shown(cut, &[shown(mirror, CUT)])
+        .expect("the range is remapped");
+    let run: [TitleAddress; USED] = core::array::from_fn(|k| shown(mirror, k));
+    memory.map_shown(at, &run).expect("the range is remapped");
+    let around: [TitleAddress; 3] = core::array::from_fn(|k| shown(mirror, USED - 1 + k));
+    memory
+        .map_shown(shown(at, USED - 1), &around)
+        .expect("the range is remapped");
+}
+
 #[test]
 fn a_thread_using_its_pages_never_sees_them_go_while_the_pages_around_them_are_remapped() {
     let mut memory = ConsoleMemory::new(LIMITS).unwrap();
@@ -48,9 +122,17 @@ fn a_thread_using_its_pages_never_sees_them_go_while_the_pages_around_them_are_r
         .reserve(None, len, 0, Placement::Anywhere, 0)
         .unwrap();
     memory.map_pages(at, &pages).unwrap();
-    let used = usize::try_from(at.get() + USED as u64 * PAGE_SIZE).unwrap();
-    let cut = TitleAddress::new(at.get() + CUT as u64 * PAGE_SIZE);
-    let beside = TitleAddress::new(at.get() + BESIDE as u64 * PAGE_SIZE);
+    // The same pages again elsewhere, and the spare ones: sources for
+    // mapping what they show.
+    let mirror = memory
+        .reserve(None, len, 0, Placement::Anywhere, 0)
+        .unwrap();
+    memory.map_pages(mirror, &pages).unwrap();
+    let spares = memory
+        .reserve(None, SPARE as u64 * PAGE_SIZE, 0, Placement::Anywhere, 0)
+        .unwrap();
+    memory.map_pages(spares, &spare).unwrap();
+    let used = usize::try_from(shown(at, USED).get()).unwrap();
     let (stop, writes) = (AtomicBool::new(false), AtomicU64::new(0));
     let start = Barrier::new(2);
     std::thread::scope(|scope| {
@@ -68,21 +150,8 @@ fn a_thread_using_its_pages_never_sees_them_go_while_the_pages_around_them_are_r
         });
         start.wait();
         for _ in 0..ROUNDS {
-            // The same pages over the whole range.
-            memory.map_pages(at, &pages).unwrap();
-            // One page of it again.
-            memory.map_pages(cut, &pages[CUT..=CUT]).unwrap();
-            // One page unmapped, another mapped there, then its own again.
-            memory.unmap(cut, PAGE_SIZE).unwrap();
-            memory.map_pages(cut, &spare[..1]).unwrap();
-            memory.map_pages(cut, &pages[CUT..=CUT]).unwrap();
-            // The page beside the writer's replaced, and put back.
-            memory.map_pages(beside, &spare[1..]).unwrap();
-            memory.map_pages(beside, &pages[BESIDE..=BESIDE]).unwrap();
-            // The pages up to the writer's unmapped in one call, their
-            // placeholders joined next to its view, and mapped again.
-            memory.unmap(at, USED as u64 * PAGE_SIZE).unwrap();
-            memory.map_pages(at, &pages[..USED]).unwrap();
+            by_number(&mut memory, at, &pages, &spare);
+            as_shown(&mut memory, at, mirror, spares);
         }
         stop.store(true, Ordering::Relaxed);
     });
@@ -95,6 +164,8 @@ fn a_thread_using_its_pages_never_sees_them_go_while_the_pages_around_them_are_r
     assert!(!fault_handler_registered(), "no view was cut");
     assert_eq!(retried_faults(), 0);
     memory.release(at).unwrap();
+    memory.release(mirror).unwrap();
+    memory.release(spares).unwrap();
     memory.free_pages(&pages).unwrap();
     memory.free_pages(&spare).unwrap();
 }

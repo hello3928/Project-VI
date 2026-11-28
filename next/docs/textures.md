@@ -41,7 +41,17 @@ Every draw shaded no pixel, or wrote nothing that showed, for five reasons, each
 | A surface's own pipe and bank XOR, masked as addrlib masks it | `Layout::with_pipe_bank_xor` |
 | GPU detiling: the program (each address bit the parity of the coordinate bits its pattern names), its constants, a CPU model checked element by element against the layout; on the RTX 3060 it matches the CPU reference in every mode and both configurations, and costs a quarter of it or less in the tiled modes (below; linear rows copy faster on the CPU) | `vi-formats/src/detile.rs`, `vi-gpu/src/detile.rs` |
 | Change tracking: the write observer, a per-frame hash budget, GPU-written textures left alone | `vi-gpu/src/texture.rs` |
+| Page mappings: a queue's `CopyPageMappingsBatchX` maps the page pool's pages into tiled memory, in title memory itself (below) | `vi-gpu/src/xbox/page_mapping.rs`, `vi-memory` `ConsoleMemory::map_shown` |
 | `BCPack` decoding and `DirectStorage`'s codecs, tables from the user's files | `vi-formats/src/bcpack`, `vi-hle/src/storage/codecs.rs` |
+
+## Tiled memory and page mappings
+
+The title streams texture data into pages of the page pool it registers at boot (about 6 GiB, `RegisterPagePoolX`) and maps them into its tiled heap with the queue's `CopyPageMappingsBatchX`: each batch a destination and ranges of pool pages to show there, one page repeated, or none. There are two ways to give the host the same picture:
+
+- **In title memory** (chosen). The destination's pages become views of the sections the pool's pages are views of (`ConsoleMemory::map_shown`, one view per page as physical pages always are, so neighbours never show nothing). Title memory stays the one copy (architecture, "The central decision"): the CPU, the page table's views and a host texture's upload all read the pool pages where the title mapped them, and the textures over the destination are marked changed and uploaded at their next use, as after a file read.
+- **In a host reserved resource** (`UpdateTileMappings` onto a heap over the pool). The GPU would see the pool pages with no upload, but only through a host texture that is a reserved resource in a tiled layout the host chooses, which is not the console's swizzled layout the pages hold: the bytes would still need detiling. And the host refuses tile mappings onto heaps opened from title memory (architecture, the M2 result), so the pages would first be copied into heaps of the host's own: a second copy.
+
+Measured (300-second run, RTX 3060): 18 calls map 2,634 pages, none refused, at about 37 us a page; 60 ms in the busiest second (the first burst at boot), 16 ms around the first scene load, and no calls once the menu shows. The menu screen's pixels did not change with them (312 colours before and after): what it draws so far does not sample streamed textures.
 
 ## Missing
 
@@ -59,8 +69,7 @@ Every draw shaded no pixel, or wrote nothing that showed, for five reasons, each
 6. **Aliasing.** Resources placed over the same memory each get their own host texture; a GPU write through one is not seen through the other. A frame graph with transient heaps aliases this way.
 7. **View formats.** The view's own format is not used: an sRGB view of a UNORM texture samples without the sRGB decode, and a typeless reinterpretation is not made.
 8. **The GPU pass covers only memory a title buffer has opened** (placed textures beside buffers in a heap). Opening a heap for a texture alone is not done yet; committed textures are detiled on the CPU. It no longer leaks: title memory freed while a heap is open on it waits for the heap to close (`section.rs`, `SectionHeaps::free_when_closed`).
-9. **Page mappings.** The queue's `CopyPageMappingsBatchX` (slot 0xf8), which maps pages of the registered page pool (`xbox/page_pool.rs`) into the title's tiled heap, is not written: the title first calls it within seconds of boot (with one batch), to place streamed texture pages. A tiled texture there reads whatever the destination shows. It needs the physical page shown at a pool address, which `vi-memory` does not look up yet.
-10. **Per-upload allocations.** Each upload makes a committed buffer (staging or rows) and CPU-hashes the whole texture; both belong in a pool and a worker (coding standard rule 3, architecture "Threads").
+9. **Per-upload allocations.** Each upload makes a committed buffer (staging or rows) and CPU-hashes the whole texture; both belong in a pool and a worker (coding standard rule 3, architecture "Threads").
 
 ## Wrong
 

@@ -19,7 +19,8 @@
 //!   words; `view_maker`: host views of them.
 //! - `resource`: heaps and resources over title memory; `layout`: what a
 //!   resource takes; `resources`: the device's table of them;
-//!   `page_pool`: the pages tiled resources map onto; `page_views`: the page table's views of title memory; `formats`: the
+//!   `page_pool`: the pages tiled resources map onto; `page_mapping`: a
+//!   queue's mappings of them into tiled memory; `page_views`: the page table's views of title memory; `formats`: the
 //!   console's format numbers on the host.
 //! - `root_serialize`: `D3D12SerializeVersionedRootSignature`.
 //! - `pipeline`: root signatures and pipeline states; `pipeline_state`:
@@ -67,6 +68,7 @@ pub(crate) mod list_memory;
 pub(crate) mod list_output;
 pub(crate) mod list_root;
 pub(crate) mod object;
+pub(crate) mod page_mapping;
 pub(crate) mod page_pool;
 pub(crate) mod page_views;
 pub(crate) mod pipeline;

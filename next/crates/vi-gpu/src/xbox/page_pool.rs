@@ -76,6 +76,13 @@ impl PagePools {
         (index < pool.pages).then(|| pool.address + u64::from(index) * KIB_64)
     }
 
+    /// The first address and page count of the pool of `handle`, if it
+    /// names one.
+    pub(crate) fn pool(&self, handle: u64) -> Option<(u64, u32)> {
+        let pool = self.slots[self.slot(handle)?]?;
+        Some((pool.address, pool.pages))
+    }
+
     /// The slot of `handle`, if it names one inside the table.
     fn slot(&self, handle: u64) -> Option<usize> {
         let at = usize::try_from(handle.checked_sub(1)?).ok()?;
