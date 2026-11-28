@@ -160,13 +160,18 @@ pub(super) fn descriptor(cx: &mut Cx<'_>, at: OpRef, role: Role) -> Result<Desc,
             let Some(&table) = cx.desc_loads.get(&load) else {
                 return Err(Refusal::Descriptor("a descriptor loaded from memory"));
             };
+            // The load keeps its address in `d<dword 0>` ([`descriptor_load`]);
+            // a descriptor from dword `first` lies `4 * first` bytes on.
             let lop = cx.op_at(load)?;
-            let w =
-                cx.p.ir
-                    .writes(lop)
-                    .get(usize::from(first))
-                    .map(|w| w.value)
-                    .ok_or(Refusal::Inconsistent("a descriptor dword"))?;
+            let data = match cx.inst(lop)?.fields {
+                Fields::Smem(s) => s.data,
+                _ => None,
+            };
+            let w = data
+                .map(|d| cx.dst(lop, d, 0))
+                .transpose()?
+                .flatten()
+                .ok_or(Refusal::Inconsistent("a descriptor load without dword 0"))?;
             let address = format!("(d{} + {}u)", w.0, 4 * u32::from(first));
             let offset = res
                 .scalar_loads()

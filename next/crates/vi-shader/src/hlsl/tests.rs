@@ -828,6 +828,26 @@ fn a_gather_writes_four_texels_whatever_channel_it_picks() {
 }
 
 #[test]
+fn a_descriptor_in_the_upper_dwords_of_a_load_is_addressed_from_its_first() {
+    // s_load_dwordx16 s[8:23] from the table at 0x20, then image_sample
+    // v[4:7], v0, s[16:23] (the load's dwords 8-15), s[24:27] with a
+    // fixed sampler: the image's address is the load's plus 32 bytes.
+    const S_LOAD_DWORDX16: u32 = 0x04;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(S_LOAD_DWORDX16, 8, 0, 0x20));
+    for s in 24..28 {
+        a.w(asm::sop1(op::S_MOV_B32, s, int(0)));
+    }
+    a.i(&asm::mimg(op::IMAGE_SAMPLE, 4, 0, 16, 24))
+        .i(&asm::exp_mrt0(4))
+        .end();
+    let t = table_pixel(a.words());
+    assert!(t.source.contains(" + 32u) >> 5)"), "{}", t.source);
+    compile(&t);
+}
+
+#[test]
 fn sixteen_bit_addresses_unpack_and_residency_reads_as_resident() {
     // image_sample v[4:8], v0, s[8:15], s[16:19] a16 tfe: (u, v) as two
     // halves of v0, the residency code in v8; exp mrt0 v5-v8.
