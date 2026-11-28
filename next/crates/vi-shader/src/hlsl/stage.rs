@@ -566,10 +566,12 @@ pub(super) fn export(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<OpO
     };
     let ch = channels(cx, op, &e)?;
     let mut out = OpOut::default();
-    let assign = |name: &str, ch: &[String; 4], en: u8| -> Vec<String> {
+    // The channels hold the exported bits; a float output takes them as a
+    // float (`asfloat`), never as a converted integer.
+    let assign = |name: &str, bits: &str, ch: &[String; 4], en: u8| -> Vec<String> {
         (0..4)
             .filter(|c| en >> c & 1 != 0)
-            .map(|c| format!("{name}.{} = {};", ["x", "y", "z", "w"][c], ch[c]))
+            .map(|c| format!("{name}.{} = {bits}({});", ["x", "y", "z", "w"][c], ch[c]))
             .collect()
     };
     match (cx.stage, e.target) {
@@ -581,7 +583,8 @@ pub(super) fn export(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<OpO
                     .find(|s| s.system_value == 64 && s.index == u32::from(t))
                     .map_or(3, |s| s.component_type);
             cx.st.targets.insert(t, ty);
-            out.effects.extend(assign(&format!("vi_o{t}"), &ch, e.en));
+            out.effects
+                .extend(assign(&format!("vi_o{t}"), bits_as(ty), &ch, e.en));
         }
         (Stage::Pixel, 8) => {
             if e.en & !1 != 0 {
@@ -598,7 +601,7 @@ pub(super) fn export(cx: &mut Cx<'_>, op: &Op, inst: &Instruction) -> Result<OpO
             } else {
                 "vi_opos"
             };
-            out.effects.extend(assign(name, &ch, e.en));
+            out.effects.extend(assign(name, "asfloat", &ch, e.en));
             if cx.stage == Stage::Mesh {
                 wrap_vertex(cx, &mut out.effects);
             }
@@ -805,6 +808,16 @@ fn type_of(component_type: u32) -> &'static str {
         1 => "uint4",
         2 => "int4",
         _ => "float4",
+    }
+}
+
+/// The cast that takes exported bits as a component of [`type_of`]'s
+/// vector for `component_type`.
+fn bits_as(component_type: u32) -> &'static str {
+    match component_type {
+        1 => "asuint",
+        2 => "asint",
+        _ => "asfloat",
     }
 }
 

@@ -407,7 +407,57 @@ fn a_vertex_program_exports_position_and_parameters() {
     assert_eq!(t.interface.stage, Stage::Vertex);
     assert_eq!(t.interface.parameters, vec![1]);
     assert!(t.source.contains("SV_VertexID") && t.source.contains("ATTR1"));
+    // The position takes the exported bits as floats: 1.0 is 1.0, not
+    // 1065353216.
+    for c in ["x", "y", "z", "w"] {
+        assert!(
+            t.source.contains(&format!("vi_opos.{c} = asfloat(")),
+            "{}",
+            t.source
+        );
+    }
     compile(&t);
+}
+
+#[test]
+fn a_pixel_export_takes_its_bits_as_the_targets_component_type() {
+    for (component_type, cast) in [(3, "asfloat"), (1, "asuint"), (2, "asint")] {
+        let mut a = Asm::new();
+        for r in 4..8 {
+            a.w(asm::vop1(op::V_MOV_B32, r, int(1)));
+        }
+        a.i(&asm::exp_mrt0(4)).end();
+        let p = NativeProgram {
+            stage: HwStage::Ps,
+            wave: WaveSize::Wave32,
+            code: a.words(),
+            vgprs: 8,
+            sgprs: None,
+            lds_bytes: None,
+            user_data: Vec::new(),
+            resources: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 2,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+        };
+        let outputs = [signature("SV_Target", 0, 64, component_type)];
+        let sigs = Signatures {
+            outputs: &outputs,
+            ..Signatures::default()
+        };
+        let t = translate(&p, sigs, &Options::default()).expect("translates");
+        for c in ["x", "y", "z", "w"] {
+            assert!(
+                t.source.contains(&format!("vi_o0.{c} = {cast}(")),
+                "{}",
+                t.source
+            );
+        }
+        compile(&t);
+    }
 }
 
 #[test]
