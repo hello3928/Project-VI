@@ -9,6 +9,7 @@
 //! - [`swizzle`]: the GFX10 swizzle modes and their address equations.
 //! - [`copy`]: the CPU reference detiler and tiler.
 //! - [`bcpack`]: the `BCPack` decoder for block-compressed textures.
+//! - [`zlib`]: zlib and DEFLATE decoding, as `DirectStorage` inflates.
 
 #![forbid(unsafe_code)]
 
@@ -17,6 +18,7 @@ pub mod copy;
 pub mod desc;
 pub mod layout;
 pub mod swizzle;
+pub mod zlib;
 
 pub use copy::{LinearPitch, Subresource};
 pub use desc::{

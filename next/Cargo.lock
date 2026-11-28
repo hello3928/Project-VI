@@ -604,6 +604,7 @@ dependencies = [
 name = "vi-formats"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide",
  "pvi-formats",
  "tempfile",
  "thiserror",
