@@ -249,8 +249,11 @@ fn duplicate(cx: &Cx<'_>, w: &mut Walk, b: BlockId) -> Result<(), Refusal> {
                 .any(|op| matches!(op.class, OpClass::Barrier | OpClass::Message))
         });
     w.duplicated = w.duplicated.saturating_add(ops.max(1));
-    if wave_wide || w.duplicated > DUPLICATE_OPS {
-        return Err(Refusal::Flow("a block reached twice"));
+    if wave_wide {
+        return Err(Refusal::Flow("a block with wave-wide ops reached twice"));
+    }
+    if w.duplicated > DUPLICATE_OPS {
+        return Err(Refusal::Flow("more code reached twice than the bound"));
     }
     Ok(())
 }

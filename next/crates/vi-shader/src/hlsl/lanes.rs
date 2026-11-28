@@ -9,7 +9,9 @@
 //! (the console's inactive lanes) reads as out of range, from a ballot of
 //! the running lanes. What needs the other half of a split 64-lane wave
 //! (a ballot's other dword, a lane read across halves, the first active
-//! lane where the other half may hold it) is refused or, with
+//! lane where the other half may hold it, a wave test) goes through
+//! group-shared memory ([`share`]) where every thread of the group gets
+//! there together; elsewhere it is refused or, with
 //! [`super::Options::approximate_halves`], reads as if the other half were
 //! inactive. A `v_readfirstlane_b32` of a waterfall loop reads the lane's
 //! own value (the loop then runs once), and one of a value that is the

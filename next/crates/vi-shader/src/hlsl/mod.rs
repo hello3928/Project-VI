@@ -13,12 +13,15 @@
 //! `for (;;)` with `break` and `continue` ([`flow`]).
 //!
 //! Lanes: a 64-lane program on a 32-lane host runs as two 32-lane halves
-//! ([`Halves`]). Operations within a row, a quad or a half are exact;
-//! those that exchange across the halves are refused
-//! ([`Refusal::CrossHalf`]) unless [`Options::approximate_halves`] lets
-//! each half act as if the other were inactive. Graphics stages, and
-//! groups of at most 32 threads, use one half only, which the console
-//! itself can run (a wave with half its lanes), so they are exact.
+//! ([`Halves`]), and a 64-lane mesh program on any host (it cannot choose
+//! its wave size). Operations within a row, a quad or a half are exact;
+//! those that exchange across the halves go through group-shared memory
+//! where every thread of the group reaches them together, and are refused
+//! elsewhere ([`Refusal::CrossHalf`]) unless
+//! [`Options::approximate_halves`] lets each half act as if the other
+//! were inactive. Graphics stages, and groups of at most 32 threads, use
+//! one half only, which the console itself can run (a wave with half its
+//! lanes), so they are exact.
 //!
 //! Relies on the front end ([`crate::ir`], [`crate::structure`],
 //! [`crate::resource`]); does not compile (see [`crate::dxc`]).
