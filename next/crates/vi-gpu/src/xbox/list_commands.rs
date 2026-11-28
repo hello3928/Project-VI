@@ -39,7 +39,7 @@ use crate::binding::user_data::RootArgs;
 use crate::breadcrumbs::{CommandKind, ShaderHashes};
 use crate::buffer::BufferHome;
 use crate::submit::Recording;
-use crate::xbox::bind::{self, DrawValues};
+use crate::xbox::bind::{self, DrawValues, SamplerTables};
 use crate::xbox::fence_watch::Mirror;
 use crate::xbox::list::with_recording;
 use crate::xbox::object::{Held, This, guard};
@@ -90,6 +90,9 @@ pub(crate) struct DrawState {
     /// The placed buffers of mappings this recording reads outside any
     /// title resource, kept for it already (as addresses; 0 is free).
     mappings: [usize; MAX_LIST_MAPPINGS],
+    /// The sampler tables read at computed indices this recording has
+    /// made whole.
+    pub(crate) sampler_tables: SamplerTables,
 }
 
 impl DrawState {
@@ -116,6 +119,7 @@ impl DrawState {
         self.untouched = 0;
         self.signals = Signals::default();
         self.mappings = [0; MAX_LIST_MAPPINGS];
+        self.sampler_tables.clear();
     }
 
     /// Whether the mapping whose placed buffer is at `placed` must be kept

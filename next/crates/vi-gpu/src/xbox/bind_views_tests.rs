@@ -6,7 +6,7 @@
 //! (`crate::xbox::test_programs`) and every descriptor is made by the
 //! title's own calls here; the tests skip without DXC (or a device).
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{ID3D12DescriptorHeap, ID3D12Resource};
 use windows::core::GUID;
 
 use super::tests::{compute_pipeline, ready, view_heap};
@@ -16,8 +16,8 @@ use crate::xbox::layout::ResourceDesc;
 use crate::xbox::object::{Hresult, S_OK, This};
 use crate::xbox::resource::tests::{committed_buffer, title_bytes, wait_fence};
 use crate::xbox::test_programs::{
-    FIXED_SAMPLER_PROGRAM, FIXED_SAMPLES, SAMPLED_SIZE, TYPED_READ_PROGRAM, TYPED_WRITE_PROGRAM,
-    installed,
+    COMPUTED_SAMPLER_PROGRAM, FIXED_SAMPLER_PROGRAM, FIXED_SAMPLES, SAMPLED_SIZE,
+    TYPED_READ_PROGRAM, TYPED_WRITE_PROGRAM, UNMADE_SAMPLER, fixed_sampler_words, installed,
 };
 use crate::xbox::testing::{Status, device, iid, method, release, serial};
 
@@ -36,6 +36,9 @@ type CreateUav = extern "system" fn(This, This, This, *const [u32; 10], u64);
 type SetHeaps = extern "system" fn(This, u32, *const This);
 type SetPipeline = extern "system" fn(This, This);
 type SetTable = extern "system" fn(This, u32, u64);
+type SetConstant = extern "system" fn(This, u32, u32, u32);
+type CreateHeap = extern "system" fn(This, *const [u32; 4], *const GUID, *mut This) -> Hresult;
+type Start = extern "system" fn(This) -> u64;
 type Dispatch = extern "system" fn(This, u32, u32, u32);
 type Execute = extern "system" fn(This, u32, *const This);
 type Signal = extern "system" fn(This, This, u64) -> Hresult;
@@ -68,16 +71,24 @@ impl Runner {
     /// Dispatches `groups` groups of `pipeline`, its table at `table` of
     /// `heap`, once the pipeline is ready, and waits for the GPU.
     fn dispatch(&mut self, heap: This, pipeline: This, table: u64, groups: u32) {
+        self.run(pipeline, |list| {
+            method::<SetHeaps>(list, 0x100)(list, 1, &raw const heap);
+            method::<SetTable>(list, 0x118)(list, 0, table);
+            method::<Dispatch>(list, 0x70)(list, groups, 1, 1);
+        });
+    }
+
+    /// Records `pipeline` and then `record` on the list, once the pipeline
+    /// is ready, runs it and waits for the GPU.
+    fn run(&mut self, pipeline: This, record: impl FnOnce(This)) {
         let list = self.list;
         ready(pipeline);
         if self.signalled > 0 {
             let reset = method::<Reset>(list, 0x50);
             assert_eq!(reset(list, self.allocator, core::ptr::null_mut()), S_OK);
         }
-        method::<SetHeaps>(list, 0x100)(list, 1, &raw const heap);
         method::<SetPipeline>(list, 0xc8)(list, pipeline);
-        method::<SetTable>(list, 0x118)(list, 0, table);
-        method::<Dispatch>(list, 0x70)(list, groups, 1, 1);
+        record(list);
         assert_eq!(method::<Status>(list, 0x48)(list), S_OK);
         method::<Execute>(self.queue, 0x50)(self.queue, 1, &raw const list);
         self.signalled += 1;
@@ -309,6 +320,76 @@ fn a_descriptor_read_by_one_program_and_written_by_another_keeps_both_views() {
     assert_eq!(after.twins, made.twins);
     runner.release();
     for object in [reader, writer, heap].into_iter().chain(buffers) {
+        release(object, 1);
+    }
+    release(device, 1);
+}
+
+/// A shader-visible sampler heap of `count` samplers on `device`, every
+/// sampler's words zero, and its start.
+fn sampler_heap(device: This, count: u32) -> (This, u64) {
+    let desc = [1u32, count, 1, 0];
+    let mut heap = core::ptr::null_mut();
+    let create = method::<CreateHeap>(device, 0x70);
+    let made = create(
+        device,
+        &raw const desc,
+        &iid::<ID3D12DescriptorHeap>(),
+        &raw mut heap,
+    );
+    assert_eq!(made, S_OK);
+    let start = method::<Start>(heap, 0x50)(heap);
+    title_bytes(start, usize::try_from(count).unwrap() * 16).fill(0);
+    (heap, start)
+}
+
+#[test]
+fn a_sampler_read_at_a_computed_index_is_made_with_its_whole_table() {
+    let _serial = serial();
+    if !installed() {
+        return;
+    }
+    let Some(device) = device() else {
+        return;
+    };
+    let (texture, pattern) = patterned_texture(device);
+    let result = committed_buffer(device, 256);
+    let (views, start) = view_heap(device);
+    method::<CreateSrv>(device, 0x90)(device, texture, core::ptr::null(), start);
+    let create_uav = method::<CreateUav>(device, 0x98);
+    let none = core::ptr::null_mut();
+    create_uav(device, result, none, &raw const RAW_VIEW, start + 32);
+    // The table starts at sampler 2; its entries 1 and 4 repeat and clamp.
+    let (samplers, sampler_start) = sampler_heap(device, 8);
+    let [repeat, clamp, ..] = fixed_sampler_words();
+    for (index, words) in [(3_u64, repeat), (6, clamp)] {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        title_bytes(sampler_start + index * 16, 16).copy_from_slice(&bytes);
+    }
+    let pipeline = compute_pipeline(device, COMPUTED_SAMPLER_PROGRAM);
+    let mut runner = Runner::new(device);
+    let mut sample = |entry: u32| {
+        title_bytes(address(result), 4).fill(0);
+        runner.run(pipeline, |list| {
+            let heaps = [views, samplers];
+            method::<SetHeaps>(list, 0x100)(list, 2, heaps.as_ptr());
+            method::<SetTable>(list, 0x118)(list, 0, start);
+            method::<SetTable>(list, 0x118)(list, 1, sampler_start + 2 * 16);
+            method::<SetConstant>(list, 0x128)(list, 2, entry, 0);
+            method::<Dispatch>(list, 0x70)(list, 1, 1, 1);
+        });
+        word(address(result))
+    };
+    let texel = |(x, y): (u32, u32)| {
+        let at = usize::try_from((y * SAMPLED_SIZE.0 + x) * 4).unwrap();
+        u32::from_le_bytes(pattern[at..at + 4].try_into().unwrap())
+    };
+    let clamped = sample(4);
+    assert_ne!(clamped, UNMADE_SAMPLER, "the computed sampler was made");
+    assert_eq!(clamped, texel((63, 3)), "clamped at the edge");
+    assert_eq!(sample(1), texel((5, 3)), "repeated past the edge");
+    runner.release();
+    for object in [pipeline, views, samplers, result, texture] {
         release(object, 1);
     }
     release(device, 1);
