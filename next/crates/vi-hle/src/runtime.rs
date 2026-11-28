@@ -16,6 +16,7 @@ use crate::error::HleError;
 use crate::files::crt::Crt;
 use crate::files::drives::DriveMap;
 use crate::handles::{HandleTable, MAX_TITLE_HANDLES, TitleHandle};
+use crate::memory::TitleMemory;
 use crate::objects::{KernelObject, Kinds, ObjectKind};
 use crate::threads::{CoreMap, TitleThreads};
 
@@ -54,6 +55,7 @@ pub struct Runtime {
     shutdown: AtomicBool,
     cores: CoreMap,
     crt: OnceLock<Option<Crt>>,
+    memory: TitleMemory,
 }
 
 /// The process's runtime, made on first use with no drives mounted.
@@ -87,6 +89,7 @@ impl Runtime {
             shutdown: AtomicBool::new(false),
             cores: CoreMap::for_host(),
             crt: OnceLock::new(),
+            memory: TitleMemory::default(),
         }
     }
 
@@ -167,6 +170,12 @@ impl Runtime {
             peak_handles: self.handles.peak(),
             max_handles: self.handles.capacity(),
         }
+    }
+
+    /// The title's memory.
+    #[must_use]
+    pub const fn memory(&self) -> &TitleMemory {
+        &self.memory
     }
 
     /// The handle table.

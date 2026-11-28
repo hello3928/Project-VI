@@ -16,10 +16,11 @@ use core::ffi::c_void;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
-    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc,
-    VirtualAlloc2, VirtualFree,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+    MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
+    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForSingleObject};
 
@@ -94,6 +95,40 @@ pub(crate) fn reserve_placeholder(at: Option<usize>, len: usize) -> Result<usize
     };
     if got.is_null() {
         return Err(MemoryError::last_os("VirtualAlloc2"));
+    }
+    Ok(got as usize)
+}
+
+/// Reserves `len` bytes as one placeholder lying in `[lowest, highest]`
+/// (`highest` is the last byte allowed, one below a 64 KiB boundary).
+pub(crate) fn reserve_placeholder_within(
+    lowest: usize,
+    highest: usize,
+    len: usize,
+) -> Result<usize> {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: reserves address space only; the one extended parameter
+    // points at `requirements`, which outlives the call.
+    let got = unsafe {
+        VirtualAlloc2(
+            current_process(),
+            core::ptr::null(),
+            len,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            &raw mut parameter,
+            1,
+        )
+    };
+    if got.is_null() {
+        return Err(MemoryError::last_os("VirtualAlloc2(within)"));
     }
     Ok(got as usize)
 }

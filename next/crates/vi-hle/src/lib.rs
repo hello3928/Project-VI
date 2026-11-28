@@ -14,7 +14,7 @@
 //!   [`TitleThreads`] extension point through which `vi-image` sets up
 //!   each title thread's TLS.
 //! * [`files`]: virtual drives, file handles, the C runtime's file calls.
-//! * [`memory`]: the seam with `vi-memory`, which owns title memory.
+//! * [`memory`]: console memory (`xmem.dll`) on `vi-memory`'s sections.
 //!
 //! Objects the title holds handles to live in a bounded, generation-checked
 //! table ([`handles`]) owned by the process's [`Runtime`], its only global.

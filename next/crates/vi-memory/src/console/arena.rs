@@ -1,0 +1,204 @@
+//! An arena: one title space and the reservations the title has made in
+//! it. A reservation is a range the title owns (what `XMemVirtualAlloc`
+//! hands out); inside it, views of sections come and go as the title
+//! commits memory and maps physical pages. Outside every reservation the
+//! space is free for the next one.
+//!
+//! The reservation list is sorted by address, allocated once with room
+//! for [`MAX_RESERVATIONS`], and refuses more. Placing one is first fit.
+
+use std::sync::Arc;
+
+use crate::console::sections::Sections;
+use crate::console::{MAX_RESERVATIONS, Reservation};
+use crate::error::{MemoryError, Result};
+use crate::section::Section;
+use crate::space::{MAX_REGIONS, TitleSpace, View};
+use crate::units::{PAGE_SIZE, SectionOffset, TitleAddress};
+
+/// A title space and its reservations.
+#[derive(Debug)]
+pub(crate) struct Arena {
+    space: TitleSpace,
+    reservations: Vec<Reservation>,
+}
+
+impl Arena {
+    /// An arena over `space`, with no reservations.
+    pub(crate) fn new(space: TitleSpace) -> Self {
+        Self {
+            space,
+            reservations: Vec::with_capacity(MAX_RESERVATIONS),
+        }
+    }
+
+    /// Its title space.
+    pub(crate) fn space(&self) -> &TitleSpace {
+        &self.space
+    }
+
+    /// Its title space, to read and write through.
+    pub(crate) fn space_mut(&mut self) -> &mut TitleSpace {
+        &mut self.space
+    }
+
+    /// How many reservations it holds.
+    pub(crate) fn reservation_count(&self) -> usize {
+        self.reservations.len()
+    }
+
+    /// The first free range of `len` bytes at a multiple of `alignment` (a
+    /// power of two, at least a page).
+    ///
+    /// # Errors
+    /// [`MemoryError::NoRoom`] when no free range is large enough.
+    pub(crate) fn place(&self, len: u64, alignment: u64) -> Result<TitleAddress> {
+        debug_assert!(
+            alignment.is_power_of_two() && alignment >= PAGE_SIZE,
+            "checked"
+        );
+        let end = self.space.base().get() + self.space.len();
+        let mut free_from = self.space.base().get();
+        let ends = self
+            .reservations
+            .iter()
+            .map(|r| (r.at.get(), r.at.get() + r.len))
+            .chain(core::iter::once((end, end)));
+        for (next, next_end) in ends {
+            let start = free_from.checked_next_multiple_of(alignment);
+            if let Some(start) = start.filter(|s| s.checked_add(len).is_some_and(|e| e <= next)) {
+                return Ok(TitleAddress::new(start));
+            }
+            free_from = free_from.max(next_end);
+        }
+        Err(MemoryError::NoRoom { len, alignment })
+    }
+
+    /// Records a reservation of `[at, at + len)`, which must be free.
+    ///
+    /// # Errors
+    /// [`MemoryError::OutOfRange`] outside the space;
+    /// [`MemoryError::Overlaps`] over another reservation;
+    /// [`MemoryError::ReservationsFull`] at the ceiling.
+    pub(crate) fn insert(&mut self, reservation: Reservation) -> Result<()> {
+        let (at, len) = (reservation.at, reservation.len);
+        if !self.space.contains(at, len) {
+            return Err(MemoryError::OutOfRange {
+                what: "the arena",
+                start: at.get(),
+                len,
+            });
+        }
+        let index = self.reservations.partition_point(|r| r.at < at);
+        let after_previous = index == 0 || {
+            let previous = &self.reservations[index - 1];
+            previous.at.get() + previous.len <= at.get()
+        };
+        let before_next = self
+            .reservations
+            .get(index)
+            .is_none_or(|next| at.get() + len <= next.at.get());
+        if !(after_previous && before_next) {
+            return Err(MemoryError::Overlaps { at, len });
+        }
+        if self.reservations.len() >= MAX_RESERVATIONS {
+            return Err(MemoryError::ReservationsFull {
+                ceiling: MAX_RESERVATIONS,
+            });
+        }
+        self.reservations.insert(index, reservation);
+        Ok(())
+    }
+
+    /// The reservation holding all of `[at, at + len)`, if one does.
+    pub(crate) fn containing(&self, at: TitleAddress, len: u64) -> Option<&Reservation> {
+        let after = self.reservations.partition_point(|r| r.at <= at);
+        let candidate = self.reservations.get(after.checked_sub(1)?)?;
+        let end = at.get().checked_add(len)?;
+        (end <= candidate.at.get() + candidate.len).then_some(candidate)
+    }
+
+    /// Forgets the reservation starting at `at` and returns it; its views
+    /// must be unmapped first.
+    pub(crate) fn remove(&mut self, at: TitleAddress) -> Option<Reservation> {
+        let index = self.reservations.binary_search_by_key(&at, |r| r.at).ok()?;
+        Some(self.reservations.remove(index))
+    }
+
+    /// Maps `len` bytes of `section` from `offset` at `at` and counts the
+    /// view in `sections`.
+    pub(crate) fn map(
+        &mut self,
+        sections: &mut Sections,
+        at: TitleAddress,
+        section: &Section,
+        offset: u64,
+        len: u64,
+    ) -> Result<()> {
+        self.space
+            .map(at, section, SectionOffset::new(offset), len)?;
+        sections.add_mapped(section.id(), len);
+        Ok(())
+    }
+
+    /// Unmaps everything shown in `[at, at + len)`. A view reaching past
+    /// either end is cut there: its parts outside are mapped again.
+    ///
+    /// # Errors
+    /// [`MemoryError::Os`] when the system refuses; what was unmapped
+    /// before stays unmapped.
+    pub(crate) fn unmap(
+        &mut self,
+        sections: &mut Sections,
+        at: TitleAddress,
+        len: u64,
+    ) -> Result<()> {
+        // Each pass removes one view from the range, so there are at most
+        // as many passes as the space has regions.
+        for _ in 0..MAX_REGIONS {
+            let Some(view) = self.space.first_view_in(at, len) else {
+                return Ok(());
+            };
+            let section = sections.get(view.section).map(Arc::clone);
+            self.space.unmap(view.at)?;
+            if let Some(section) = section {
+                self.map_outside(sections, &section, view, at, len)?;
+            }
+            sections.remove_mapped(view.section, view.len);
+        }
+        debug_assert!(
+            self.space.first_view_in(at, len).is_none(),
+            "a range holds fewer views than the space has regions"
+        );
+        Ok(())
+    }
+
+    /// Maps again the parts of `view`, just unmapped, that lie outside
+    /// `[at, at + len)`.
+    fn map_outside(
+        &mut self,
+        sections: &mut Sections,
+        section: &Section,
+        view: View,
+        at: TitleAddress,
+        len: u64,
+    ) -> Result<()> {
+        let (view_start, view_end) = (view.at.get(), view.at.get() + view.len);
+        let end = at.get() + len;
+        if view_start < at.get() {
+            let before = at.get() - view_start;
+            self.map(sections, view.at, section, view.offset.get(), before)?;
+        }
+        if view_end > end {
+            let offset = view.offset.get() + (end - view_start);
+            self.map(
+                sections,
+                TitleAddress::new(end),
+                section,
+                offset,
+                view_end - end,
+            )?;
+        }
+        Ok(())
+    }
+}

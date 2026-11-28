@@ -40,8 +40,8 @@ pub enum Group {
     Crt,
     /// The C++ standard library, `msvcp140.dll`.
     Msvcp,
-    /// The console's memory API, `xmem.dll`. Its functions belong to
-    /// `vi-memory`; this table lists none, and the host never serves it.
+    /// The console's memory API, `xmem.dll` ([`crate::memory`]). The host
+    /// never serves it.
     Memory,
 }
 
@@ -128,6 +128,8 @@ pub enum Family {
     Threads,
     /// [`crate::files`].
     Files,
+    /// [`crate::memory`].
+    Memory,
 }
 
 /// The address of one of our functions.
