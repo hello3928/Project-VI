@@ -7,8 +7,10 @@
 //!
 //! `PVI_CENSUS_LIMIT` caps the programs, `PVI_CENSUS_APPROX=1` lets split
 //! 64-lane waves approximate, `PVI_CENSUS_EMIT_ONLY=1` skips DXC,
-//! `PVI_CENSUS_STAGE` keeps the programs whose stage key contains it, and `PVI_CENSUS_DUMP` names a folder outside
-//! the repository for a few failing sources, for debugging.
+//! `PVI_CENSUS_STAGE` keeps the programs whose stage key contains it,
+//! `PVI_CENSUS_WORKERS` sets the threads (at most [`MAX_WORKERS`]), and
+//! `PVI_CENSUS_DUMP` names a folder outside the repository for a few
+//! failing sources, for debugging.
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -22,8 +24,10 @@ use crate::dxc::{Dxc, DxcError, Job};
 use crate::isa::WaveSize;
 use crate::pack_tests::{MARKER, find_all, record};
 
-/// Compile threads.
+/// Compile threads, unless `PVI_CENSUS_WORKERS` says otherwise.
 const WORKERS: usize = 12;
+/// The most threads `PVI_CENSUS_WORKERS` may ask for.
+const MAX_WORKERS: usize = 64;
 /// Failing sources written per kind when dumping.
 const DUMPS_PER_KIND: usize = 3;
 
@@ -345,11 +349,16 @@ fn the_users_shader_pack_translates_compiles_and_validates() {
     let mut items = gather(&data, usize::MAX);
     items.retain(|i| stage_key(&i.program).contains(&stage));
     items.truncate(limit);
+    let workers = std::env::var("PVI_CENSUS_WORKERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(WORKERS)
+        .clamp(1, MAX_WORKERS);
     let tally = Mutex::new(Tally::default());
     let next = AtomicUsize::new(0);
     let started = Instant::now();
     std::thread::scope(|s| {
-        for _ in 0..WORKERS {
+        for _ in 0..workers {
             s.spawn(|| {
                 for _ in 0..items.len() {
                     let i = next.fetch_add(1, Ordering::Relaxed);
