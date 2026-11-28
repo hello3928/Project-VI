@@ -251,3 +251,98 @@ fn bad_coordinates_are_refused() {
     ));
     assert!(Layout::new(&desc(0, 4, 1, 4, SwizzleMode::Sw4kbS)).is_err());
 }
+
+/// Synthetic surfaces for one mode and element size: odd extents, a mip
+/// tail, an array, block compression, a 1D array, several blocks and,
+/// where the mode allows, a volume.
+fn pinned_surfaces(mode: SwizzleMode, element: ElementBytes) -> Vec<SurfaceDesc> {
+    let mut all = vec![
+        SurfaceDesc::texture_2d(37, 23, 6, element, mode),
+        SurfaceDesc {
+            depth_or_array: 3,
+            ..SurfaceDesc::texture_2d(64, 64, 7, element, mode)
+        },
+        SurfaceDesc {
+            texels: ElementTexels::Block4x4,
+            ..SurfaceDesc::texture_2d(101, 66, 7, element, mode)
+        },
+        SurfaceDesc {
+            dimension: Dimension::D1,
+            depth_or_array: 2,
+            ..SurfaceDesc::texture_2d(300, 1, 5, element, mode)
+        },
+        SurfaceDesc::texture_2d(300, 200, 1, element, mode),
+    ];
+    if mode.allows_volume() {
+        all.push(volume(21, 13, 19, 5, element.bytes(), mode));
+    }
+    all
+}
+
+/// An FNV-1a hash, continuing from `h`, of every element's address in
+/// `l`: mips in order, then slices, rows and columns; 8 little-endian
+/// bytes each.
+fn address_hash(l: &Layout, mut h: u64) -> u64 {
+    for (mip, m) in (0..).zip(l.mips()) {
+        for z in 0..l.depth_of(m) {
+            for y in 0..m.height {
+                for x in 0..m.width {
+                    for byte in l.element_offset(mip, x, y, z).unwrap().to_le_bytes() {
+                        h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+                    }
+                }
+            }
+        }
+    }
+    h
+}
+
+/// The addresses of the modes without pipe and bank XOR as they were
+/// checked against addrlib and the old runtime: one hash per mode and
+/// element size over [`pinned_surfaces`].
+#[test]
+fn plain_mode_addresses_stay_as_they_were() {
+    use SwizzleMode::{Linear, Sw4kbD, Sw4kbS, Sw64kbD, Sw64kbS, Sw256bD, Sw256bS};
+    #[rustfmt::skip]
+    let expected: [(SwizzleMode, [u64; 5]); 7] = [
+        // 1, 2, 4, 8 and 16 bytes per element.
+        (Linear, [
+            0xf26f_0d61_9837_d227, 0x371e_540a_cb60_ed0f, 0x9f83_57f1_eff9_3a3f,
+            0x0668_15f8_d40e_466c, 0x555e_6a0f_2071_2e39,
+        ]),
+        (Sw256bS, [
+            0x2a19_3817_b847_1a7a, 0x4774_b680_7cfd_bb95, 0x9297_3160_1872_39a1,
+            0xe376_2c0f_605c_bc3e, 0x1926_1c0e_7eb9_6d96,
+        ]),
+        (Sw256bD, [
+            0xf270_aa19_c82a_3612, 0x4774_b680_7cfd_bb95, 0x5958_ce64_b02d_a5a1,
+            0x73d0_80c7_de71_481e, 0xb29a_81a3_6e4e_c716,
+        ]),
+        (Sw4kbS, [
+            0x8263_53b6_e9ca_8078, 0xe7b4_d186_c495_fe57, 0x6fa8_9338_5257_4fbe,
+            0x648d_3fd3_26d0_ee67, 0x8881_c177_d37c_63af,
+        ]),
+        (Sw4kbD, [
+            0xa815_834d_bf7b_a798, 0xfd4f_3d1d_1c2d_3e70, 0x6122_3f25_f594_55f8,
+            0xabdc_3e41_5b8b_270a, 0xe550_7185_47cf_819d,
+        ]),
+        (Sw64kbS, [
+            0x5206_05ca_9c50_68b1, 0xcfec_464c_7e85_92db, 0x96b9_795c_0b9d_6017,
+            0xafb4_c16d_a591_8fd3, 0xac9e_52a0_ca98_62aa,
+        ]),
+        (Sw64kbD, [
+            0xe156_a58a_37e0_8959, 0x6979_d8f7_f2dd_773d, 0xa993_d92c_ab0a_a437,
+            0xfeb2_911d_b6e8_9c08, 0xe9fa_e60b_228b_feb1,
+        ]),
+    ];
+    for (mode, hashes) in expected {
+        for (want, element) in hashes.into_iter().zip(ElementBytes::ALL) {
+            let got = pinned_surfaces(mode, element)
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325, |h, d| {
+                    address_hash(&Layout::new(d).unwrap(), h)
+                });
+            assert_eq!(got, want, "{mode:?} {element:?}");
+        }
+    }
+}
