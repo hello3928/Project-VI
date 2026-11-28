@@ -15,8 +15,9 @@
 //! [`crate::xbox::indirect`]. A draw or dispatch runs only when its
 //! pipeline has a host pipeline ([`crate::xbox::pipeline::request`]) and
 //! its programs bind ([`crate::xbox::bind`]); otherwise it is skipped and
-//! counted, never waited for. A command that runs is recorded between
-//! breadcrumbs that carry its pipeline's shader hashes. Unordered access
+//! counted, never waited for. Mesh dispatches (0x408, the console's
+//! 0x3f8 two slots later) run as the host's. A command that runs is
+//! recorded between breadcrumbs that carry its pipeline's shader hashes. Unordered access
 //! and aliasing barriers become host barriers on every resource; the
 //! title's transitions are not followed: buffers stay in the common state
 //! and are promoted on use, and textures are moved by the list's own
@@ -31,7 +32,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_TYPE,
     D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_BARRIER_TYPE_UAV,
     D3D12_RESOURCE_UAV_BARRIER, D3D12_VIEWPORT, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList6,
 };
+
+use windows::core::Interface;
 
 use crate::binding::StageSet;
 use crate::binding::ring::Cursor;
@@ -394,6 +398,19 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
     dispatch(this, x, y, z);
 }
 
+/// `DispatchMesh(x, y, z)`: groups of the mesh pipeline set. A host
+/// list that cannot dispatch mesh work (no `ID3D12GraphicsCommandList6`)
+/// records nothing; the device made mesh pipelines only where it can.
+extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+    run(this, CommandKind::Mesh, DrawValues::default(), |list| {
+        if let Ok(mesh) = list.cast::<ID3D12GraphicsCommandList6>() {
+            // SAFETY: a mesh dispatch on an open host list with a mesh
+            // pipeline bound.
+            unsafe { mesh.DispatchMesh(x, y, z) };
+        }
+    });
+}
+
 /// A barrier as the title passes it: type, flags, then the type's fields.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -528,6 +545,7 @@ pub(crate) const fn fill(table: &mut [*const (); crate::xbox::object::TABLE_SLOT
     table[26] = barrier as *const (); // 0xd0
     table[32] = set_heaps as *const (); // 0x100
     table[80] = dispatch_x as *const (); // 0x280 (0x270 + 2 slots)
+    table[129] = dispatch_mesh as *const (); // 0x408 (0x3f8 + 2 slots)
     table[131] = pipe_sync as *const (); // 0x418 top of pipe (0x408 + 2)
     table[132] = pipe_sync as *const (); // 0x420 bottom of pipe (0x410 + 2)
 }

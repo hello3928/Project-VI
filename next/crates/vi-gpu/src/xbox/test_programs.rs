@@ -21,6 +21,10 @@ pub(crate) const BIND_PROGRAM: &[u8] = b"a compute program that binds by the con
 /// A vertex program drawing one triangle over the whole target.
 pub(crate) const FULL_SCREEN: &[u8] = b"a vertex program that covers the target";
 
+/// A mesh program of one triangle over the whole target, in one group
+/// of one thread.
+pub(crate) const MESH_FULL_SCREEN: &[u8] = b"a mesh program that covers the target";
+
 /// A pixel program writing the colour in its first user-data dword.
 pub(crate) const FLAT_COLOUR: &[u8] = b"a pixel program of one colour";
 
@@ -102,6 +106,19 @@ float4 main(uint id : SV_VertexID) : SV_Position {
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 ";
+
+const MESH_HLSL: &str = r#"
+struct Vertex { float4 position : SV_Position; };
+[outputtopology("triangle")]
+[numthreads(1, 1, 1)]
+void main(out vertices Vertex corners[3], out indices uint3 triangles[1]) {
+    SetMeshOutputCounts(3, 1);
+    corners[0].position = float4(-1, 1, 0, 1);
+    corners[1].position = float4(3, 1, 0, 1);
+    corners[2].position = float4(-1, -3, 0, 1);
+    triangles[0] = uint3(0, 1, 2);
+}
+"#;
 
 const PIXEL_HLSL: &str = r"
 cbuffer UserData : register(b0) { uint4 u[8]; };
@@ -366,6 +383,10 @@ fn programs() -> Option<Vec<(&'static [u8], Translated)>> {
             made(VERTEX_HLSL, "vs_6_6", empty(ProgramStage::Vertex, 2))?,
         ),
         (FLAT_COLOUR, made(PIXEL_HLSL, "ps_6_6", colour_interface())?),
+        (
+            MESH_FULL_SCREEN,
+            made(MESH_HLSL, "ms_6_6", empty(ProgramStage::Mesh, 8))?,
+        ),
         (
             FIXED_SAMPLER_PROGRAM,
             made(FIXED_SAMPLER_HLSL, "cs_6_6", fixed_sampler_interface())?,
