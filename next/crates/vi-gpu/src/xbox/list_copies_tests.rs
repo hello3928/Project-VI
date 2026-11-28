@@ -127,3 +127,45 @@ fn a_copy_the_host_refuses_is_dropped_and_the_list_still_runs() {
     }
     release(device, 1);
 }
+
+#[test]
+fn title_memory_is_copied_between_buffers_in_list_order() {
+    type CopyMemory = extern "system" fn(This, u64, u64, u64, u32);
+    type Hint = extern "system" fn(This, u64, u64) -> u64;
+    let _serial = serial();
+    let Some(device) = device() else {
+        return;
+    };
+    let (source, target) = (
+        committed_buffer(device, 4096),
+        committed_buffer(device, 4096),
+    );
+    // SAFETY: live resources of the test's.
+    let from = unsafe { resource::resource(source) }.address();
+    // SAFETY: as above.
+    let to = unsafe { resource::resource(target) }.address();
+    for (i, byte) in title_bytes(from, 4096).iter_mut().enumerate() {
+        *byte = u8::try_from(i % 253).unwrap();
+    }
+    title_bytes(to, 4096).fill(0);
+    let (queue, allocator, list, fence) = crate::xbox::queue::tests::objects(device);
+    assert_eq!(method::<Hint>(list, 0x328)(list, 2, 1), 0);
+    let copy = method::<CopyMemory>(list, 0x1f0);
+    copy(list, to + 64, from + 16, 1000, 0);
+    // Past the target: dropped.
+    copy(list, to + 4000, from, 1 << 20, 0);
+    assert_eq!(method::<Status>(list, 0x48)(list), S_OK);
+    method::<Execute>(queue, 0x50)(queue, 1, &raw const list);
+    assert_eq!(method::<Signal>(queue, 0x80)(queue, fence, 1), S_OK);
+    wait_fence(fence, 1);
+    assert_eq!(title_bytes(to + 64, 1000), title_bytes(from + 16, 1000));
+    assert_eq!(title_bytes(to, 64), [0; 64], "nothing before");
+    assert!(
+        title_bytes(to + 4000, 96).iter().all(|&b| b == 0),
+        "nothing past"
+    );
+    for object in [list, allocator, fence, queue, source, target] {
+        release(object, 1);
+    }
+    release(device, 1);
+}

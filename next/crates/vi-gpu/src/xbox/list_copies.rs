@@ -22,6 +22,10 @@
 //! format family than its texture (or of a texture held wider), a
 //! subresource the texture lacks, or two buffers.
 //!
+//! The console's memory copy (0x1f0) copies between the homes of the
+//! title buffers holding both ranges; its driver hint (0x328) does
+//! nothing.
+//!
 //! **Unknown.** The flags; they are ignored.
 
 use std::sync::Arc;
@@ -380,12 +384,64 @@ extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32
     copy_resource(this, dst, src);
 }
 
+/// The home of the title buffer holding `address..address + bytes`, the
+/// buffer's key and `address`'s offset in the home's resource.
+fn buffer_at(gpu: &Gpu, address: u64, bytes: u64) -> Option<(BufferHome, ResourceKey, u64)> {
+    let (key, offset) = gpu.resources().at_address(address)?;
+    let home = gpu.resources().buffer(key)?;
+    let end = offset.checked_add(bytes)?;
+    (end <= home.bytes()).then(|| {
+        let at = home.offset() + offset;
+        (home, key, at)
+    })
+}
+
+/// The console's `CopyMemoryX(dst, src, bytes, flags)` (0x1f0, the PC's
+/// 0x1e0 two slots later): `bytes` of title memory from GPU address `src`
+/// to `dst`, in order with the list's other work. Both must lie in title
+/// buffers, the destination one whose home is the title's memory; any
+/// other copy is dropped and counted.
+extern "system" fn copy_memory(this: This, dst: u64, src: u64, bytes: u64, _flags: u32) {
+    guard((), || {
+        // SAFETY: called from list methods with the live list the title
+        // passes.
+        let gpu = unsafe { crate::xbox::list::body(this) }.device().gpu();
+        let ends = (buffer_at(gpu, dst, bytes), buffer_at(gpu, src, bytes));
+        let (Some((to, _, to_at)), Some((from, from_key, from_at))) = ends else {
+            drop_copy(Dropped::NoHome);
+            return;
+        };
+        if bytes == 0 || !to.is_zero_copy() {
+            drop_copy(Dropped::Kinds);
+            return;
+        }
+        with_recording(this, |recording, draw| {
+            draw.touch_copied(from_key, &from);
+            recording.command(CommandKind::Copy, ShaderHashes::default(), |list| {
+                // SAFETY: a copy between live host buffers, inside both
+                // title buffers (checked above), on an open list.
+                unsafe {
+                    list.CopyBufferRegion(to.resource(), to_at, from.resource(), from_at, bytes);
+                }
+            });
+        });
+    });
+}
+
+/// The console's `DriverHintX(feature, value)` (0x328): nothing for the
+/// host; 0.
+extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
+    0
+}
+
 /// Fills `table` with the list methods of this module (newer layout).
 pub(crate) const fn fill(table: &mut [*const (); crate::xbox::object::TABLE_SLOTS]) {
     table[16] = copy_texture_region as *const (); // 0x80
     table[17] = copy_resource as *const (); // 0x88
+    table[62] = copy_memory as *const (); // 0x1f0 (0x1e0 + 2 slots)
     table[85] = copy_texture_region_x as *const (); // 0x2a8 (0x298 + 2 slots)
     table[86] = copy_resource_x as *const (); // 0x2b0 (0x2a0 + 2 slots)
+    table[101] = driver_hint as *const (); // 0x328 (0x318 + 2 slots)
 }
 
 /// A footprint for tests: `rows` rows of `pitch` bytes of `format` at
