@@ -400,6 +400,7 @@ static LIST_FUNCTIONS: Table = {
     crate::xbox::list_output::fill(&mut f);
     crate::xbox::indirect::fill(&mut f);
     crate::xbox::list_memory::fill(&mut f);
+    crate::xbox::list_hints::fill(&mut f);
     Table(f)
 };
 
