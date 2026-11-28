@@ -28,8 +28,9 @@
 //! **The frame-rate setting.** [`ENV_FRAME_INTERVAL`] replaces the interval
 //! the title asks for ([`pacing`]): a rate in frames per second, or
 //! `uncapped`, where every frame wait ends at once and presents do not wait
-//! for the vertical blank. The title was made for 30 fps; whether all of it
-//! (physics, animation, cutscenes) holds at other rates is not known.
+//! for the vertical blank. It is for testing: the title's physics follow its
+//! frame rate, so at any rate but its own 30 fps the game runs faster or
+//! slower.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
