@@ -28,6 +28,7 @@ use crate::error::{GpuError, Result};
 use crate::shader::{Refusal, Stage, Translated};
 use crate::xbox::pipeline::Shader;
 use crate::xbox::pipeline_state::{self, GraphicsState};
+use crate::xbox::rectangles::RectangleShaders;
 
 /// The most pipelines waiting for the builder, over all its threads; a
 /// draw past it asks again next time.
@@ -205,8 +206,9 @@ fn build_loop(
     roots: &RootSignatures,
     jobs: &Receiver<Arc<Build>>,
 ) {
+    let mut rectangles = RectangleShaders::default();
     while let Ok(build) = jobs.recv() {
-        match make(device, textures, roots, &build) {
+        match make(device, textures, roots, &build, &mut rectangles) {
             Ok(host) => {
                 let _ = build.host.set(host);
                 build.set_status(Status::Ready);
@@ -255,6 +257,7 @@ fn make(
     textures: &TextureFormats,
     roots: &RootSignatures,
     build: &Build,
+    rectangles: &mut RectangleShaders,
 ) -> core::result::Result<ID3D12PipelineState, NotMade> {
     translate(build)?;
     let root = roots.get(build.set);
@@ -276,7 +279,9 @@ fn make(
                 .graphics
                 .as_ref()
                 .ok_or(NotMade::Unbindable("graphics state not kept"))?;
-            pipeline_state::make(device, textures, root, build.set, state, &program)
+            pipeline_state::make(
+                device, textures, root, build.set, state, &program, rectangles,
+            )
         }
     }
 }

@@ -10,6 +10,7 @@
 //! - `queue`: command queues and submission; `list`: command allocators
 //!   and lists; `list_commands`: what lists record; `topology`: the
 //!   console's primitive topologies as the host numbers them;
+//!   `rectangles`: the program that draws rectangle lists whole;
 //!   `list_memory`: memory writes, waits and barrier groups; `list_hints`:
 //!   state no host pipeline reads and hardware hints; `bind`: what a draw
 //!   binds for its programs (`crate::binding`).
@@ -74,6 +75,7 @@ pub(crate) mod pipeline_state;
 pub(crate) mod present;
 pub(crate) mod query;
 pub(crate) mod queue;
+pub(crate) mod rectangles;
 pub(crate) mod resource;
 pub(crate) mod resources;
 pub(crate) mod root_serialize;
