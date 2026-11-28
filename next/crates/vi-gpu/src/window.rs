@@ -71,9 +71,14 @@ extern "system" fn each_window(hwnd: HWND, found: LPARAM) -> i32 {
     1
 }
 
-/// The title's window: this process's first visible top-level window
-/// without an owner (else its first such window), not ours.
+/// The title's window: the stand-in `vi-hle` shows for it (the title's
+/// own top-level window is message-only there), else this process's first
+/// visible top-level window without an owner (else its first such
+/// window), not ours.
 pub(crate) fn title_window() -> Option<Window> {
+    if let Some(stand_in) = vi_hle::window::presentation_window() {
+        return Some(stand_in.expose_provenance().cast_signed());
+    }
     let mut found = Found {
         visible: 0,
         any: 0,
