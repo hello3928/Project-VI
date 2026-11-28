@@ -380,11 +380,21 @@ fn hoisted_blocks(cx: &Cx<'_>, ipdom: &[Option<BlockId>]) -> HashMap<BlockId, Ve
             Some(LaneExit::Branch { .. })
         );
         let meets = ipdom.get(d.index()).copied().flatten() == Some(b);
-        if forward > 1 && branches && !meets && below[b.index()] {
+        if forward > 1 && branches && !meets && below[b.index()] && same_loops(cx, d, b) {
             out.entry(d).or_default().push(b);
         }
     }
     out
+}
+
+/// Whether `b` lies in the loops `d` does (or heads one of its own), so
+/// that it is written in the loop body the branch at `d` is in, not after
+/// a loop its arms leave.
+fn same_loops(cx: &Cx<'_>, d: BlockId, b: BlockId) -> bool {
+    cx.p.structured.loops().iter().all(|l| {
+        let has = |x: BlockId| l.blocks.binary_search(&x).is_ok();
+        has(d) == has(b) || (l.header == b && !has(d))
+    })
 }
 
 /// Block `i`.

@@ -918,6 +918,36 @@ pub(super) fn shared_tail_body(tail: bool) -> Vec<u32> {
 }
 
 #[test]
+fn a_wave_wide_block_two_exits_of_a_loop_reach_is_written_once_after_it() {
+    // A uniform loop on s8 left for `shared` when s8 reaches k1 or k2, or
+    // for `end` after ten turns: `shared` (a ballot) is written once, after
+    // the loop, not under a flag inside it.
+    let mut a = Asm::new();
+    a.i(&asm::smem(S_LOAD_DWORD, 9, 0, 1024))
+        .i(&asm::smem(S_LOAD_DWORD, 10, 0, 1028))
+        .w(asm::sopp(op::S_WAITCNT, 0))
+        .w(asm::sop1(op::S_MOV_B32, 8, int(0)))
+        .label("loop")
+        .w(asm::sop2(op::S_ADD_U32, 8, 8, int(1)))
+        .w(asm::sopc(op::S_CMP_EQ_U32, 8, 9))
+        .branch(op::S_CBRANCH_SCC1, "shared")
+        .w(asm::sopc(op::S_CMP_EQ_U32, 8, 10))
+        .branch(op::S_CBRANCH_SCC1, "shared")
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(10)))
+        .branch(op::S_CBRANCH_SCC1, "loop")
+        .branch(op::S_BRANCH, "end")
+        .label("shared")
+        .w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::vop1(op::V_MOV_B32, 5, VCC))
+        .label("end");
+    let p = compute(lanes_program(&a.words()), WaveSize::Wave32, 64, 0);
+    let t = ok(&p, Options::default());
+    let body = t.source.split("void main(").nth(1).unwrap_or("");
+    assert_eq!(body.matches("WaveActiveBallot(").count(), 1, "{}", t.source);
+    compile(&t);
+}
+
+#[test]
 fn a_wave_wide_block_two_arms_reach_is_written_once_under_a_flag() {
     let body = shared_tail_body(false);
     for (wave, host_wave) in [
