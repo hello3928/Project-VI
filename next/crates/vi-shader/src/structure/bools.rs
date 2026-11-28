@@ -55,6 +55,10 @@ pub enum Atom {
     Opaque(ValueId),
     /// A mask merged at a loop header that the loop changes.
     LoopPhi(ValueId),
+    /// A mask merged at a loop header, in a lane that does not enter the
+    /// loop: what the wave's later iterations leave in its bit is not
+    /// followed.
+    Unseen(ValueId),
     /// `s_wqm`: the lane is a helper, outside the mask but in a quad with
     /// a lane inside it.
     Helper(ValueId),

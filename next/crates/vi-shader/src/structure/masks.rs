@@ -201,6 +201,17 @@ impl Analysis<'_> {
                 }
             }
             (Some(Def::Op(a)), Some(Def::Op(b))) if a == b => self.op_step(a, key),
+            // Dwords merged at different joins: at the later one, the
+            // other dword is the same on every edge.
+            (Some(Def::Phi { block: x, .. }), Some(Def::Phi { block: y, .. })) if x != y => {
+                if self.cfg.dominates(y, x) {
+                    self.phi_step(x, key)
+                } else if self.cfg.dominates(x, y) {
+                    self.phi_step(y, key)
+                } else {
+                    Ok(Step::Done(self.opaque(key.0)?))
+                }
+            }
             (Some(Def::Phi { block, .. }), other) | (other, Some(Def::Phi { block, .. })) if !matches!(other, Some(Def::Phi { block: o, .. }) if o != block) => {
                 self.phi_step(block, key)
             }
@@ -483,7 +494,7 @@ impl Analysis<'_> {
             .iter()
             .filter_map(|&(p, k)| self.memo.get(&k).map(|&v| (p, v)))
             .collect();
-        let bits = self.join(j, &vals, header)?;
+        let bits = self.join(j, key, &vals, header)?;
         if header {
             self.hypotheses.push(Hypothesis {
                 block: j,
@@ -497,16 +508,18 @@ impl Analysis<'_> {
         }))
     }
 
-    /// A mask joined at `j` from its forward edges: the value of the edge
-    /// each lane takes. Where lanes of one wave arrive by different edges,
-    /// a lane may come by an edge that skips code its wave ran: the wave
-    /// runs forward code in address order, so it arrives from the latest
-    /// predecessor any lane came from. A lane's value must then hold on
-    /// every later predecessor's edge too, or the lane would see a mask its
-    /// wave does not.
+    /// A mask joined at `j` from its forward edges: in a lane that arrives,
+    /// the value of the edge it takes; in the others, what the wave holds:
+    /// the value of the last edge it runs (or, at a loop header, an atom of
+    /// its own, since later iterations change it; EXEC stays clear there).
+    /// Where lanes of one wave arrive by different edges, a lane may come by
+    /// an edge that skips code its wave ran, and see a mask its wave does
+    /// not: those lanes are recorded with the mask ([`super::stale`]),
+    /// which proves no read sees the difference.
     fn join(
         &mut self,
         j: BlockId,
+        key: Key,
         vals: &[(BlockId, MaskVal)],
         header: bool,
     ) -> Result<Bool, StructureError> {
@@ -514,33 +527,40 @@ impl Analysis<'_> {
         if vals.iter().all(|v| v.1.bits == first) {
             return Ok(first);
         }
-        let mut conds = Vec::with_capacity(vals.len());
-        let mut out = Bool::FALSE;
+        let mut edges = Vec::with_capacity(vals.len());
+        let mut inside = Bool::FALSE;
         for &(p, v) in vals {
             let c = self.edge(p, j)?;
             let x = self.b.and(c, v.bits)?;
-            out = self.b.or(out, x)?;
-            conds.push(c);
+            inside = self.b.or(inside, x)?;
+            edges.push((p, c));
         }
+        let last = self.last_edges(&edges)?;
+        let outside = if header {
+            if self.reg_of(key.0) == Some(Reg::EXEC_LO) {
+                Bool::FALSE
+            } else {
+                self.b.atom(Atom::Unseen(key.0))?
+            }
+        } else {
+            let mut w = Bool::FALSE;
+            for (&l, v) in last.iter().zip(vals) {
+                let x = self.b.and(l, v.1.bits)?;
+                w = self.b.or(w, x)?;
+            }
+            w
+        };
         if !header && self.divergent[j.index()] {
-            let mut wave = Vec::with_capacity(conds.len());
-            for &c in &conds {
-                wave.push(self.b.exists_lane(c)?);
-            }
-            for (i, (&c, &(p, v))) in conds.iter().zip(vals).enumerate() {
-                for (k, &(q, w)) in vals.iter().enumerate() {
-                    // Only edges lanes of one wave can take together.
-                    if q <= p || self.b.and(wave[i], wave[k])? == Bool::FALSE {
-                        continue;
-                    }
-                    let same = self.b.iff(v.bits, w.bits)?;
-                    if !self.b.implies(c, same)? {
-                        return Err(StructureError::DivergentMaskJoin(j));
-                    }
-                }
+            let stale = self.stale_at_join(&edges, &last, &mut |b, i, k| {
+                b.xor(vals[i].1.bits, vals[k].1.bits)
+            })?;
+            if stale != Bool::FALSE {
+                self.stale_masks.push((j, key, stale));
             }
         }
-        Ok(out)
+        let away = self.b.not(self.reach[j.index()])?;
+        let away = self.b.and(away, outside)?;
+        Ok(self.b.or(inside, away)?)
     }
 
     /// The lanes the discard `at` discards: live and in its kill mask.

@@ -43,9 +43,16 @@ fn structure_reason(e: &StructureError) -> String {
         name.trim_end_matches(|c: char| c.is_numeric()).to_owned()
     };
     match e {
-        StructureError::DivergentScalarJoin { reg, .. }
-        | StructureError::TemporalDivergence { reg, .. } => {
-            format!("{} {}", variant(&format!("{e:?}")), file(*reg))
+        StructureError::DivergentScalarJoin { reg, read, .. }
+        | StructureError::TemporalDivergence { reg, read, .. } => {
+            format!(
+                "{} {} read by {read:?}",
+                variant(&format!("{e:?}")),
+                file(*reg)
+            )
+        }
+        StructureError::DivergentMaskJoin { read, .. } => {
+            format!("{} read by {read:?}", variant(&format!("{e:?}")))
         }
         _ => variant(&format!("{e:?}")),
     }
