@@ -13,6 +13,7 @@ type Copy = extern "system" fn(
     *const CopyLocation,
     *const D3D12_BOX,
 );
+type CopyResource = extern "system" fn(This, This, This);
 type Execute = extern "system" fn(This, u32, *const This);
 type Signal = extern "system" fn(This, This, u64) -> Hresult;
 
@@ -58,7 +59,7 @@ fn whole(resource: This) -> CopyLocation {
 }
 
 #[test]
-fn rows_copied_into_a_texture_and_back_out_arrive_unchanged() {
+fn rows_copied_into_a_texture_whole_to_another_and_back_out_arrive_unchanged() {
     let _serial = serial();
     let Some(device) = device() else {
         return;
@@ -79,21 +80,23 @@ fn rows_copied_into_a_texture_and_back_out_arrive_unchanged() {
         *byte = u8::try_from(i * 7 % 251).unwrap();
     }
     title_bytes(to_at, len).fill(0);
-    let target = texture(device, 0);
+    let (target, second) = (texture(device, 0), texture(device, 0));
     let (queue, allocator, list, fence) = crate::xbox::queue::tests::objects(device);
     let copy = method::<Copy>(list, 0x2a8);
     let rows_at = |buffer| placed(buffer, footprint(0, 28, 64, rows, pitch));
     let none = core::ptr::null();
     let (into, out) = (rows_at(source), whole(target));
     copy(list, &raw const out, 0, 0, 0, &raw const into, none);
-    let (back, from) = (rows_at(read), whole(target));
+    // The whole texture to the second, then the second's rows out.
+    method::<CopyResource>(list, 0x88)(list, second, target);
+    let (back, from) = (rows_at(read), whole(second));
     copy(list, &raw const back, 0, 0, 0, &raw const from, none);
     assert_eq!(method::<Status>(list, 0x48)(list), S_OK);
     method::<Execute>(queue, 0x50)(queue, 1, &raw const list);
     assert_eq!(method::<Signal>(queue, 0x80)(queue, fence, 1), S_OK);
     wait_fence(fence, 1);
     assert_eq!(title_bytes(to_at, len), title_bytes(from_at, len));
-    for object in [list, allocator, fence, queue, target, source, read] {
+    for object in [list, allocator, fence, queue, target, second, source, read] {
         release(object, 1);
     }
     release(device, 1);

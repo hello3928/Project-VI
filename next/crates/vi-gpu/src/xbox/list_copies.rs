@@ -329,8 +329,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let to = unsafe { resource::resource(dst) }.key();
         // SAFETY: as above.
         let from = unsafe { resource::resource(src) }.key();
-        let textures = (gpu.resources().texture(to), gpu.resources().texture(from));
-        if let (Some(to), Some(from)) = textures {
+        // One lookup at a time: the table's guard lives to the end of the
+        // statement that takes it.
+        let to_texture = gpu.resources().texture(to);
+        let from_texture = gpu.resources().texture(from);
+        if let (Some(to), Some(from)) = (to_texture, from_texture) {
             copy_textures(this, &to, &from);
             return;
         }
