@@ -123,6 +123,13 @@ fn a_fence_keeps_its_device_and_both_are_destroyed_by_their_last_release() {
     let mirrored = fence.cast::<u64>().wrapping_add(2);
     // SAFETY: the fence is a live object; 0x10 is its value.
     assert_eq!(unsafe { mirrored.read() }, 9);
+    // SAFETY: the console's GetGpuAddress slot.
+    let address = unsafe { slot::<Value>(fence, 0x60) };
+    assert_eq!(
+        address(fence),
+        mirrored.addr() as u64,
+        "the mirror's address"
+    );
     let mut parent = core::ptr::null_mut();
     assert_eq!(
         get_device(fence, &ID3D12Device11::IID, &raw mut parent),

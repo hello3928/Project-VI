@@ -346,7 +346,7 @@ pub(crate) struct Barrier {
 }
 
 /// A host barrier of `kind` on every resource.
-fn every_resource(kind: D3D12_RESOURCE_BARRIER_TYPE) -> D3D12_RESOURCE_BARRIER {
+pub(crate) fn every_resource(kind: D3D12_RESOURCE_BARRIER_TYPE) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: kind,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {

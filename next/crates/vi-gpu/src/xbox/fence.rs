@@ -201,8 +201,17 @@ extern "system" fn creation_flags(this: This) -> u32 {
     guard(0, || fence(this).flags)
 }
 
+/// The console's `GetGpuAddress()` (0x60): where the value lives (GPU
+/// addresses are CPU addresses), the mirror at 0x10.
+extern "system" fn gpu_address(this: This) -> u64 {
+    guard(0, || {
+        (&raw const fence(this).value).expose_provenance() as u64
+    })
+}
+
 /// The fence's table: `IUnknown` 0-2, `ID3D12Object` 3-6,
-/// `ID3D12DeviceChild` 7, then `ID3D12Fence` 8-10 and `ID3D12Fence1` 11.
+/// `ID3D12DeviceChild` 7, then `ID3D12Fence` 8-10, `ID3D12Fence1` 11 and
+/// the console's 12.
 static FUNCTIONS: Table = {
     let mut f = object::missing_table::<{ Kind::Fence as usize }>();
     f[0] = query_interface as *const ();
@@ -212,5 +221,6 @@ static FUNCTIONS: Table = {
     f[9] = set_event_on_completion as *const (); // 0x48
     f[10] = signal as *const (); // 0x50
     f[11] = creation_flags as *const (); // 0x58
+    f[12] = gpu_address as *const (); // 0x60
     Table(f)
 };
