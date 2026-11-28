@@ -518,6 +518,106 @@ fn mesh_output_counts_dominate_the_exports_wherever_the_request_is_sent() {
     compile(&t);
 }
 
+/// The (semantic, index, register) of each element of signature part
+/// `part` (`OSG1`, `PSG1`) of a DXIL container.
+fn signature_registers(dxil: &[u8], part: [u8; 4]) -> Vec<(String, u32, u32)> {
+    let u32_at = |b: &[u8], at: usize| -> u32 {
+        b.get(at..at + 4)
+            .map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+    };
+    let parts = u32_at(dxil, 28) as usize;
+    for k in 0..parts {
+        let at = u32_at(dxil, 32 + 4 * k) as usize;
+        if dxil.get(at..at + 4) != Some(&part[..]) {
+            continue;
+        }
+        let data = &dxil[at + 8..];
+        let count = u32_at(data, 0) as usize;
+        let first = u32_at(data, 4) as usize;
+        return (0..count)
+            .map(|e| {
+                let el = first + 32 * e;
+                let name_at = u32_at(data, el + 4) as usize;
+                let name: String = data[name_at..]
+                    .iter()
+                    .take_while(|&&c| c != 0)
+                    .map(|&c| char::from(c))
+                    .collect();
+                (name, u32_at(data, el + 8), u32_at(data, el + 20))
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+/// A mesh program exporting the position, parameters 0-2 to `rows` and
+/// a primitive.
+fn mesh_rows(rows: [u8; 3]) -> NativeProgram {
+    let mut p = mesh(
+        &[
+            exp(12, 0xF, 1),
+            exp(32, 0xF, 1),
+            exp(33, 0xF, 1),
+            exp(34, 0xF, 1),
+            exp(20, 1, 1),
+        ]
+        .concat(),
+        0,
+    );
+    if let StageIo::Ms(m) = &mut p.io {
+        m.outputs = rows
+            .iter()
+            .zip(0u8..)
+            .map(|(&row, param)| VsOutput {
+                usage: Usage::Generic,
+                row,
+                param,
+                fp16: false,
+                pack2: false,
+            })
+            .collect();
+    }
+    p
+}
+
+#[test]
+fn a_mesh_programs_rows_land_in_the_registers_a_pixel_programs_do() {
+    // Rows 0, 2 and 5: rows 1, 3 and 4 are not written but declared whole
+    // (DXC packs narrower ones into other rows' registers), so every row
+    // keeps register 1 + row, after the position, as a pixel program
+    // declares them.
+    let t = ok(&mesh_rows([0, 2, 5]), Options::default());
+    assert!(t.source.contains("uint4 a3 : ATTR3;"), "{}", t.source);
+    let Some(dxil) = compile(&t) else {
+        return;
+    };
+    let regs = signature_registers(&dxil, *b"OSG1");
+    for row in 0..=5u32 {
+        let reg = regs
+            .iter()
+            .find(|(n, i, _)| n == "ATTR" && *i == row)
+            .map(|r| r.2);
+        assert_eq!(reg, Some(row + 1), "row {row}: {regs:?}");
+    }
+}
+
+#[test]
+fn mesh_outputs_past_the_hosts_size_limit_are_refused() {
+    // Rows up to 31 of 64 vertices: 33 rows of four dwords, 33,792 bytes
+    // with the primitives' cull flags, past the validator's 32 KiB.
+    let r = translate(
+        &mesh_rows([0, 1, 31]),
+        Signatures::default(),
+        &Options::default(),
+    );
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::Output("mesh outputs above the host's 32 KiB"))
+    );
+    // Up to row 29 fits (32,000 bytes).
+    compile(&ok(&mesh_rows([0, 1, 29]), Options::default()));
+}
+
 #[test]
 fn mesh_clip_and_cull_distances_follow_the_clip_control_register() {
     // Distances 0-2 clip, 3 culls: pos1 is the first distance vector.
