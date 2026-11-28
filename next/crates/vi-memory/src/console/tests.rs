@@ -104,6 +104,42 @@ fn a_physical_page_mapped_at_two_addresses_shows_one_write_at_both() {
     assert_empty(&memory);
 }
 
+/// What two pool pages show is mapped in a tiled range, one of them twice
+/// and in reverse order; a source that shows nothing is refused with the
+/// range as it was.
+#[test]
+fn a_range_shows_what_other_addresses_show_page_by_page() {
+    let (mut memory, _arenas) = memory();
+    let numbers = pages(&mut memory, 2);
+    let (pool, tiled) = (reserve(&mut memory, 2), reserve(&mut memory, 3));
+    memory.map_pages(pool, &numbers).unwrap();
+    memory.write(page(pool, 0), &[10]).unwrap();
+    memory.write(page(pool, 1), &[11]).unwrap();
+    memory
+        .map_shown(tiled, &[page(pool, 1), page(pool, 0), page(pool, 1)])
+        .unwrap();
+    let bytes: Vec<u8> = (0..3).map(|k| byte_at(&memory, page(tiled, k))).collect();
+    assert_eq!(bytes, [11, 10, 11]);
+    memory.write(page(tiled, 2), &[12]).unwrap();
+    assert_eq!(byte_at(&memory, page(pool, 1)), 12, "aliased, not copied");
+    assert_eq!(memory.stats().views, 5, "one view per page");
+    let empty = page(reserve(&mut memory, 1), 0);
+    assert_eq!(
+        memory.map_shown(tiled, &[page(pool, 0), empty]),
+        Err(MemoryError::NotMapped { at: empty })
+    );
+    assert_eq!(byte_at(&memory, page(tiled, 0)), 12, "nothing changed");
+    assert!(matches!(
+        memory.map_shown(TitleAddress::new(tiled.get() + 4), &[pool]),
+        Err(MemoryError::Unaligned { .. })
+    ));
+    memory.free_pages(&numbers).unwrap();
+    for at in [pool, tiled, empty] {
+        memory.release(at).unwrap();
+    }
+    assert_empty(&memory);
+}
+
 #[test]
 fn unmapping_the_middle_of_a_view_keeps_its_ends() {
     let (mut memory, _arenas) = memory();

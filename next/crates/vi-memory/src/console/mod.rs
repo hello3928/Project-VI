@@ -17,8 +17,9 @@
 //!   pages of committed sections, each section at most
 //!   [`MAX_PIECE_BYTES`] (the largest a D3D12 heap opened on a section can
 //!   be, `SPIKE.md`), so a large allocation is several sections. Mapping
-//!   them in a reservation ([`ConsoleMemory::map_pages`]) maps one view
-//!   per page, so that unmapping or replacing any of them later leaves
+//!   them in a reservation ([`ConsoleMemory::map_pages`], or as what other
+//!   addresses show, [`ConsoleMemory::map_shown`], for tiled resources)
+//!   maps one view per page, so that unmapping or replacing any of them later leaves
 //!   every other page as it is (`gaps`); the same page mapped at two
 //!   addresses is two views of one section: aliasing. Pages are also
 //!   written by number, mapped or not ([`write_physical`], for
@@ -74,6 +75,9 @@ use sections::{Made, Sections};
 
 /// The most sections console memory holds at once.
 pub const MAX_SECTIONS: usize = 4_096;
+
+/// The most pages one [`ConsoleMemory::map_shown`] maps.
+pub const MAX_SHOWN_PAGES: usize = 64;
 
 /// The most reservations one arena holds at once.
 pub const MAX_RESERVATIONS: usize = 16_384;
@@ -499,6 +503,67 @@ impl ConsoleMemory {
         mapped
     }
 
+    /// Maps at `at`, page after page, the pages `sources` show: page `k`
+    /// of the range shows what page-aligned `sources[k]` shows (the same
+    /// section page, so the two addresses alias it), in place of what
+    /// `[at, at + sources.len() * 64 KiB)` showed; the range lies in one
+    /// reservation, and a source may be named more than once. Each page is
+    /// a view of its own, as [`ConsoleMemory::map_pages`] makes them, so
+    /// pages beside a changed one never show nothing. This is a tiled
+    /// resource's page mapping: pages of a pool, wherever the title mapped
+    /// them, shown again in the resource's range.
+    ///
+    /// # Errors
+    /// Alignment errors; [`MemoryError::NotMapped`] for a source that
+    /// shows nothing; [`MemoryError::BadSize`] past
+    /// [`MAX_SHOWN_PAGES`] sources; [`MemoryError::NotReserved`]; all with
+    /// nothing changed. [`MemoryError::ViewsFull`], or [`MemoryError::Os`]
+    /// when the system refuses, with the range left unmapped.
+    pub fn map_shown(&mut self, at: TitleAddress, sources: &[TitleAddress]) -> Result<()> {
+        check_aligned(at.get(), "address")?;
+        if sources.len() > MAX_SHOWN_PAGES {
+            return Err(MemoryError::BadSize {
+                what: "pages mapped from what other addresses show",
+                value: u64::try_from(sources.len()).unwrap_or(u64::MAX),
+                ceiling: MAX_SHOWN_PAGES as u64,
+            });
+        }
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let mut shown: [(Option<SectionId>, SectionOffset); MAX_SHOWN_PAGES] =
+            [(None, SectionOffset::new(0)); MAX_SHOWN_PAGES];
+        for (to, &from) in shown.iter_mut().zip(sources) {
+            check_aligned(from.get(), "source address")?;
+            let (id, offset) = self
+                .lookup(from)
+                .ok_or(MemoryError::NotMapped { at: from })?;
+            *to = (Some(id), offset);
+        }
+        let len = sources.len() as u64 * PAGE_SIZE;
+        let Self {
+            high,
+            low,
+            sections,
+            ..
+        } = self;
+        let arena = reserved_in(high, low.as_mut(), at, len)?;
+        let shown = &shown[..sources.len()];
+        let mapped = arena.unmap_wide(sections, at, len).and_then(|()| {
+            (0_u64..).zip(shown).try_for_each(|(k, &(id, offset))| {
+                let address = TitleAddress::new(at.get() + k * PAGE_SIZE);
+                let id = id.ok_or(MemoryError::NotMapped { at: address })?;
+                map_page(arena, sections, address, id, offset.get())
+            })
+        });
+        if mapped.is_err()
+            && let Err(again) = arena.unmap(sections, at, len)
+        {
+            tracing::warn!(%again, %at, "unmapping a failed mapping failed");
+        }
+        mapped
+    }
+
     /// The reservation holding `at`, if any.
     #[must_use]
     pub fn reservation(&self, at: TitleAddress) -> Option<Reservation> {
@@ -721,21 +786,36 @@ fn map_each(
         let (id, page) = slots.get(number)?;
         let offset = u64::from(page) * PAGE_SIZE;
         let address = TitleAddress::new(at.get() + k * PAGE_SIZE);
-        let shown = arena.space().lookup(address);
-        if shown == Some((id, SectionOffset::new(offset))) {
-            sections.page_kept();
-            continue;
-        }
-        if shown.is_some() {
-            arena.unmap(sections, address, PAGE_SIZE)?;
-        }
-        let section = sections
-            .get(id)
-            .map(Arc::clone)
-            .ok_or(MemoryError::UnknownPage { page: number.get() })?;
-        arena.map(sections, address, &section, offset, PAGE_SIZE, Made::Page)?;
+        map_page(arena, sections, address, id, offset).map_err(|e| match e {
+            MemoryError::NotMapped { .. } => MemoryError::UnknownPage { page: number.get() },
+            other => other,
+        })?;
     }
     Ok(())
+}
+
+/// Maps page `offset` of section `id` at `address` as a view of its own,
+/// kept where it shows that page already.
+fn map_page(
+    arena: &mut Arena,
+    sections: &mut Sections,
+    address: TitleAddress,
+    id: SectionId,
+    offset: u64,
+) -> Result<()> {
+    let shown = arena.space().lookup(address);
+    if shown == Some((id, SectionOffset::new(offset))) {
+        sections.page_kept();
+        return Ok(());
+    }
+    if shown.is_some() {
+        arena.unmap(sections, address, PAGE_SIZE)?;
+    }
+    let section = sections
+        .get(id)
+        .map(Arc::clone)
+        .ok_or(MemoryError::NotMapped { at: address })?;
+    arena.map(sections, address, &section, offset, PAGE_SIZE, Made::Page)
 }
 
 /// `alignment` as a power of two of at least 64 KiB.
