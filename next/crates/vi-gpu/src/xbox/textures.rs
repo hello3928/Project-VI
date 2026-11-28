@@ -21,8 +21,10 @@
 //! refused (the command is dropped, logged).
 //!
 //! **Uploads.** A use first uploads the texture if its title memory may
-//! have changed ([`crate::texture::HostTexture::check`]); the staging
-//! buffer is kept until the list has run (`crate::xbox::gpu::Gpu::keep`).
+//! have changed ([`crate::texture::HostTexture::check`]): by the GPU
+//! detiling pass where it can (`crate::xbox::gpu::Gpu::upload_on_gpu`),
+//! else on the CPU. What the upload went through is kept until the list
+//! has run (`crate::xbox::gpu::Gpu::keep`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -330,7 +332,9 @@ impl TextureStates {
         let at = self.entry(texture)?;
         if texture.check(gpu.frame(), gpu.hash_budget()) {
             self.move_to(list, at, D3D12_RESOURCE_STATE_COPY_DEST);
-            if let Some(staging) = texture.upload(gpu.device(), list)? {
+            if !gpu.upload_on_gpu(list, stamp, texture)?
+                && let Some(staging) = texture.upload(gpu.device(), list)?
+            {
                 gpu.keep(stamp, staging);
             }
         }

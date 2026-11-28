@@ -17,24 +17,27 @@
 //!   pages of committed sections, each section at most
 //!   [`MAX_PIECE_BYTES`] (the largest a D3D12 heap opened on a section can
 //!   be, `SPIKE.md`), so a large allocation is several sections. Mapping
-//!   them in a reservation ([`ConsoleMemory::map_pages`]) maps views, one
-//!   per run of consecutive pages of one section; the same page mapped at
-//!   two addresses is two views of one section: aliasing. Pages are also
+//!   them in a reservation ([`ConsoleMemory::map_pages`]) maps one view
+//!   per page, so that unmapping or replacing any of them later leaves
+//!   every other page as it is (`gaps`); the same page mapped at two
+//!   addresses is two views of one section: aliasing. Pages are also
 //!   written by number, mapped or not ([`write_physical`], for
 //!   `DirectStorage`).
 //! - **Lifetimes.** A section lives while a page number of it is held or
 //!   a view shows it, and no longer; releasing a reservation unmaps every
 //!   view in it. Dropping [`ConsoleMemory`] releases everything.
 //!
-//! - **Gaps.** A view cannot be cut or replaced in place, so changing
-//!   mappings briefly leaves addresses empty that stay mapped for the
-//!   title; a fault handler, registered while console memory exists,
-//!   waits those moments out for the title's other threads (`gaps`).
+//! - **Gaps.** A view cannot be cut in place. Physical pages are one view
+//!   each and never are, but a committed allocation's view is cut when
+//!   part of it is decommitted or has physical pages mapped over it, and
+//!   its other parts are empty for that moment; a fault handler,
+//!   registered by the first such cut, waits those moments out for the
+//!   title's other threads (`gaps`).
 //!
 //! Every table has a ceiling ([`MAX_SECTIONS`], [`MAX_RESERVATIONS`],
-//! [`Limits::physical_pages`], the title space's region ceiling), is
-//! allocated once and refuses past it; [`ConsoleMemory::stats`] counts
-//! what each holds.
+//! [`Limits::physical_pages`], [`Limits::views`]), is allocated once
+//! and refuses past it; [`ConsoleMemory::stats`] counts what each holds,
+//! the most views held at once, and the views refused.
 //!
 //! What this module does not do: open sections as GPU heaps. Opening one
 //! is [`ConsoleMemory::open_gpu_heap`], which nothing calls yet: on the
@@ -53,7 +56,7 @@ mod tests;
 
 use std::sync::Arc;
 
-pub use gaps::{MAX_GAP_WAIT, RECENT_GAPS, retried_faults};
+pub use gaps::{MAX_GAP_WAIT, RECENT_GAPS, fault_handler_registered, retried_faults};
 pub use page_io::{PhysicalPage, write_physical};
 pub use physical::PageNumber;
 
@@ -63,7 +66,7 @@ use crate::section::{Backing, Section};
 use crate::space::{MAX_SPACE_BYTES, TitleSpace};
 use crate::units::{PAGE_SIZE, SectionId, SectionOffset, TitleAddress, check_aligned, check_size};
 use arena::Arena;
-use gaps::{Gap, GapHandler};
+use gaps::GapHandler;
 use physical::PageSlots;
 use sections::Sections;
 
@@ -89,6 +92,12 @@ pub const LOW_ARENA_LOWEST: u64 = PAGE_SIZE;
 /// The end of the arena for 32-bit addresses.
 pub const LOW_ARENA_END: u64 = 4 << 30;
 
+/// The most views console memory holds at once: each costs the system
+/// about 300 bytes of kernel memory (`examples/view_cost.rs`), so this
+/// is about 80 MiB, and it is the console's 16 GiB of physical pages
+/// each mapped once.
+pub const MAX_VIEWS: usize = 1 << 18;
+
 /// The smallest arena for 32-bit addresses tried when a larger one finds
 /// no room.
 const MIN_LOW_ARENA_BYTES: u64 = 64 << 20;
@@ -105,16 +114,19 @@ pub struct Limits {
     pub low_bytes: u64,
     /// The most physical pages held at once.
     pub physical_pages: usize,
+    /// The most views mapped at once.
+    pub views: usize,
 }
 
 impl Limits {
     /// What the title gets: a 64 GiB arena (all a page table covers), a
-    /// 1 GiB one below 4 GiB, and 16 GiB of physical pages (the console's
-    /// whole memory).
+    /// 1 GiB one below 4 GiB, 16 GiB of physical pages (the console's
+    /// whole memory), and [`MAX_VIEWS`] views.
     pub const CONSOLE: Self = Self {
         high_bytes: MAX_SPACE_BYTES,
         low_bytes: 1 << 30,
         physical_pages: 1 << 18,
+        views: MAX_VIEWS,
     };
 }
 
@@ -148,6 +160,12 @@ pub struct MemoryStats {
     pub section_bytes: u64,
     /// Views mapped in both arenas.
     pub views: usize,
+    /// The most views mapped at once so far.
+    pub peak_views: usize,
+    /// The most that may be ([`Limits::views`]).
+    pub view_ceiling: usize,
+    /// New views refused at that ceiling so far.
+    pub refused_views: u64,
     /// Reservations in both arenas.
     pub reservations: usize,
     /// Physical page numbers held by the title.
@@ -177,10 +195,9 @@ impl ConsoleMemory {
     ///
     /// # Errors
     /// Size errors for the limits; [`MemoryError::Os`] when the system
-    /// finds no room for the arena or refuses the fault handler of
-    /// `gaps`.
+    /// finds no room for the arena.
     pub fn new(limits: Limits) -> Result<Self> {
-        let gaps = GapHandler::install()?;
+        let gaps = GapHandler::claim();
         let high = TitleSpace::reserve_within(
             TitleAddress::new(HIGH_ARENA_LOWEST),
             TitleAddress::new(HIGH_ARENA_END),
@@ -193,7 +210,7 @@ impl ConsoleMemory {
             low: None,
             low_bytes: limits.low_bytes,
             pages: PageSlots::new(limits.physical_pages),
-            sections: Sections::new(),
+            sections: Sections::new(limits.views),
             _gaps: gaps,
         })
     }
@@ -201,17 +218,20 @@ impl ConsoleMemory {
     /// What it holds now.
     #[must_use]
     pub fn stats(&self) -> MemoryStats {
-        let arenas = core::iter::once(&self.high).chain(self.low.as_ref());
-        let (views, reservations) = arenas.fold((0, 0), |(v, r), arena| {
-            (
-                v + arena.space().view_count(),
-                r + arena.reservation_count(),
-            )
-        });
+        let reservations = self.arenas().map(Arena::reservation_count).sum();
+        let views = self.sections.views();
+        debug_assert_eq!(
+            views.now,
+            self.arenas().map(|a| a.space().view_count()).sum::<usize>(),
+            "every view is counted"
+        );
         MemoryStats {
             sections: self.sections.count(),
             section_bytes: self.sections.bytes(),
-            views,
+            views: views.now,
+            peak_views: views.peak,
+            view_ceiling: views.ceiling,
+            refused_views: views.refused,
             reservations,
             physical_pages: self.pages.used(),
             physical_page_ceiling: self.pages.capacity(),
@@ -261,9 +281,9 @@ impl ConsoleMemory {
     ///
     /// # Errors
     /// Alignment errors; [`MemoryError::NotReserved`];
-    /// [`MemoryError::SectionsFull`]; [`MemoryError::Os`] when the system
-    /// refuses (at the commit limit, say). Runs committed before the error
-    /// stay committed.
+    /// [`MemoryError::SectionsFull`]; [`MemoryError::ViewsFull`];
+    /// [`MemoryError::Os`] when the system refuses (at the commit limit,
+    /// say). Runs committed before the error stay committed.
     pub fn commit(&mut self, at: TitleAddress, len: u64) -> Result<()> {
         let (arena, sections) = self.reserved(at, len)?;
         let pages = len / PAGE_SIZE;
@@ -340,6 +360,47 @@ impl ConsoleMemory {
         arena.unmap(sections, at, len)
     }
 
+    /// Decommits `[at, at + len)`, any bytes inside one reservation (`len`
+    /// 0: from `at` to the reservation's end): unmaps the whole pages in
+    /// it, as [`ConsoleMemory::unmap`] does.
+    ///
+    /// A page the range covers only in part stays committed. Windows
+    /// decommits every page a range touches, but a page here is 64 KiB
+    /// while the title counts in 4 KiB, so the rest of a page at either
+    /// end may hold what the title still uses; whether the console would
+    /// drop it is not known, and keeping it is the safe choice (logged at
+    /// debug).
+    ///
+    /// # Errors
+    /// [`MemoryError::NotReserved`] when the range is not inside one
+    /// reservation; [`MemoryError::Os`] when the system refuses.
+    pub fn decommit(&mut self, at: TitleAddress, len: u64) -> Result<()> {
+        let not_reserved = MemoryError::NotReserved { at, len };
+        let reservation = self.reservation(at).ok_or(not_reserved.clone())?;
+        let reservation_end = reservation.at.get() + reservation.len;
+        let end = match len {
+            0 => reservation_end,
+            _ => at.get().checked_add(len).ok_or(not_reserved.clone())?,
+        };
+        if end > reservation_end {
+            return Err(not_reserved);
+        }
+        let first = at.get().next_multiple_of(PAGE_SIZE);
+        let last = end / PAGE_SIZE * PAGE_SIZE;
+        if first != at.get() || last != end {
+            tracing::debug!(
+                %at,
+                len,
+                whole_pages = last.saturating_sub(first) / PAGE_SIZE,
+                "a decommit covers part of a 64 KiB page; that page stays committed"
+            );
+        }
+        if last <= first {
+            return Ok(());
+        }
+        self.unmap(TitleAddress::new(first), last - first)
+    }
+
     /// Gives the title `out.len()` physical pages of new committed
     /// sections and writes their numbers to `out`; all or nothing.
     ///
@@ -391,12 +452,16 @@ impl ConsoleMemory {
 
     /// Maps the physical pages `pages` at `at`, one after another, in
     /// place of what `[at, at + pages.len() * 64 KiB)` shows; the range
-    /// lies in one reservation.
+    /// lies in one reservation. Each page is a view of its own: a page that
+    /// shows the same page already stays as it is, any other is unmapped
+    /// and mapped anew, alone, so the pages beside it never show nothing.
+    /// Committed memory in the range goes first: a view of it lying in the
+    /// range goes whole, one reaching outside is cut (`gaps`).
     ///
     /// # Errors
     /// [`MemoryError::UnknownPage`] or [`MemoryError::NotReserved`], with
-    /// nothing changed; [`MemoryError::Os`] when the system refuses, with
-    /// the range left unmapped.
+    /// nothing changed; [`MemoryError::ViewsFull`], or [`MemoryError::Os`]
+    /// when the system refuses, with the range left unmapped.
     pub fn map_pages(&mut self, at: TitleAddress, pages: &[PageNumber]) -> Result<()> {
         let len = u64::try_from(pages.len())
             .ok()
@@ -418,11 +483,9 @@ impl ConsoleMemory {
         } = self;
         let slots = &*slots;
         let arena = reserved_in(high, low.as_mut(), at, len)?;
-        // The old pages go before the new ones come: the range shows
-        // nothing in between (`gaps`).
-        let _gap = Gap::open(at, len);
-        arena.unmap(sections, at, len)?;
-        let mapped = map_runs(arena, sections, slots, at, pages);
+        let mapped = arena
+            .unmap_wide(sections, at, len)
+            .and_then(|()| map_each(arena, sections, slots, at, pages));
         if mapped.is_err()
             && let Err(again) = arena.unmap(sections, at, len)
         {
@@ -640,36 +703,31 @@ fn commit_run(
     Ok(())
 }
 
-/// Maps `pages` at `at`, which shows nothing: one view per run of
-/// consecutive pages of one section.
-fn map_runs(
+/// Maps `pages` at `at`, where every view is one page: each page a view
+/// of its own, kept where it shows that page already.
+fn map_each(
     arena: &mut Arena,
     sections: &mut Sections,
     slots: &PageSlots,
     at: TitleAddress,
     pages: &[PageNumber],
 ) -> Result<()> {
-    let mut index = 0;
-    // Each pass maps a run of at least one page.
-    while index < pages.len() {
-        let (id, first) = slots.get(pages[index])?;
-        let run = 1 + pages[index + 1..]
-            .iter()
-            .zip(1_u32..)
-            .take_while(|&(&number, k)| {
-                slots.get(number).ok() == first.checked_add(k).map(|page| (id, page))
-            })
-            .count();
+    for (k, &number) in (0_u64..).zip(pages) {
+        let (id, page) = slots.get(number)?;
+        let offset = u64::from(page) * PAGE_SIZE;
+        let address = TitleAddress::new(at.get() + k * PAGE_SIZE);
+        let shown = arena.space().lookup(address);
+        if shown == Some((id, SectionOffset::new(offset))) {
+            continue;
+        }
+        if shown.is_some() {
+            arena.unmap(sections, address, PAGE_SIZE)?;
+        }
         let section = sections
             .get(id)
             .map(Arc::clone)
-            .ok_or(MemoryError::UnknownPage {
-                page: pages[index].get(),
-            })?;
-        let start = TitleAddress::new(at.get() + index as u64 * PAGE_SIZE);
-        let len = run as u64 * PAGE_SIZE;
-        arena.map(sections, start, &section, u64::from(first) * PAGE_SIZE, len)?;
-        index += run;
+            .ok_or(MemoryError::UnknownPage { page: number.get() })?;
+        arena.map(sections, address, &section, offset, PAGE_SIZE)?;
     }
     Ok(())
 }

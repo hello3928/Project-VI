@@ -102,7 +102,7 @@ fn a_committed_buffer_is_console_memory_its_cpu_and_gpu_address_alike() {
 }
 
 /// A heap of two 64 KiB pages on `device`.
-fn heap_of_two_pages(device: This) -> This {
+pub(crate) fn heap_of_two_pages(device: This) -> This {
     let desc = HeapDesc {
         size: 2 * KIB_64,
         ..HeapDesc::default()
@@ -121,7 +121,7 @@ fn heap_of_two_pages(device: This) -> This {
 }
 
 /// Places a 64 KiB buffer at `offset` of `heap`.
-fn place(device: This, heap: This, offset: u64) -> (Hresult, This) {
+pub(crate) fn place(device: This, heap: This, offset: u64) -> (Hresult, This) {
     let place = method::<CreatePlaced>(device, 0xe8);
     let buffer = buffer_desc(KIB_64);
     let rid = iid::<ID3D12Resource>();

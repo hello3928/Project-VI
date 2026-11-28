@@ -20,6 +20,7 @@ const SMALL: Limits = Limits {
     high_bytes: 256 << 20,
     low_bytes: 64 << 20,
     physical_pages: 8,
+    views: 6,
 };
 
 fn memory() -> (ConsoleMemory, RwLockReadGuard<'static, ()>) {
@@ -95,7 +96,7 @@ fn a_physical_page_mapped_at_two_addresses_shows_one_write_at_both() {
     );
     assert_eq!(memory.lookup(page(a, 2)), memory.lookup(page(b, 1)));
     let stats = memory.stats();
-    assert_eq!(stats.views, 2, "consecutive pages map as one view");
+    assert_eq!(stats.views, 4, "one view per page");
     assert_eq!((stats.sections, stats.physical_pages), (1, 3));
     memory.free_pages(&numbers).unwrap();
     memory.release(a).unwrap();
@@ -122,6 +123,47 @@ fn unmapping_the_middle_of_a_view_keeps_its_ends() {
     assert_eq!((first, offset.get()), (last, 3 * PAGE_SIZE));
     assert_eq!((memory.stats().views, memory.stats().sections), (2, 1));
     memory.release(at).unwrap();
+    assert_empty(&memory);
+}
+
+#[test]
+fn physical_pages_are_one_view_each_and_change_alone() {
+    let (mut memory, _arenas) = memory();
+    let numbers = pages(&mut memory, 4);
+    let at = reserve(&mut memory, 3);
+    memory.map_pages(at, &numbers[..3]).unwrap();
+    memory.write(page(at, 0), &[1]).unwrap();
+    memory.write(page(at, 2), &[3]).unwrap();
+    // The same pages again keep their views.
+    memory.map_pages(at, &numbers[..3]).unwrap();
+    // Another page in the middle: that view alone goes and comes.
+    memory.map_pages(page(at, 1), &numbers[3..]).unwrap();
+    let stats = memory.stats();
+    assert_eq!((stats.views, stats.peak_views), (3, 3), "no view cut");
+    write_physical(&resolve(&memory, &numbers[3..]), 0, &[9]).unwrap();
+    assert_eq!(byte_at(&memory, page(at, 1)), 9, "the new page shows");
+    memory.unmap(page(at, 1), PAGE_SIZE).unwrap();
+    assert_eq!(
+        (byte_at(&memory, at), byte_at(&memory, page(at, 2))),
+        (1, 3)
+    );
+    assert_eq!((memory.stats().views, memory.stats().peak_views), (2, 3));
+    memory.release(at).unwrap();
+    memory.free_pages(&numbers).unwrap();
+    assert_empty(&memory);
+}
+
+#[test]
+fn physical_pages_over_a_whole_committed_view_replace_it_without_a_cut() {
+    let (mut memory, _arenas) = memory();
+    let at = reserve(&mut memory, 4);
+    memory.commit(page(at, 1), 2 * PAGE_SIZE).unwrap();
+    let numbers = pages(&mut memory, 4);
+    memory.map_pages(at, &numbers).unwrap();
+    let stats = memory.stats();
+    assert_eq!((stats.views, stats.peak_views, stats.sections), (4, 4, 1));
+    memory.release(at).unwrap();
+    memory.free_pages(&numbers).unwrap();
     assert_empty(&memory);
 }
 
@@ -171,6 +213,39 @@ fn physical_pages_stop_at_the_ceiling_and_a_refusal_changes_nothing() {
 }
 
 #[test]
+fn views_stop_at_the_ceiling_but_a_cut_keeps_what_the_title_keeps() {
+    let (mut memory, _arenas) = memory();
+    let numbers = pages(&mut memory, 5);
+    let at = reserve(&mut memory, 10);
+    let committed = memory
+        .allocate(3 * PAGE_SIZE, 0, Placement::Anywhere, 0)
+        .unwrap();
+    for (k, number) in (0..).zip(&numbers) {
+        memory.map_pages(page(at, 2 * k), &[*number]).unwrap();
+    }
+    let full = memory.stats();
+    assert_eq!(
+        (full.views, full.view_ceiling, full.refused_views),
+        (6, 6, 0)
+    );
+    let refused = memory.commit(page(at, 1), PAGE_SIZE);
+    assert_eq!(refused, Err(MemoryError::ViewsFull { ceiling: 6 }));
+    assert!(memory.lookup(page(at, 1)).is_none(), "nothing mapped");
+    assert_eq!(memory.stats().refused_views, 1);
+    // A cut maps the parts the title keeps again, past the ceiling.
+    memory.write(page(committed, 2), &[7]).unwrap();
+    memory.unmap(page(committed, 1), PAGE_SIZE).unwrap();
+    assert_eq!(byte_at(&memory, page(committed, 2)), 7);
+    let stats = memory.stats();
+    assert_eq!((stats.views, stats.peak_views), (7, 7));
+    memory.release(committed).unwrap();
+    memory.release(at).unwrap();
+    memory.free_pages(&numbers).unwrap();
+    assert_empty(&memory);
+    assert_eq!(memory.stats().peak_views, 7, "the peak stays");
+}
+
+#[test]
 fn freeing_an_unknown_page_frees_nothing() {
     let (mut memory, _arenas) = memory();
     let numbers = pages(&mut memory, 2);
@@ -198,6 +273,45 @@ fn mapping_pages_replaces_what_the_range_showed() {
     assert_eq!((stats.sections, stats.views), (2, 2));
     memory.release(at).unwrap();
     memory.free_pages(&numbers).unwrap();
+    assert_empty(&memory);
+}
+
+#[test]
+fn a_decommit_unmaps_only_the_whole_pages_in_its_range() {
+    let (mut memory, _arenas) = memory();
+    let at = memory
+        .allocate(4 * PAGE_SIZE, 0, Placement::Anywhere, 0)
+        .unwrap();
+    for (index, marker) in (0..4).zip(10_u8..) {
+        memory.write(page(at, index), &[marker]).unwrap();
+    }
+    // From 4 KiB into page 0 to 4 KiB into page 3: pages 1 and 2 go, the
+    // partial pages at both ends stay.
+    let from = TitleAddress::new(at.get() + 0x1000);
+    memory.decommit(from, 3 * PAGE_SIZE).unwrap();
+    assert!(memory.lookup(page(at, 1)).is_none());
+    assert!(memory.lookup(page(at, 2)).is_none());
+    assert_eq!(
+        (byte_at(&memory, at), byte_at(&memory, page(at, 3))),
+        (10, 13)
+    );
+    // Less than a page, inside one: nothing goes.
+    memory
+        .decommit(TitleAddress::new(at.get() + 0x2000), 0x1000)
+        .unwrap();
+    assert_eq!(byte_at(&memory, at), 10);
+    // Size 0 runs to the reservation's end, from the next whole page on.
+    memory
+        .decommit(TitleAddress::new(page(at, 3).get() + 8), 0)
+        .unwrap();
+    assert_eq!(byte_at(&memory, page(at, 3)), 13, "page 3 is only in part");
+    memory.decommit(page(at, 3), 0).unwrap();
+    assert!(memory.lookup(page(at, 3)).is_none());
+    assert!(matches!(
+        memory.decommit(page(at, 3), 2 * PAGE_SIZE),
+        Err(MemoryError::NotReserved { .. })
+    ));
+    memory.release(at).unwrap();
     assert_empty(&memory);
 }
 

@@ -7,23 +7,28 @@
 //! using a page that is mapped again sees the old memory or the new, never
 //! none. On Windows a view cannot be cut or replaced in place: unmapping
 //! part of a view unmaps all of it and maps the parts that stay again
-//! (`Arena::unmap`), and mapping pages over others unmaps the old ones
-//! first (`ConsoleMemory::map_pages`). In between, those addresses show
-//! nothing, and a title thread that touches one then faults, although for
-//! the title its memory never went away.
+//! (`Arena::unmap`). Physical pages are mapped one view per page, so
+//! changing them never cuts a view (`ConsoleMemory::map_pages`), but a
+//! committed allocation is one view, and decommitting part of it, or
+//! mapping physical pages over part of it, cuts it. In between, the parts
+//! that stay show nothing, and a title thread that touches one then
+//! faults, although for the title its memory never went away. The title
+//! does neither in the runs measured; this handler is for when it does.
 //!
-//! So every such change holds a [`Gap`] over the addresses it may leave
-//! empty for a moment, and a vectored exception handler, registered while
-//! any console memory exists ([`GapHandler`]), looks at each access
-//! violation: at an address in an open gap it waits for the gap to close
-//! (at most [`MAX_GAP_WAIT`]); at an address in an open or recent gap that
-//! is mapped for the access by then, it runs the instruction again. An
-//! address still empty is looked at again if a new gap opened meanwhile
-//! (the next change may have begun), at most `MAX_SCANS` times. Any other
-//! fault, and one at an address the change left empty, goes on to the
-//! next handler, so a title touching memory it unmapped still crashes and
-//! is reported. One thread retries one address in one gap at most
-//! [`MAX_RETRIES`] times.
+//! So every cut holds a [`Gap`] over the view it cuts, and a vectored
+//! exception handler, registered by the first gap opened while console
+//! memory exists and removed with the last console memory
+//! ([`GapHandler`]), looks at each access violation: at an address in an
+//! open gap it waits for the gap to close (at most [`MAX_GAP_WAIT`]); at
+//! an address in an open or recent gap that is mapped for the access by
+//! then, it runs the instruction again. An address still empty is looked
+//! at again if a new gap opened meanwhile (the next change may have
+//! begun), at most `MAX_SCANS` times. Any other fault, and one at an
+//! address the change left empty, goes on to the next handler, so a title
+//! touching memory it unmapped still crashes and is reported. One thread
+//! retries one address in one gap at most [`MAX_RETRIES`] times. Until a
+//! view is cut no handler is registered, and nothing of ours runs on a
+//! fault.
 //!
 //! Gaps live in a ring of [`RECENT_GAPS`] slots, so a fault taken during a
 //! gap that closed before the handler ran is still recognised, unless that
@@ -134,7 +139,8 @@ struct Gaps {
     opened: AtomicU64,
     /// Faults whose instruction ran again.
     retried: AtomicU64,
-    /// Console memories alive, and the handler's registration.
+    /// Console memories alive, and the handler's registration (0 while
+    /// none).
     handler: Mutex<(usize, usize)>,
 }
 
@@ -160,12 +166,18 @@ pub(crate) struct Gap {
 }
 
 impl Gap {
-    /// Opens a gap over `[at, at + len)`.
-    pub(crate) fn open(at: TitleAddress, len: u64) -> Self {
+    /// Opens a gap over `[at, at + len)`, registering the fault handler
+    /// first if no gap has yet.
+    ///
+    /// # Errors
+    /// [`crate::MemoryError::Os`] when the system refuses the handler; no
+    /// gap is open then.
+    pub(crate) fn open(at: TitleAddress, len: u64) -> Result<Self> {
+        register()?;
         let generation = GAPS.opened.fetch_add(1, Ordering::SeqCst) + 1;
         let slot = usize::try_from(generation % RECENT_GAPS as u64).unwrap_or(0);
         GAPS.slots[slot].open(generation, at.get(), at.get().saturating_add(len));
-        Self { slot, generation }
+        Ok(Self { slot, generation })
     }
 }
 
@@ -176,22 +188,16 @@ impl Drop for Gap {
 }
 
 /// The fault handler's registration, shared by every console memory: the
-/// first one registers it, the last one dropped removes it.
+/// first gap registers it, the last console memory dropped removes it.
 #[derive(Debug)]
 pub(crate) struct GapHandler(());
 
 impl GapHandler {
-    /// Registers the handler if no console memory has.
-    ///
-    /// # Errors
-    /// [`crate::MemoryError::Os`] when the system refuses.
-    pub(crate) fn install() -> Result<Self> {
+    /// Counts one more console memory, which may open gaps.
+    pub(crate) fn claim() -> Self {
         let mut handler = GAPS.handler.lock().unwrap_or_else(PoisonError::into_inner);
-        if handler.0 == 0 {
-            handler.1 = os::add_fault_handler()?;
-        }
         handler.0 += 1;
-        Ok(Self(()))
+        Self(())
     }
 }
 
@@ -199,11 +205,32 @@ impl Drop for GapHandler {
     fn drop(&mut self) {
         let mut handler = GAPS.handler.lock().unwrap_or_else(PoisonError::into_inner);
         handler.0 -= 1;
-        if handler.0 == 0 {
+        if handler.0 == 0 && handler.1 != 0 {
             os::remove_fault_handler(handler.1);
             handler.1 = 0;
         }
     }
+}
+
+/// Registers the handler unless it is.
+fn register() -> Result<()> {
+    let mut handler = GAPS.handler.lock().unwrap_or_else(PoisonError::into_inner);
+    debug_assert!(handler.0 > 0, "gaps open while console memory exists");
+    if handler.1 == 0 {
+        handler.1 = os::add_fault_handler()?;
+        tracing::info!("a committed view is cut: the remap fault handler is registered");
+    }
+    Ok(())
+}
+
+/// Whether the fault handler is registered now.
+#[must_use]
+pub fn fault_handler_registered() -> bool {
+    GAPS.handler
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .1
+        != 0
 }
 
 /// Faults whose instruction ran again after a gap, in this process.

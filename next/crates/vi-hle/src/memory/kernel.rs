@@ -9,7 +9,7 @@
 use core::ffi::c_void;
 use std::ptr::null_mut;
 
-use vi_memory::{PAGE_SIZE, TitleAddress};
+use vi_memory::TitleAddress;
 use windows_sys::Win32::Foundation::{ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER};
 use windows_sys::Win32::System::Memory::{
     MEM_DECOMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, VirtualAlloc, VirtualFree,
@@ -73,8 +73,9 @@ pub(crate) unsafe extern "system" fn virtual_free(
 /// - `MEM_RELEASE` with size 0 releases the reservation starting there;
 /// - `MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER` (splitting a placeholder)
 ///   changes nothing, since console memory splits placeholders itself;
-/// - `MEM_DECOMMIT` unmaps the pages of the range (with size 0, from the
-///   address to the end of its reservation).
+/// - `MEM_DECOMMIT` unmaps the whole 64 KiB pages of the range (with
+///   size 0, from the address to the end of its reservation); a page it
+///   covers in part stays committed (`ConsoleMemory::decommit`).
 pub(super) fn free_in(
     memory: &TitleMemory,
     address: usize,
@@ -83,10 +84,9 @@ pub(super) fn free_in(
 ) -> Result<(), u32> {
     let at = TitleAddress::new(address as u64);
     let result = memory.with(|c| {
-        let Some(reservation) = c.reservation(at) else {
+        if c.reservation(at).is_none() {
             return Ok(Err(ERROR_INVALID_ADDRESS));
-        };
-        let reservation_end = reservation.at.get() + reservation.len;
+        }
         if kind == MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER {
             return Ok(Ok(()));
         }
@@ -99,19 +99,7 @@ pub(super) fn free_in(
         if kind != MEM_DECOMMIT {
             return Ok(Err(ERROR_INVALID_PARAMETER));
         }
-        let start = at.get() / PAGE_SIZE * PAGE_SIZE;
-        let end = match size {
-            0 => reservation_end,
-            _ => at
-                .get()
-                .checked_add(size as u64)
-                .and_then(|e| e.checked_next_multiple_of(PAGE_SIZE))
-                .unwrap_or(u64::MAX),
-        };
-        if end > reservation_end {
-            return Ok(Err(ERROR_INVALID_ADDRESS));
-        }
-        c.unmap(TitleAddress::new(start), end - start).map(Ok)
+        c.decommit(at, size as u64).map(Ok)
     });
     result.map_err(|e| refused("VirtualFree", &e))?
 }

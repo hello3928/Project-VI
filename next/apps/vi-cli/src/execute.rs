@@ -136,6 +136,9 @@ pub fn execute(
     println!("started        main thread, {} KiB of stack", stack >> 10);
     let code = wait_for_end(rt);
     println!("title ended    code {code:#x}");
+    if vi_gpu::xbox::write_exit_capture() {
+        println!("captured       the last frame read back");
+    }
     let clean = tear_down(rt, images, &crash);
     drop((main, timers, crash));
     Ok(Ending { code, clean })
@@ -217,6 +220,9 @@ fn log_status(rt: &Runtime) {
         peak_handles = handles.peak_handles,
         heap_blocks = memory.heap_blocks,
         heap_mib = memory.heap_bytes >> 20,
+        views = memory.console.views,
+        peak_views = memory.console.peak_views,
+        refused_views = memory.console.refused_views,
         retried_faults = memory.console.retried_faults,
         unresolved_calls = unresolved_calls(rt),
         "title running"
