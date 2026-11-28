@@ -110,6 +110,76 @@ const fn low_32_bits(value: u64) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
+/// The console's timer behaviour for this process, while it lives: waits
+/// and sleeps wake within a millisecond, and Windows does not slow the
+/// process's threads down (`EcoQoS`) or coarsen its timers when its window
+/// is hidden. Titles pace themselves with short waits they cannot tune on
+/// the console; a desktop process otherwise waits in 15.6 ms ticks.
+/// Dropping it gives the timer resolution back.
+#[derive(Debug)]
+#[must_use = "dropping it ends the fine timer resolution at once"]
+pub struct ConsoleTimers {
+    period: bool,
+}
+
+/// The timer resolution asked for, in ms.
+const TIMER_PERIOD_MS: u32 = 1;
+
+impl ConsoleTimers {
+    /// Asks for 1 ms timers and opts the process out of power throttling;
+    /// what the host refuses is logged and left as it is.
+    pub fn start() -> Self {
+        use windows_sys::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+            ProcessPowerThrottling, SetProcessInformation,
+        };
+        // A control bit with its state bit clear turns that throttling off.
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        let size = u32::try_from(size_of_val(&state)).unwrap_or(0);
+        // SAFETY: no arguments.
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: the current process's pseudo handle and our state, which
+        // outlives the call.
+        let throttling = unsafe {
+            SetProcessInformation(
+                process,
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size,
+            )
+        };
+        if throttling == 0 {
+            tracing::warn!(
+                error = crate::boundary::last_error(),
+                "power throttling stays on"
+            );
+        }
+        // SAFETY: no pointers.
+        let period = unsafe { timeBeginPeriod(TIMER_PERIOD_MS) } == TIMERR_NOERROR;
+        if !period {
+            tracing::warn!("the host refused 1 ms timers");
+        }
+        Self { period }
+    }
+}
+
+impl Drop for ConsoleTimers {
+    fn drop(&mut self) {
+        if self.period {
+            // SAFETY: ends the period `start` began.
+            unsafe { windows_sys::Win32::Media::timeEndPeriod(TIMER_PERIOD_MS) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

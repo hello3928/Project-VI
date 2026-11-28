@@ -1,11 +1,13 @@
 //! `pvi-next run`: maps the title executable and the DLLs it ships, and
-//! binds every import (milestone M1). It runs no title code yet.
+//! binds every import (milestone M1); with `--execute` the title then runs
+//! (`execute`, milestone M3).
 //!
 //! An import goes, in order, to our implementation or an allowed host
 //! function (`vi_hle::HleResolver`), to our D3D12.X (`vi_gpu::xbox`), then
 //! to an export of a DLL the title ships beside its executable. A DLL counts as the title's when a file of
 //! its name is in the executable's folder and `vi-hle` serves none of the
-//! imports naming it. What nobody provides gets a reporting stub.
+//! imports naming it. What nobody provides gets a reporting stub, which
+//! returns zero or ends the title (`--unimplemented`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use vi_hle::{HleResolver, HostPolicy};
 use vi_image::pe::{ImportSymbol, PeImage};
 use vi_image::{
-    BindReport, ExportAddress, MappedImage, Provider, Resolution, Resolver, report_and_return_zero,
+    BindReport, ExportAddress, MappedImage, Provider, Resolution, Resolver, UnresolvedHandler,
 };
 
 /// Most DLLs a title may ship and use; more is refused.
@@ -84,12 +86,26 @@ impl Resolver for Chain<'_> {
     }
 }
 
-/// Maps and binds `exe` and its DLLs, and prints what binding did.
+/// The title, mapped and bound: the executable, and the DLLs it ships in
+/// initialisation order (dependencies first), each with its file.
+pub struct Bound {
+    /// The executable and its file.
+    pub exe: (MappedImage, PathBuf),
+    /// The title's DLLs and their files, dependencies first.
+    pub dlls: Vec<(MappedImage, PathBuf)>,
+}
+
+/// Maps and binds `exe` and its DLLs, unresolved imports to stubs that
+/// call `handler`, and prints what binding did.
 ///
 /// # Errors
 /// When a file cannot be read, parsed or mapped, or the title ships more
 /// than [`MAX_TITLE_DLLS`] DLLs.
-pub fn run(exe: &Path, list_unresolved: bool) -> Result<()> {
+pub fn map_and_bind(
+    exe: &Path,
+    handler: UnresolvedHandler,
+    list_unresolved: bool,
+) -> Result<Bound> {
     let folder = exe.parent().context("the executable has no folder")?;
     let files = folder_files(folder)?;
     let hle = HleResolver::new(HostPolicy::DEFAULT);
@@ -99,7 +115,7 @@ pub fn run(exe: &Path, list_unresolved: bool) -> Result<()> {
     let all = TitleDlls {
         parts: [&dlls, &[]],
     };
-    let report = bind(&mut title, &Chain { hle, title: all })?;
+    let report = bind(&mut title, &Chain { hle, title: all }, handler)?;
     reports.push((title.name().to_owned(), report));
     for index in 0..dlls.len() {
         let (before, rest) = dlls.split_at_mut(index);
@@ -109,17 +125,54 @@ pub fn run(exe: &Path, list_unresolved: bool) -> Result<()> {
         let others = TitleDlls {
             parts: [before, after],
         };
-        let report = bind(image, &Chain { hle, title: others })?;
+        let report = bind(image, &Chain { hle, title: others }, handler)?;
         reports.push((image.name().to_owned(), report));
     }
     print_reports(&title, &reports, list_unresolved);
-    Ok(())
+    let dlls = init_order(dlls)
+        .into_iter()
+        .map(|image| {
+            let path = folder.join(image.name());
+            (image, path)
+        })
+        .collect();
+    Ok(Bound {
+        exe: (title, exe.to_path_buf()),
+        dlls,
+    })
+}
+
+/// `dlls` in initialisation order: each after the title DLLs it imports.
+/// A cycle keeps the discovery order for the DLLs in it.
+fn init_order(mut dlls: Vec<MappedImage>) -> Vec<MappedImage> {
+    let mut ordered: Vec<MappedImage> = Vec::with_capacity(dlls.len());
+    // Each pass places at least one DLL, or ends the walk.
+    for _ in 0..=MAX_TITLE_DLLS {
+        let ready = dlls.iter().position(|image| {
+            image.imports().iter().all(|module| {
+                let is_pending = |other: &MappedImage| {
+                    !std::ptr::eq(other, image) && other.name().eq_ignore_ascii_case(&module.dll)
+                };
+                !dlls.iter().any(is_pending)
+            })
+        });
+        match ready {
+            Some(at) => ordered.push(dlls.remove(at)),
+            None => break,
+        }
+    }
+    ordered.extend(dlls);
+    ordered
 }
 
 /// Binds `image`'s imports through `resolver`.
-fn bind(image: &mut MappedImage, resolver: &dyn Resolver) -> Result<BindReport> {
+fn bind(
+    image: &mut MappedImage,
+    resolver: &dyn Resolver,
+    handler: UnresolvedHandler,
+) -> Result<BindReport> {
     image
-        .bind_imports(resolver, report_and_return_zero)
+        .bind_imports(resolver, handler)
         .with_context(|| format!("binding {}", image.name()))
 }
 
@@ -232,5 +285,4 @@ fn print_reports(title: &MappedImage, reports: &[(String, BindReport)], list: bo
             println!("  {count:>5}  {dll}");
         }
     }
-    println!("not executing  (the title does not run yet: milestone M3)");
 }

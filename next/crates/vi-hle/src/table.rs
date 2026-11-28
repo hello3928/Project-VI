@@ -2,10 +2,10 @@
 //! group and then by name (bytewise), as [`crate::registry::ExportTable`]
 //! checks when the crate compiles.
 //!
-use crate::registry::Family::{Files, Memory, Sync, Threads, Time};
-use crate::registry::Group::{Crt, Kernel, Msvcp};
+use crate::registry::Family::{Files, Gdk, Memory, Process, Sync, Threads, Time};
+use crate::registry::Group::{Crt, Kernel, Msvcp, XGameRuntime};
 use crate::registry::{Export, Group, Ordinal};
-use crate::{files, memory, sync, threads, time};
+use crate::{files, gdk, memory, process, sync, threads, time};
 
 use crate::audio::exports as audio;
 use crate::net::{winhttp, winsock};
@@ -424,6 +424,12 @@ pub(crate) const EXPORTS: &[Export] = &[
     Export::host(Kernel, "EnterCriticalSection", Sync),
     ours(
         Kernel,
+        "ExitProcess",
+        Process,
+        process::exit::exit_process as *const (),
+    ),
+    ours(
+        Kernel,
         "ExitThread",
         Threads,
         threads::exit_thread as *const (),
@@ -463,6 +469,24 @@ pub(crate) const EXPORTS: &[Export] = &[
         "FlushFileBuffers",
         Files,
         files::io::flush_file_buffers as *const (),
+    ),
+    ours(
+        Kernel,
+        "FreeLibrary",
+        Process,
+        process::modules::free_library as *const (),
+    ),
+    ours(
+        Kernel,
+        "GetCommandLineA",
+        Process,
+        process::command_line::get_command_line_a as *const (),
+    ),
+    ours(
+        Kernel,
+        "GetCommandLineW",
+        Process,
+        process::command_line::get_command_line_w as *const (),
     ),
     Export::host(Kernel, "GetCurrentProcessorNumber", Threads),
     Export::host(Kernel, "GetCurrentThread", Threads),
@@ -554,6 +578,30 @@ pub(crate) const EXPORTS: &[Export] = &[
     Export::host(Kernel, "GetLocalTime", Time),
     ours(
         Kernel,
+        "GetModuleFileNameA",
+        Process,
+        process::modules::get_module_file_name_a as *const (),
+    ),
+    ours(
+        Kernel,
+        "GetModuleFileNameW",
+        Process,
+        process::modules::get_module_file_name_w as *const (),
+    ),
+    ours(
+        Kernel,
+        "GetModuleHandleA",
+        Process,
+        process::modules::get_module_handle_a as *const (),
+    ),
+    ours(
+        Kernel,
+        "GetModuleHandleW",
+        Process,
+        process::modules::get_module_handle_w as *const (),
+    ),
+    ours(
+        Kernel,
         "GetOverlappedResult",
         Files,
         files::io::get_overlapped_result as *const (),
@@ -563,6 +611,12 @@ pub(crate) const EXPORTS: &[Export] = &[
         "GetOverlappedResultEx",
         Files,
         files::io::get_overlapped_result_ex as *const (),
+    ),
+    ours(
+        Kernel,
+        "GetProcAddress",
+        Process,
+        process::modules::get_proc_address as *const (),
     ),
     Export::host(Kernel, "GetQueuedCompletionStatus", Files),
     Export::host(Kernel, "GetQueuedCompletionStatusEx", Files),
@@ -619,6 +673,30 @@ pub(crate) const EXPORTS: &[Export] = &[
     Export::host(Kernel, "InitializeCriticalSectionEx", Sync),
     Export::host(Kernel, "InitializeSRWLock", Sync),
     Export::host(Kernel, "LeaveCriticalSection", Sync),
+    ours(
+        Kernel,
+        "LoadLibraryA",
+        Process,
+        process::modules::load_library_a as *const (),
+    ),
+    ours(
+        Kernel,
+        "LoadLibraryExA",
+        Process,
+        process::modules::load_library_ex_a as *const (),
+    ),
+    ours(
+        Kernel,
+        "LoadLibraryExW",
+        Process,
+        process::modules::load_library_ex_w as *const (),
+    ),
+    ours(
+        Kernel,
+        "LoadLibraryW",
+        Process,
+        process::modules::load_library_w as *const (),
+    ),
     ours(
         Kernel,
         "LockFileEx",
@@ -786,6 +864,12 @@ pub(crate) const EXPORTS: &[Export] = &[
     Export::host(Kernel, "SystemTimeToFileTime", Time),
     ours(
         Kernel,
+        "TerminateProcess",
+        Process,
+        process::exit::terminate_process as *const (),
+    ),
+    ours(
+        Kernel,
         "TerminateThread",
         Threads,
         threads::terminate_thread as *const (),
@@ -850,12 +934,52 @@ pub(crate) const EXPORTS: &[Export] = &[
         Files,
         files::io::write_file as *const (),
     ),
+    ours(Crt, "_Exit", Process, process::exit::exit_now as *const ()),
+    ours(
+        Crt,
+        "__p___argc",
+        Process,
+        process::command_line::p_argc as *const (),
+    ),
+    ours(
+        Crt,
+        "__p___argv",
+        Process,
+        process::command_line::p_argv as *const (),
+    ),
+    ours(Crt, "_c_exit", Process, process::exit::c_exit as *const ()),
+    ours(Crt, "_cexit", Process, process::exit::cexit as *const ()),
+    ours(
+        Crt,
+        "_configure_narrow_argv",
+        Process,
+        process::command_line::configure_narrow_argv as *const (),
+    ),
+    ours(
+        Crt,
+        "_crt_atexit",
+        Process,
+        process::exit::crt_atexit as *const (),
+    ),
+    ours(Crt, "_exit", Process, process::exit::exit_now as *const ()),
+    ours(
+        Crt,
+        "_get_narrow_winmain_command_line",
+        Process,
+        process::command_line::get_narrow_winmain_command_line as *const (),
+    ),
     ours(Crt, "_open", Files, files::crt::open as *const ()),
     ours(
         Crt,
         "_open_osfhandle",
         Files,
         files::crt::open_osfhandle as *const (),
+    ),
+    ours(
+        Crt,
+        "_register_thread_local_exe_atexit_callback",
+        Process,
+        process::exit::register_thread_local_exe_atexit_callback as *const (),
     ),
     ours(Crt, "_stat64i32", Files, files::crt::stat64i32 as *const ()),
     ours(Crt, "_wchmod", Files, files::crt::wchmod as *const ()),
@@ -866,9 +990,17 @@ pub(crate) const EXPORTS: &[Export] = &[
     ours(Crt, "_wremove", Files, files::crt::wremove as *const ()),
     ours(Crt, "_wstat64", Files, files::crt::wstat64 as *const ()),
     ours(Crt, "_wutime64", Files, files::crt::wutime64 as *const ()),
+    ours(Crt, "abort", Process, process::exit::abort as *const ()),
+    ours(Crt, "exit", Process, process::exit::exit as *const ()),
     ours(Crt, "fopen", Files, files::crt::fopen as *const ()),
     ours(Crt, "fopen_s", Files, files::crt::fopen_s as *const ()),
     ours(Crt, "remove", Files, files::crt::remove as *const ()),
+    ours(
+        Crt,
+        "terminate",
+        Process,
+        process::exit::terminate as *const (),
+    ),
     ours(
         Msvcp,
         files::crt::FIOPEN,
@@ -958,6 +1090,55 @@ pub(crate) const EXPORTS: &[Export] = &[
         "XMemVirtualQuery",
         Memory,
         memory::xmem_virtual_query as *const (),
+    ),
+    // xgameruntime.dll
+    ours(
+        XGameRuntime,
+        "InitializeApiImpl",
+        Gdk,
+        gdk::initialize_api_impl as *const (),
+    ),
+    ours(
+        XGameRuntime,
+        "InitializeApiImplEx",
+        Gdk,
+        gdk::initialize_api_impl_ex as *const (),
+    ),
+    ours(
+        XGameRuntime,
+        "InitializeApiImplEx2",
+        Gdk,
+        gdk::initialize_api_impl_ex2 as *const (),
+    ),
+    ours(
+        XGameRuntime,
+        "QueryApiImpl",
+        Gdk,
+        gdk::query_api_impl as *const (),
+    ),
+    ours(
+        XGameRuntime,
+        "UninitializeApiImpl",
+        Gdk,
+        gdk::uninitialize_api_impl as *const (),
+    ),
+    ours(
+        XGameRuntime,
+        "XErrorReport",
+        Gdk,
+        gdk::x_error_report as *const (),
+    ),
+    ours(
+        XGameRuntime,
+        "XGameRuntimeInitialize",
+        Gdk,
+        gdk::xgame_runtime_initialize as *const (),
+    ),
+    ours(
+        XGameRuntime,
+        "XGameRuntimeUninitialize",
+        Gdk,
+        gdk::xgame_runtime_uninitialize as *const (),
     ),
 ];
 

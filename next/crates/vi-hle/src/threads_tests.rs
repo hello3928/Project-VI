@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, INFINITE};
@@ -217,4 +218,92 @@ fn the_exports_manage_a_title_thread() {
 fn attaching_no_images_runs_the_routine() {
     let setup = AttachImages::new(Vec::<vi_image::MappedImage>::new());
     assert_eq!(setup.run(&mut || 42), 42);
+}
+
+/// A setup whose main thread returns 77.
+#[derive(Debug, Default)]
+struct Main {
+    started: AtomicUsize,
+}
+
+impl TitleThreads for Main {
+    fn run(&self, body: &mut dyn FnMut() -> u32) -> u32 {
+        body()
+    }
+
+    fn start(&self) -> u32 {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        77
+    }
+}
+
+/// A title start routine that ends itself in `ExitThread`, in the runtime
+/// its parameter points at.
+unsafe extern "system" fn exits(parameter: *mut c_void) -> u32 {
+    // SAFETY: the test passes its runtime, which outlives the thread.
+    let rt = unsafe { &*parameter.cast_const().cast::<Runtime>() };
+    end_calling_thread(rt, 5)
+}
+
+/// The exit code of the host thread `raw`, once it has ended.
+fn host_exit_code(raw: HANDLE) -> u32 {
+    // SAFETY: a live thread handle.
+    assert_eq!(unsafe { WaitForSingleObject(raw, INFINITE) }, WAIT_OBJECT_0);
+    let mut code = u32::MAX;
+    // SAFETY: as above, and our writable local.
+    assert_ne!(unsafe { GetExitCodeThread(raw, &raw mut code) }, FALSE);
+    code
+}
+
+#[test]
+fn the_main_thread_runs_the_setups_start_and_leaves_the_live_list() {
+    use std::os::windows::io::AsRawHandle;
+    let rt = Runtime::with_handle_capacity(2);
+    let setup = Arc::new(Main::default());
+    rt.set_title_threads(Arc::clone(&setup) as Arc<dyn TitleThreads>)
+        .unwrap();
+    let main = rt.start_main_thread(1 << 20).unwrap();
+    assert_eq!(host_exit_code(main.as_raw_handle()), 77);
+    assert_eq!(setup.started.load(Ordering::SeqCst), 1);
+    assert_eq!(rt.live_threads().wait_for_none(Duration::from_secs(5)), 0);
+    rt.clear_title().unwrap();
+    assert_eq!(Arc::strong_count(&setup), 1, "nothing else holds the setup");
+}
+
+#[test]
+fn a_thread_that_ends_in_exit_thread_leaves_no_pin_behind() {
+    let rt = Runtime::with_handle_capacity(2);
+    let setup = Arc::new(Counting::default());
+    rt.set_title_threads(Arc::clone(&setup) as Arc<dyn TitleThreads>)
+        .unwrap();
+    let mut ending = request(0, 0);
+    ending.routine = Some(exits);
+    ending.parameter = std::ptr::from_ref(&rt).cast();
+    // SAFETY: our start routine; the runtime outlives the thread.
+    let thread = unsafe { spawn(&rt, &ending) }.unwrap();
+    assert_eq!(join(&rt, thread), 5, "ExitThread's code, not the setup's");
+    assert_eq!(rt.live_threads().wait_for_none(Duration::from_secs(5)), 0);
+    assert_eq!(close(&rt, thread), TRUE);
+    rt.clear_title().unwrap();
+    assert_eq!(Arc::strong_count(&setup), 1);
+}
+
+#[test]
+fn a_thread_ended_from_outside_is_reaped_and_keeps_the_title_until_then() {
+    let rt = Runtime::with_handle_capacity(2);
+    let setup = Arc::new(Counting::default());
+    rt.set_title_threads(Arc::clone(&setup) as Arc<dyn TitleThreads>)
+        .unwrap();
+    // SAFETY: our start routine and parameter.
+    let thread = unsafe { spawn(&rt, &request(1, CREATE_SUSPENDED)) }.unwrap();
+    assert_eq!(rt.live_threads().reap(), 1);
+    assert_eq!(rt.clear_title(), Err(1), "a live thread keeps the title");
+    let raw = rt.host_ref(thread, THREADS).unwrap().raw();
+    // SAFETY: a host thread handle kept open by the table; it never ran.
+    assert_ne!(unsafe { TerminateThread(raw, 9) }, FALSE);
+    assert_eq!(host_exit_code(raw), 9);
+    assert_eq!(rt.live_threads().reap(), 0);
+    assert_eq!(close(&rt, thread), TRUE);
+    rt.clear_title().unwrap();
+    assert_eq!(Arc::strong_count(&setup), 1);
 }
