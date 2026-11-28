@@ -30,6 +30,7 @@ use crate::section::{SectionBuffer, SectionCounts, SectionHeaps};
 use crate::submit::{CommandPool, MAX_COMMAND_LISTS, PoolCounts, Recording};
 use crate::texture::HostTexture;
 use crate::xbox::fence_watch::FenceWatch;
+use crate::xbox::fixed_samplers::{FixedSamplers, MAX_FIXED_SAMPLERS};
 use crate::xbox::frame::FrameClock;
 use crate::xbox::page_pool::PagePools;
 use crate::xbox::page_views::PageViews;
@@ -96,6 +97,10 @@ pub(crate) struct Gpu {
     frames: FrameClock,
     targets: TargetHeaps,
     page_pools: Mutex<PagePools>,
+    fixed_samplers: FixedSamplers,
+    /// Views programs index by computed indices are not made by the
+    /// binding.
+    computed: RateLimited,
     /// Frames presented.
     presents: AtomicU64,
     /// Title texture bytes still to hash this frame.
@@ -136,7 +141,13 @@ impl Gpu {
             MAX_RESOURCES,
             PAGE_VIEW_SLOTS,
         )?;
-        let samplers = DescriptorCache::new(host, CacheKind::Samplers, MAX_HOST_SAMPLER_SLOTS, 1)?;
+        let samplers = DescriptorCache::with_fixed(
+            host,
+            CacheKind::Samplers,
+            MAX_HOST_SAMPLER_SLOTS - MAX_FIXED_SAMPLERS,
+            1,
+            MAX_FIXED_SAMPLERS,
+        )?;
         let host_heaps = [views.heap().clone(), samplers.heap().clone()];
         let roots = Arc::new(RootSignatures::new(host.device())?);
         Ok(Self {
@@ -148,13 +159,17 @@ impl Gpu {
             views: Mutex::new(views),
             samplers: Mutex::new(samplers),
             host_heaps,
-            builder: Builder::new(host.device(), Arc::clone(&roots))?,
+            builder: Builder::new(host.device(), &roots)?,
             roots,
             ring: UserDataRing::new(host.device())?,
             pages: PageViews::new(host.device())?,
             frames: FrameClock::default(),
             targets: TargetHeaps::new(host.device())?,
             page_pools: Mutex::new(PagePools::default()),
+            fixed_samplers: FixedSamplers::default(),
+            computed: RateLimited::new(
+                "views read at computed indices are bound as the slot table holds them",
+            ),
             presents: AtomicU64::new(0),
             hash_budget: AtomicU64::new(HASH_BUDGET),
             kept: Mutex::new(VecDeque::with_capacity(MAX_KEPT)),
@@ -213,6 +228,19 @@ impl Gpu {
         self.page_pools
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The samplers programs fix.
+    pub(crate) fn fixed_samplers(&self) -> &FixedSamplers {
+        &self.fixed_samplers
+    }
+
+    /// Counts a draw whose programs read views at computed indices, which
+    /// the binding does not make; logged at most once a second.
+    pub(crate) fn note_computed(&self, views: usize) {
+        if let Some(draws) = self.computed.tick() {
+            tracing::debug!(draws, views, "{}", self.computed.message());
+        }
     }
 
     /// The rings of host target views.

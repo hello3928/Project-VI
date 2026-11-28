@@ -290,8 +290,10 @@ extern "system" fn draw(
     first: u32,
     first_instance: u32,
 ) {
+    // The host's vertex id of a non-indexed draw already counts from the
+    // first vertex, as the console's does: nothing to add.
     let values = DrawValues {
-        vertex_base: first,
+        vertex_base: 0,
         instance_base: first_instance,
     };
     run(this, CommandKind::Draw, values, |list| {

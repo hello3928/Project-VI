@@ -11,6 +11,9 @@ publish.workspace = true
 vi-core.workspace = true
 vi-formats.workspace = true
 vi-hle.workspace = true
+# The shader binding contract's types, and the translator installed by
+# runners (`vi_shader::hlsl`, `vi_shader::dxc`).
+vi-shader.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 # Presenting needs the title's window, or one of ours.

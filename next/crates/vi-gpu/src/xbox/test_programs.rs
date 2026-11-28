@@ -6,8 +6,11 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use crate::binding::{HostConstant, Interface, UserData, UserSource, ViewKind, ViewUse};
-use crate::shader::{Refusal, ShaderCode, ShaderTranslator, Stage, Translated};
+use crate::binding::interface::empty;
+use crate::binding::{
+    HostConstant, Interface, ProgramStage, UserData, UserSource, ViewKind, ViewUse,
+};
+use crate::shader::{Refusal, ShaderCode, ShaderTranslator, Translated};
 
 /// A compute program that binds by the contract: writes a constant
 /// through a view of the title's heap, and the constant plus one through
@@ -87,7 +90,7 @@ fn data(dword: u8, source: UserSource) -> UserData {
 
 /// What [`BIND_PROGRAM`] declares.
 fn bind_interface() -> Interface {
-    let mut interface = Interface::new(Stage::Compute, 1);
+    let mut interface = empty(ProgramStage::Compute, 1);
     interface.user_data = vec![
         data(
             0,
@@ -120,19 +123,22 @@ fn bind_interface() -> Interface {
     ];
     interface.views = vec![ViewUse {
         table_dword: 0,
-        index: 0,
+        index: Some(0),
         kind: ViewKind::Raw,
         writes: true,
     }];
     interface.view_slots = true;
     interface.page_table = true;
-    interface.host_constants = vec![HostConstant::PageBaseLow, HostConstant::PageBaseHigh];
+    interface.host_constants = vec![
+        (0, HostConstant::PageBaseLow),
+        (1, HostConstant::PageBaseHigh),
+    ];
     interface
 }
 
 /// What [`FLAT_COLOUR`] declares: root constants 0's first dword.
 fn colour_interface() -> Interface {
-    let mut interface = Interface::new(Stage::Pixel, 3);
+    let mut interface = empty(ProgramStage::Pixel, 3);
     interface.user_data = vec![data(
         0,
         UserSource::Constant {
@@ -168,7 +174,7 @@ fn programs() -> Option<Vec<(&'static [u8], Translated)>> {
         (BIND_PROGRAM, made(BIND_HLSL, "cs_6_6", bind_interface())?),
         (
             FULL_SCREEN,
-            made(VERTEX_HLSL, "vs_6_6", Interface::new(Stage::Vertex, 2))?,
+            made(VERTEX_HLSL, "vs_6_6", empty(ProgramStage::Vertex, 2))?,
         ),
         (FLAT_COLOUR, made(PIXEL_HLSL, "ps_6_6", colour_interface())?),
     ])

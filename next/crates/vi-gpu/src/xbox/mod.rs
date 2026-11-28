@@ -22,7 +22,8 @@
 //!   a graphics pipeline's fixed-function state; `pipeline_build`: the
 //!   thread that makes host pipelines with the installed translator
 //!   ([`install_translator`]).
-//! - `gpu`: what the device's children share on the host.
+//! - `gpu`: what the device's children share on the host;
+//!   `fixed_samplers`: the samplers programs' code fixes.
 //! - `hle`: the console APIs of `vi-hle` the objects call.
 //! - [`exports`]: the export table the resolver chain consults.
 //!
@@ -41,6 +42,7 @@ pub(crate) mod dxgi;
 pub mod exports;
 pub(crate) mod fence;
 pub(crate) mod fence_watch;
+pub(crate) mod fixed_samplers;
 pub(crate) mod formats;
 pub(crate) mod frame;
 pub(crate) mod gpu;

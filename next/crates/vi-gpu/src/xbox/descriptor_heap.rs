@@ -17,7 +17,10 @@
 //! descriptor cache, which makes host descriptors of its words when draws
 //! reference them, and forgets it when the heap is released. Render target
 //! and depth views are a record of the resource and the view description
-//! in the slot ([`TargetRecord`], 128-byte slots).
+//! in the slot ([`TargetRecord`], 128-byte slots). A shader-visible view
+//! heap also has a view-stride table (`t3, space1`): each title index's
+//! buffer stride, as its descriptor says, written when a draw references
+//! the view ([`TitleHeap::note_stride`]).
 //!
 //! **Placed views.** The console's `CreatePlacedShaderResourceView` and
 //! `CreatePlacedUnorderedAccessView` (device 0x230 and 0x238) view memory
@@ -33,13 +36,14 @@
 //! rule. The console sampler description (`CreateSamplerX`, 27 words) is
 //! not decoded: it writes a trilinear wrapping sampler, logged once.
 
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12DescriptorHeap, ID3D12DeviceChild, ID3D12Object, ID3D12Pageable,
 };
 use windows::core::{GUID, Interface};
 
+use crate::binding::mapped::MappedBuffer;
 use crate::binding::user_data::HeapSpan;
 use crate::descriptor::{
     CacheKind, SAMPLER_DESCRIPTOR_BYTES, SamplerWords, TitleHeapId, VIEW_DESCRIPTOR_BYTES,
@@ -128,6 +132,8 @@ pub(crate) struct DescriptorHeapBody {
     start: u64,
     memory: Option<TitleAllocation>,
     cached: Option<(CacheKind, TitleHeapId)>,
+    /// The view-stride table of a shader-visible view heap.
+    strides: Option<Arc<MappedBuffer>>,
     device: DeviceRef,
 }
 
@@ -154,8 +160,9 @@ impl Drop for DescriptorHeapBody {
 }
 
 /// A shader-visible title heap, as a draw binds it: where its descriptors
-/// are and its entry in the device's cache.
-#[derive(Clone, Copy, Debug)]
+/// are, its entry in the device's cache and, for views, its view-stride
+/// table.
+#[derive(Clone, Debug)]
 pub(crate) struct TitleHeap {
     /// Views or samplers.
     pub(crate) kind: CacheKind,
@@ -163,9 +170,24 @@ pub(crate) struct TitleHeap {
     pub(crate) span: HeapSpan,
     /// Its entry in the cache.
     pub(crate) cached: TitleHeapId,
+    strides: Option<Arc<MappedBuffer>>,
 }
 
 impl TitleHeap {
+    /// Writes the stride view `index`'s descriptor `words` gives into the
+    /// view-stride table (dword 1, bits 16-29); nothing for a heap with
+    /// none or an index past it.
+    pub(crate) fn note_stride(&self, index: u32, words: &ViewWords) {
+        if let (Some(strides), Ok(at)) = (&self.strides, usize::try_from(index)) {
+            strides.set(at, words[1] >> 16 & 0x3FFF);
+        }
+    }
+
+    /// The view-stride table's GPU address, if the heap has one.
+    pub(crate) fn strides_address(&self) -> Option<u64> {
+        self.strides.as_ref().map(|s| s.gpu_address())
+    }
+
     /// The address of descriptor `index`, of `bytes` bytes.
     fn slot(&self, index: u32, bytes: usize) -> Result<usize, GpuError> {
         let outside = GpuError::OutOfRange {
@@ -219,6 +241,7 @@ pub(crate) unsafe fn title_heap(this: This) -> Option<TitleHeap> {
             count: body.desc.count,
         },
         cached,
+        strides: body.strides.clone(),
     })
 }
 
@@ -293,6 +316,13 @@ fn make(
         SAMPLERS if visible => Some(CacheKind::Samplers),
         _ => None,
     };
+    let strides = match stride_table(&device, kind, desc.count) {
+        Ok(strides) => strides,
+        Err(error) => {
+            tracing::warn!(%error, ?desc, "no view-stride table for a view heap");
+            return E_OUTOFMEMORY;
+        }
+    };
     let cached = match kind.map(|k| (k, register(&device, k, desc.count))) {
         Some((k, Ok(heap))) => Some((k, heap)),
         Some((_, Err(error))) => {
@@ -307,11 +337,27 @@ fn make(
         start,
         memory,
         cached,
+        strides,
         device,
     };
     // SAFETY: checked non-null by the caller; room for a pointer.
     unsafe { out.write(Object::hand_out(&FUNCTIONS, body)) };
     S_OK
+}
+
+/// The view-stride table of a heap of `count` descriptors cached as
+/// `kind`: one for shader-visible view heaps, every stride 0.
+fn stride_table(
+    device: &DeviceRef,
+    kind: Option<CacheKind>,
+    count: u32,
+) -> Result<Option<Arc<MappedBuffer>>, GpuError> {
+    if kind != Some(CacheKind::Views) {
+        return Ok(None);
+    }
+    let words = usize::try_from(count.max(1)).unwrap_or(1);
+    let table = MappedBuffer::new(device.gpu().device(), words, 0)?;
+    Ok(Some(Arc::new(table)))
 }
 
 /// Registers a shader-visible heap of `count` descriptors with the

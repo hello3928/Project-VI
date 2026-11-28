@@ -1,7 +1,9 @@
-//! The thread that makes host pipelines off the title's threads: it
-//! translates a pipeline's shaders with the installed translator
-//! (`crate::shader`) and makes the host pipeline with the fixed root
-//! signature of its stage set (`crate::binding::root`).
+//! The threads that make host pipelines off the title's threads: they
+//! translate a pipeline's shaders with the installed translator
+//! (`crate::shader`) and make the host pipeline with the fixed root
+//! signature of its stage set (`crate::binding::root`). There are
+//! [`builder_threads`] of them, each with its own queue; a pipeline goes
+//! to the next queue in turn with room.
 //!
 //! A pipeline is queued by its first draw ([`Builder::queue`]); the draw
 //! and every one after it are skipped until the host pipeline is ready,
@@ -9,7 +11,7 @@
 //! whose interfaces cannot be bound, is marked failed with the reason
 //! logged once at debug level.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -19,16 +21,28 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12RootSignature,
 };
 
-use crate::binding::{Interface, RootSignatures, StageSet};
+use crate::binding::{Interface, RootSignatures, StageSet, interface};
 use crate::breadcrumbs::ShaderHashes;
 use crate::error::{GpuError, Result};
 use crate::shader::{Refusal, Stage, Translated};
 use crate::xbox::pipeline::Shader;
 use crate::xbox::pipeline_state::{self, GraphicsState};
 
-/// The most pipelines waiting for the builder; a draw past it asks again
-/// next time.
+/// The most pipelines waiting for the builder, over all its threads; a
+/// draw past it asks again next time.
 pub(crate) const BUILD_QUEUE: usize = 1_024;
+
+/// The most builder threads.
+pub(crate) const MAX_BUILDER_THREADS: usize = 8;
+
+/// How many builder threads to run: the processors less two (for the
+/// title's own threads), at least one and at most
+/// [`MAX_BUILDER_THREADS`].
+pub(crate) fn builder_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get().saturating_sub(2))
+        .clamp(1, MAX_BUILDER_THREADS)
+}
 
 /// Where a pipeline's host pipeline is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,51 +124,65 @@ impl Build {
     }
 }
 
-/// The thread that makes host pipelines, and its queue.
+/// The threads that make host pipelines, and their queues.
 #[derive(Debug)]
 pub(crate) struct Builder {
-    jobs: Option<SyncSender<Arc<Build>>>,
-    thread: Option<JoinHandle<()>>,
+    jobs: Vec<SyncSender<Arc<Build>>>,
+    threads: Vec<JoinHandle<()>>,
+    /// The queue the next pipeline tries first.
+    next: AtomicUsize,
 }
 
 impl Builder {
-    /// The builder for host device `device`, binding with `roots`.
+    /// The builder for host device `device`, binding with `roots`, with
+    /// [`builder_threads`] threads.
     ///
     /// # Errors
-    /// [`GpuError::Thread`] when its thread cannot start.
-    pub(crate) fn new(device: &ID3D12Device, roots: Arc<RootSignatures>) -> Result<Self> {
-        let (jobs, received) = sync_channel(BUILD_QUEUE);
-        let device = device.clone();
-        let thread = std::thread::Builder::new()
-            .name("vi-gpu pipelines".into())
-            .spawn(move || build_loop(&device, &roots, &received))
-            .map_err(|_| GpuError::Thread { what: "pipeline" })?;
-        Ok(Self {
-            jobs: Some(jobs),
-            thread: Some(thread),
-        })
+    /// [`GpuError::Thread`] when a thread cannot start (those started are
+    /// ended).
+    pub(crate) fn new(device: &ID3D12Device, roots: &Arc<RootSignatures>) -> Result<Self> {
+        let count = builder_threads();
+        let mut builder = Self {
+            jobs: Vec::with_capacity(count),
+            threads: Vec::with_capacity(count),
+            next: AtomicUsize::new(0),
+        };
+        for at in 0..count {
+            let (jobs, received) = sync_channel(BUILD_QUEUE / count);
+            let device = device.clone();
+            let roots = Arc::clone(roots);
+            let thread = std::thread::Builder::new()
+                .name(format!("vi-gpu pipelines {at}"))
+                .spawn(move || build_loop(&device, &roots, &received))
+                .map_err(|_| GpuError::Thread { what: "pipeline" })?;
+            builder.jobs.push(jobs);
+            builder.threads.push(thread);
+        }
+        Ok(builder)
     }
 
-    /// Queues `build`; false when the queue is full (ask again later).
+    /// Queues `build`; false when every queue is full (ask again later).
     pub(crate) fn queue(&self, build: &Arc<Build>) -> bool {
-        let Some(jobs) = &self.jobs else {
-            return false;
-        };
-        match jobs.try_send(Arc::clone(build)) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
-        }
+        let count = self.jobs.len();
+        let first = self.next.fetch_add(1, Ordering::Relaxed);
+        (0..count).any(|i| {
+            let jobs = &self.jobs[(first + i) % count];
+            match jobs.try_send(Arc::clone(build)) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
+            }
+        })
     }
 }
 
 impl Drop for Builder {
     fn drop(&mut self) {
-        // Closing the queue ends the thread after its current build.
-        drop(self.jobs.take());
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            tracing::error!("the pipeline thread panicked");
+        // Closing the queues ends each thread after its current build.
+        self.jobs.clear();
+        for thread in self.threads.drain(..) {
+            if thread.join().is_err() {
+                tracing::error!("a pipeline thread panicked");
+            }
         }
     }
 }
@@ -195,10 +223,10 @@ fn translate(build: &Build) -> core::result::Result<(), NotMade> {
         let program = translated
             .as_ref()
             .map_err(|r| NotMade::Refused(r.clone()))?;
-        if let Some(why) = program.interface.check() {
+        if let Some(why) = interface::check(&program.interface) {
             return Err(NotMade::Unbindable(why));
         }
-        if program.interface.stage != shader.stage() {
+        if interface::host_stage(program.interface.stage) != shader.stage() {
             return Err(NotMade::Unbindable("a translation of another stage"));
         }
     }
