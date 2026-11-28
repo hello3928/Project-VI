@@ -1,4 +1,26 @@
 //! The console's data formats: texture layouts and tiling, `BCPack`
 //! compression, and audio codec framing.
+//!
+//! Every module is pure: bytes in, bytes out, no I/O, and no allocation
+//! where a caller-provided buffer will do.
+//!
+//! - [`desc`] and [`layout`]: what the console allocates for a texture
+//!   (sizes, alignment, where each mip and slice starts, element addresses).
+//! - [`swizzle`]: the GFX10 swizzle modes and their address equations.
+//! - [`copy`]: the CPU reference detiler and tiler.
+//! - [`bcpack`]: the `BCPack` decoder for block-compressed textures.
 
 #![forbid(unsafe_code)]
+
+pub mod bcpack;
+pub mod copy;
+pub mod desc;
+pub mod layout;
+pub mod swizzle;
+
+pub use copy::{LinearPitch, Subresource};
+pub use desc::{
+    DescError, Dimension, ElementBytes, ElementTexels, MAX_EXTENT, MAX_MIPS, Samples, SurfaceDesc,
+};
+pub use layout::{AccessError, Layout, MipLayout, MipTail};
+pub use swizzle::{MicroOrder, SwizzleMode};

@@ -12,6 +12,8 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# The old implementation in ../crates: the oracle the tests compare against.
+pvi-formats = { path = "../../../crates/pvi-formats" }
 
 [lints]
 workspace = true
