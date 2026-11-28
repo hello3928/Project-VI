@@ -8,6 +8,8 @@
 //!   (sizes, alignment, where each mip and slice starts, element addresses).
 //! - [`swizzle`]: the GFX10 swizzle modes and their address equations.
 //! - [`copy`]: the CPU reference detiler and tiler.
+//! - [`detile`]: the GPU detiling program, its constants, and its CPU
+//!   model.
 //! - [`bcpack`]: the `BCPack` decoder for block-compressed textures.
 //! - [`zlib`]: zlib and DEFLATE decoding, as `DirectStorage` inflates.
 //! - [`xma`]: the XMA2 audio frame decoder.
@@ -18,6 +20,7 @@
 pub mod bcpack;
 pub mod copy;
 pub mod desc;
+pub mod detile;
 pub mod layout;
 pub mod opus;
 pub mod swizzle;
