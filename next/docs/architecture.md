@@ -48,7 +48,7 @@ On the console, CPU and GPU share one memory, and the title writes vertex data, 
 
 The cost is that the GPU reads this memory over PCIe (about 25 GB/s on PCIe 4.0 x16) instead of from video memory (360 GB/s on an RTX 3060). That is acceptable for what the CPU writes every frame (constants, dynamic vertices, descriptors), which PC games keep in upload memory anyway. It is not acceptable for what only the GPU touches: render targets, GPU-written buffers, static geometry and textures. Those get a **video-memory home**:
 
-- **Textures** are stored in the console's tiled layouts, which a PC GPU cannot sample, so they need a host texture anyway. A compute pass detiles them on the GPU from the section, not on the CPU. A texture is detiled again only when its memory is written: by the title through the APIs we implement (file reads, DirectStorage, copies), or, for direct CPU stores, by write tracking limited to texture memory.
+- **Textures** are stored in the console's tiled layouts, which a PC GPU cannot sample, so they need a host texture anyway. A compute pass detiles them on the GPU from the section, not on the CPU. A texture is detiled again only when its memory is written: by the title through the APIs we implement (file reads, DirectStorage, copies), or, for direct CPU stores, by write tracking limited to texture memory. Where this stands, and what is missing: [textures.md](textures.md).
 - **Render targets and GPU-only buffers** live in video memory, and the section holds their bytes only when the CPU or a different view needs them, found by the same rule.
 
 Which resources move to video memory is a policy measured in the world, not a guess. The mechanism is fixed by milestone M2.
