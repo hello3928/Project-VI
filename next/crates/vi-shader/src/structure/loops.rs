@@ -1,15 +1,16 @@
 //! Natural loops: one per header, the union of its back edges' bodies.
-//! A loop that lanes leave at different iterations must not hand a scalar
-//! it changes to code after it, since each lane would see the value of its
-//! own last iteration and the wave that of the last lane's. Waterfall
+//! A loop that lanes leave at different iterations hands code after it the
+//! scalars of the wave's last iteration, while each lane has its own last
+//! iteration's: [`varying`] finds the scalars that can differ between
+//! iterations, which [`super::stale`] follows to their reads. Waterfall
 //! loops are recognised by their `v_readfirstlane_b32` and compare.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::analysis::block_id;
 use super::{LoopInfo, StructureError, Waterfall};
 use crate::cfg::{BlockId, Cfg};
-use crate::ir::{Def, Ir, OpRef, RegFile, Terminator, ValueId};
+use crate::ir::{Def, Ir, OpClass, OpRef, RegFile, ValueId};
 use crate::isa::Program;
 
 /// The most loops one program may have.
@@ -54,30 +55,8 @@ pub(super) fn find(cfg: &Cfg, ir: &Ir) -> Result<Vec<LoopInfo>, StructureError> 
     Ok(out)
 }
 
-/// The block where a use of a value happens, for every use: ops and
-/// terminators in their block, phi arguments at the end of their
-/// predecessor.
-fn uses(ir: &Ir) -> Vec<(BlockId, ValueId)> {
-    let mut out = Vec::new();
-    for (b, block) in ir.blocks().iter().enumerate() {
-        let id = block_id(b);
-        for op in &block.ops {
-            out.extend(ir.reads(op).iter().map(|u| (id, u.value)));
-            out.extend(ir.keeps(op).iter().map(|u| (id, u.value)));
-        }
-        if let Terminator::Branch { cond, exec, .. } = block.terminator {
-            out.extend(cond.iter().chain(&exec).map(|&v| (id, v)));
-        }
-        for phi in &block.phis {
-            for (a, &p) in ir.args(phi).iter().zip(&block.preds) {
-                out.push((p, a.value));
-            }
-        }
-    }
-    out
-}
-
-fn def_block(ir: &Ir, v: ValueId) -> Option<BlockId> {
+/// The block that defines `v`; `None` for entry values.
+pub(super) fn def_block(ir: &Ir, v: ValueId) -> Option<BlockId> {
     match ir.value(v)?.def {
         Def::Entry => None,
         Def::Phi { block, .. } => Some(block),
@@ -85,51 +64,132 @@ fn def_block(ir: &Ir, v: ValueId) -> Option<BlockId> {
     }
 }
 
-/// Whether `v`, defined in `l`, can differ between iterations: a phi of
-/// the header, or an op reading a value the loop defines.
-fn varies(ir: &Ir, l: &LoopInfo, v: ValueId) -> bool {
-    let inside = |x: ValueId| def_block(ir, x).is_some_and(|b| l.blocks.binary_search(&b).is_ok());
-    match ir.value(v).map(|i| i.def) {
-        Some(Def::Phi { .. }) => true,
-        Some(Def::Op(at)) => ir
-            .op(at)
-            .is_some_and(|op| ir.reads(op).iter().any(|u| inside(u.value))),
-        _ => false,
-    }
+/// Whether an op of a loop writes memory a scalar load could read.
+fn writes_memory(program: &Program, ir: &Ir, l: &LoopInfo) -> bool {
+    l.blocks.iter().filter_map(|&b| ir.block(b)).any(|block| {
+        block.ops.iter().any(|op| {
+            let memory = matches!(op.class, OpClass::VectorMemory | OpClass::ScalarMemory);
+            let name = name_of(program, op.inst);
+            memory && (name.contains("store") || name.contains("atomic"))
+        })
+    })
 }
 
-/// Refuses scalars a loop with a divergent exit changes and code after it
-/// uses; masks (`derived`) are per lane and exempt.
-pub(super) fn check_temporal(
-    ir: &Ir,
-    loops: &[LoopInfo],
-    derived: &HashSet<ValueId>,
-) -> Result<(), StructureError> {
-    if !loops.iter().any(|l| l.divergent_exit) {
-        return Ok(());
-    }
-    for (at, v) in uses(ir) {
-        let Some(info) = ir.value(v) else {
-            continue;
-        };
-        if info.reg.file() == RegFile::Vector || derived.contains(&v) {
-            continue;
-        }
-        let Some(d) = def_block(ir, v) else {
-            continue;
-        };
-        for l in loops.iter().filter(|l| l.divergent_exit) {
-            let defined_in = l.blocks.binary_search(&d).is_ok();
-            let used_in = l.blocks.binary_search(&at).is_ok();
-            if defined_in && !used_in && varies(ir, l, v) {
-                return Err(StructureError::TemporalDivergence {
-                    header: l.header,
-                    reg: info.reg,
-                });
+fn name_of(program: &Program, inst: u32) -> &'static str {
+    usize::try_from(inst)
+        .ok()
+        .and_then(|i| program.instructions().get(i))
+        .map_or("", |i| i.name())
+}
+
+/// Phis of the loop that always equal one value: every argument is that
+/// value or the phi itself (after the same is resolved for the arguments).
+fn phi_aliases(ir: &Ir, l: &LoopInfo) -> HashMap<ValueId, ValueId> {
+    let phis: Vec<_> = l
+        .blocks
+        .iter()
+        .filter_map(|&b| ir.block(b))
+        .flat_map(|block| block.phis.iter())
+        .filter(|p| p.reg.file() != RegFile::Vector)
+        .collect();
+    let mut alias: HashMap<ValueId, ValueId> = HashMap::new();
+    // Each productive round resolves at least one more phi.
+    for _ in 0..=phis.len() {
+        let mut changed = false;
+        for p in &phis {
+            let resolve = |v: ValueId| alias.get(&v).copied().unwrap_or(v);
+            let mut others = ir
+                .args(p)
+                .iter()
+                .map(|a| resolve(a.value))
+                .filter(|&v| v != p.value);
+            let Some(first) = others.next() else {
+                continue;
+            };
+            if others.all(|v| v == first) && alias.get(&p.value) != Some(&first) {
+                alias.insert(p.value, first);
+                changed = true;
             }
         }
+        if !changed {
+            break;
+        }
     }
-    Ok(())
+    alias
+}
+
+/// Whether an op of the loop gives a different result in some iteration,
+/// given the values already known to vary.
+fn op_varies(
+    program: &Program,
+    ir: &Ir,
+    op: &crate::ir::Op,
+    vary: &HashSet<ValueId>,
+    memory: bool,
+) -> bool {
+    let reads = ir.reads(op).iter().any(|u| vary.contains(&u.value));
+    let name = name_of(program, op.inst);
+    reads
+        || match op.class {
+            OpClass::Scalar => false,
+            OpClass::ScalarMemory => memory || name.contains("memtime") || name.contains("atomic"),
+            // Lane reads and compares depend on EXEC, and the rest on state
+            // outside the program.
+            _ => true,
+        }
+}
+
+/// The scalar values a loop defines that can differ between iterations:
+/// phis that do not always equal one value that does not vary, and ops
+/// reading a varying value (or lanes, or memory the loop writes). Every
+/// other value the loop defines is the same in each iteration that
+/// computes it, so a lane's last iteration and its wave's agree on it.
+pub(super) fn varying(
+    program: &Program,
+    ir: &Ir,
+    l: &LoopInfo,
+) -> Result<HashSet<ValueId>, StructureError> {
+    let memory = writes_memory(program, ir, l);
+    let alias = phi_aliases(ir, l);
+    let mut vary = HashSet::new();
+    let defined: usize = l
+        .blocks
+        .iter()
+        .filter_map(|&b| ir.block(b))
+        .map(|b| b.phis.len() + b.ops.len())
+        .sum();
+    // Each productive round adds at least one value.
+    for _ in 0..=defined {
+        let mut changed = false;
+        for block in l.blocks.iter().filter_map(|&b| ir.block(b)) {
+            for p in block
+                .phis
+                .iter()
+                .filter(|p| p.reg.file() != RegFile::Vector)
+            {
+                let varies = alias.get(&p.value).is_none_or(|a| vary.contains(a));
+                if varies && vary.insert(p.value) {
+                    changed = true;
+                }
+            }
+            for op in &block.ops {
+                if !op_varies(program, ir, op, &vary, memory) {
+                    continue;
+                }
+                for u in ir
+                    .writes(op)
+                    .iter()
+                    .filter(|u| u.reg.file() != RegFile::Vector)
+                {
+                    changed |= vary.insert(u.value);
+                }
+            }
+        }
+        if !changed {
+            return Ok(vary);
+        }
+    }
+    Err(StructureError::TooComplex)
 }
 
 /// Waterfall loops: a `v_readfirstlane_b32` in the loop whose result a
