@@ -6,7 +6,10 @@
 //! Before it makes the device it turns on DRED's automatic breadcrumbs
 //! and page-fault reporting, which D3D12 applies to every device the
 //! process makes from then on; where DRED is unavailable the device is
-//! made without it and [`HostDevice::dred`] says so.
+//! made without it and [`HostDevice::dred`] says so. When the environment
+//! asks for them (`crate::debug_layer`), the D3D12 debug layer and
+//! GPU-based validation are turned on first too, and the device's debug
+//! messages go to our log.
 //!
 //! [`Caps`] is what the rest of the crate designs around rather than
 //! discovers: the wave lane counts (32 on NVIDIA, 32 or 64 on AMD), whether
@@ -33,6 +36,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter1, IDXGIFactory4,
 };
 
+use crate::debug_layer::{self, DebugCounts, DebugOptions, MessageSink};
 use crate::error::{GpuError, Result, hresult_bits};
 
 /// How many adapters are tried before WARP.
@@ -78,6 +82,9 @@ pub struct Caps {
 /// The host D3D12 device and what is known about it.
 #[derive(Debug)]
 pub struct HostDevice {
+    /// The debug layer's callback; first, so it is unregistered before
+    /// the device is released.
+    messages: Option<MessageSink>,
     device: ID3D12Device,
     caps: Caps,
     name: String,
@@ -85,17 +92,30 @@ pub struct HostDevice {
     dedicated_video_memory: u64,
     warp: bool,
     dred: bool,
+    debug: DebugOptions,
 }
 
 impl HostDevice {
     /// A device on the adapter `choice` names, with DRED enabled where
-    /// the runtime has it.
+    /// the runtime has it, and the debug layer where the environment asks
+    /// for it ([`DebugOptions::from_env`]).
     ///
     /// # Errors
     /// [`GpuError::NoDevice`] when no adapter (WARP included) makes a `12_0`
     /// device; [`GpuError::Call`] when DXGI cannot be reached.
     pub fn new(choice: AdapterChoice) -> Result<Self> {
+        Self::with_debug(choice, DebugOptions::from_env())
+    }
+
+    /// A device as [`HostDevice::new`] makes, with the debug layer and
+    /// validation `debug` asks for. Turning them on is process-wide: every
+    /// device made later has them too.
+    ///
+    /// # Errors
+    /// As [`HostDevice::new`].
+    pub fn with_debug(choice: AdapterChoice, debug: DebugOptions) -> Result<Self> {
         let dred = enable_dred();
+        let debug = debug_layer::enable(debug);
         // SAFETY: creates a DXGI factory; no preconditions.
         let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
             .map_err(|e| GpuError::call("CreateDXGIFactory2", &e))?;
@@ -107,7 +127,9 @@ impl HostDevice {
         let desc = unsafe { adapter.GetDesc1() }.map_err(|e| GpuError::call("GetDesc1", &e))?;
         let caps = query_caps(&device);
         let name = adapter_name(&desc);
-        tracing::info!(adapter = %name, warp, dred, ?caps, "host D3D12 device made");
+        let messages = MessageSink::register(&device);
+        let layer = debug;
+        tracing::info!(adapter = %name, warp, dred, ?layer, ?caps, "host D3D12 device made");
         Ok(Self {
             device,
             caps,
@@ -116,6 +138,8 @@ impl HostDevice {
             dedicated_video_memory: u64::try_from(desc.DedicatedVideoMemory).unwrap_or(u64::MAX),
             warp,
             dred,
+            debug,
+            messages,
         })
     }
 
@@ -160,6 +184,19 @@ impl HostDevice {
     #[must_use]
     pub fn dred(&self) -> bool {
         self.dred
+    }
+
+    /// What of the debug layer was turned on for this device.
+    #[must_use]
+    pub fn debug(&self) -> DebugOptions {
+        self.debug
+    }
+
+    /// The debug layer's messages about this device so far, or `None`
+    /// when it has no message callback (made without the layer).
+    #[must_use]
+    pub fn debug_counts(&self) -> Option<DebugCounts> {
+        self.messages.as_ref().map(MessageSink::counts)
     }
 
     /// Why the device was removed, as an HRESULT's bits, or `None` while

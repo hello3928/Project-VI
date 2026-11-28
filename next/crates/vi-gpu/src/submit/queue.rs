@@ -30,6 +30,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
     ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
 };
+use windows::core::Interface;
 
 use crate::breadcrumbs::{BreadcrumbBuffer, ListProgress};
 use crate::device::{HostDevice, removed_reason};
@@ -285,6 +286,14 @@ impl Queue {
             return Err(GpuError::call("Queue::Signal", &e));
         }
         self.next = ticket;
+        if tracing::enabled!(tracing::Level::TRACE) {
+            let mut slots = [u32::MAX; MAX_LISTS_PER_SUBMIT];
+            for (at, list) in slots.iter_mut().zip(held.iter().flatten()) {
+                *at = list.slot();
+            }
+            let queue = self.host.as_raw();
+            tracing::trace!(?queue, ticket, lists = ?&slots[..n], "submitted");
+        }
         self.track(ticket, &held[..n]);
         for list in held.into_iter().flatten() {
             list.finish(ticket);
@@ -299,6 +308,8 @@ impl Queue {
     /// # Errors
     /// [`GpuError::Call`] when D3D12 refuses.
     pub fn gpu_signal(&mut self, fence: &ID3D12Fence, value: u64) -> Result<()> {
+        let (queue, fence_raw) = (self.host.as_raw(), fence.as_raw());
+        tracing::trace!(?queue, fence = ?fence_raw, value, after = self.next, "GPU signal");
         // SAFETY: queues a signal of a live fence on our live queue.
         unsafe { self.host.Signal(fence, value) }.map_err(|e| GpuError::call("Queue::Signal", &e))
     }
@@ -310,6 +321,8 @@ impl Queue {
     /// # Errors
     /// [`GpuError::Call`] when D3D12 refuses.
     pub fn gpu_wait(&mut self, fence: &ID3D12Fence, value: u64) -> Result<()> {
+        let (queue, fence_raw) = (self.host.as_raw(), fence.as_raw());
+        tracing::trace!(?queue, fence = ?fence_raw, value, after = self.next, "GPU wait");
         // SAFETY: queues a wait on a live fence on our live queue.
         unsafe { self.host.Wait(fence, value) }.map_err(|e| GpuError::call("Queue::Wait", &e))
     }
