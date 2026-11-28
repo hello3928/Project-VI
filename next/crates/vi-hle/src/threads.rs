@@ -28,24 +28,34 @@
 //! (the title's main thread, say), so it must accept a thread it never set
 //! up.
 //!
+//! **Which threads are alive.** Every title thread is registered in the
+//! runtime's [`LiveThreads`] from before it runs until it ends (see
+//! `threads_live`), which is how the runner knows when the title's code
+//! has stopped running and what holds the setup. The title's main thread
+//! ([`crate::Runtime::start_main_thread`]) is one of them; it runs
+//! [`TitleThreads::start`] instead of a title routine.
+//!
 //! **What is unknown.** How the console numbers processors past its
 //! eighth (SMT siblings or not): processor *i* is taken as core
 //! *i* mod [`CONSOLE_PROCESSORS`]. Whether priorities above
 //! `THREAD_PRIORITY_HIGHEST` mean more on the console than on Windows;
 //! they pass through. A thread terminated before it starts leaks its start
-//! record (a few bytes), as the title asked for no clean-up.
+//! record (a few bytes), as the title asked for no clean-up; so does one
+//! that ends in `ExitThread` (its reference to the live list).
 
 use std::ffi::c_void;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, HANDLE};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Threading::{
-    CreateThread, ExitThread, GetActiveProcessorCount, GetExitCodeThread, GetThreadId,
-    GetThreadPriority, GetThreadTimes, LPTHREAD_START_ROUTINE, ResumeThread, SetThreadAffinityMask,
-    SetThreadDescription, SetThreadIdealProcessor, SetThreadPriority, SuspendThread,
-    THREAD_CREATION_FLAGS, TerminateThread,
+    CREATE_SUSPENDED, CreateThread, ExitThread, GetActiveProcessorCount, GetCurrentThreadId,
+    GetExitCodeThread, GetThreadId, GetThreadPriority, GetThreadTimes, LPTHREAD_START_ROUTINE,
+    ResumeThread, SetThreadAffinityMask, SetThreadDescription, SetThreadIdealProcessor,
+    SetThreadPriority, SuspendThread, THREAD_CREATION_FLAGS, TerminateThread, WaitForSingleObject,
 };
 use windows_sys::core::{BOOL, HRESULT, PCWSTR};
 
@@ -53,6 +63,12 @@ use crate::boundary::{FALSE, fail, guard};
 use crate::error::HleError;
 use crate::objects::{KernelObject, Kinds, ObjectKind};
 use crate::runtime::{Runtime, runtime};
+
+#[path = "threads_live.rs"]
+mod live;
+
+use live::SetupRef;
+pub use live::{LiveThreads, MAX_TITLE_THREADS};
 
 /// The console's CPU cores, as titles number them in affinity masks.
 pub const CONSOLE_PROCESSORS: u32 = 8;
@@ -70,6 +86,10 @@ const SUSPEND_FAILED: u32 = u32::MAX;
 const IDEAL_FAILED: u32 = u32::MAX;
 /// `SetThreadIdealProcessor` with this asks for the current one only.
 const MAXIMUM_PROCESSORS: u32 = 64;
+/// How long a thread refused registration is given to end, in ms.
+const REFUSED_THREAD_WAIT_MS: u32 = 5_000;
+/// `STACK_SIZE_PARAM_IS_A_RESERVATION`: the stack size is the reserve.
+const STACK_RESERVATION: THREAD_CREATION_FLAGS = 0x0001_0000;
 /// `E_HANDLE`, `SetThreadDescription`'s failure for a bad handle.
 #[expect(clippy::cast_possible_wrap, reason = "an HRESULT is a bit pattern")]
 const E_HANDLE: HRESULT = 0x8007_0006_u32 as HRESULT;
@@ -95,16 +115,25 @@ pub trait TitleThreads: Send + Sync + std::fmt::Debug {
 
     /// The calling title thread is ending in `ExitThread`.
     fn exit(&self) {}
+
+    /// Runs the title's main thread on the calling new thread: what the
+    /// OS does to start a process, then the executable's entry point.
+    /// Returns its exit code. A setup without a main thread returns 0.
+    fn start(&self) -> u32 {
+        tracing::error!("the title thread setup has no main thread");
+        0
+    }
 }
 
 /// [`TitleThreads`] over mapped images: each title thread attaches to
 /// every image's static TLS ([`vi_image::MappedImage::attach_thread`] with
-/// [`vi_image::TlsAttach::Thread`]) before the title's code runs, and
-/// detaches when the start routine returns.
+/// [`vi_image::TlsAttach::Thread`]) and each DLL's `DllMain` hears
+/// `DLL_THREAD_ATTACH` before the title's code runs; when the start
+/// routine returns they hear `DLL_THREAD_DETACH` and the thread detaches.
 ///
 /// A thread that ends in `ExitThread` skips the detach: its TLS callbacks
-/// do not hear `DLL_THREAD_DETACH` and its blocks stay allocated until the
-/// images are dropped. An image that fails to attach is logged and
+/// and `DllMain`s do not hear `DLL_THREAD_DETACH`, and its blocks stay with
+/// the images until they are dropped. An image that fails to attach is logged and
 /// skipped; the thread faults on its first access to that image's TLS,
 /// which the crash reporter names.
 #[derive(Debug)]
@@ -118,6 +147,34 @@ impl<T: AsRef<[vi_image::MappedImage]>> AttachImages<T> {
     #[must_use]
     pub const fn new(images: T) -> Self {
         Self { images }
+    }
+
+    /// The images.
+    pub fn images(&self) -> &[vi_image::MappedImage] {
+        self.images.as_ref()
+    }
+
+    /// The images, given back.
+    pub fn into_inner(self) -> T {
+        self.images
+    }
+}
+
+/// Tells each DLL in `images` of the calling thread with `reason`, in
+/// order (attach) or newest first (detach).
+///
+/// # Safety
+///
+/// The images are bound and the thread is attached to their TLS.
+unsafe fn notify_dlls(images: &[vi_image::MappedImage], reason: vi_image::DllReason) {
+    let notify = |image: &vi_image::MappedImage| {
+        // SAFETY: the caller's promise.
+        unsafe { image.call_dll_main(reason, 0) };
+    };
+    if reason == vi_image::DllReason::ThreadAttach {
+        images.iter().for_each(notify);
+    } else {
+        images.iter().rev().for_each(notify);
     }
 }
 
@@ -136,7 +193,11 @@ where
                 Err(error) => tracing::error!(image = image.name(), %error, "TLS attach failed"),
             }
         }
+        // SAFETY: as above; the thread is attached now.
+        unsafe { notify_dlls(images, vi_image::DllReason::ThreadAttach) };
         let code = body();
+        // SAFETY: as above.
+        unsafe { notify_dlls(images, vi_image::DllReason::ThreadDetach) };
         // Detach in the reverse order of attach, as the loader does.
         while let Some(guard) = guards.pop() {
             drop(guard);
@@ -201,12 +262,32 @@ impl CoreMap {
     }
 }
 
-/// What a new title thread needs to start: the title's routine and
-/// parameter, and the setup installed when it was created.
+/// What a new title thread runs.
+#[derive(Clone, Copy)]
+enum Body {
+    /// The title's start routine with its parameter.
+    Title {
+        routine: unsafe extern "system" fn(*mut c_void) -> u32,
+        parameter: *mut c_void,
+    },
+    /// The title's main thread ([`TitleThreads::start`]).
+    Main,
+}
+
+/// What a new title thread needs to start: what it runs, the setup
+/// installed when it was created (pinned by its entry in `live`), and the
+/// list it unregisters from as it ends.
 struct ThreadStart {
-    routine: unsafe extern "system" fn(*mut c_void) -> u32,
-    parameter: *mut c_void,
-    setup: Option<Arc<dyn TitleThreads>>,
+    body: Body,
+    setup: Option<SetupRef>,
+    live: Arc<LiveThreads>,
+}
+
+/// How a title thread is made.
+struct Creation {
+    attributes: *const SECURITY_ATTRIBUTES,
+    stack_size: usize,
+    flags: THREAD_CREATION_FLAGS,
 }
 
 /// `CreateThread`.
@@ -257,21 +338,71 @@ pub(crate) struct ThreadRequest {
 pub(crate) unsafe fn spawn(rt: &Runtime, request: &ThreadRequest) -> Result<HANDLE, HleError> {
     let routine = request.routine.ok_or(HleError::InvalidParameter)?;
     let slot = rt.handles().reserve()?;
-    let start = Box::new(ThreadStart {
+    let body = Body::Title {
         routine,
         parameter: request.parameter.cast_mut(),
-        setup: rt.title_threads(),
-    });
-    let context = Box::into_raw(start);
-    // SAFETY: the title's arguments; our trampoline takes `context`.
+    };
+    let creation = Creation {
+        attributes: request.attributes,
+        stack_size: request.stack_size,
+        flags: request.flags,
+    };
+    // SAFETY: the title's arguments.
+    let (raw, id) = unsafe { start_thread(rt, body, &creation) }?;
+    if !request.id.is_null() {
+        // SAFETY: the caller's pointer, writable as for the host's function.
+        unsafe { request.id.write(id) };
+    }
+    // SAFETY: a thread handle the host just made for us.
+    let object = unsafe { KernelObject::adopt(ObjectKind::Thread, raw) };
+    Ok(slot.fill(object).raw() as HANDLE)
+}
+
+/// Starts the title's main thread in `rt`, with `stack_size` bytes of
+/// stack reserved: it runs [`TitleThreads::start`] of the installed setup.
+/// Returns a handle that waits for it.
+pub(crate) fn spawn_main(rt: &Runtime, stack_size: usize) -> Result<OwnedHandle, HleError> {
+    let creation = Creation {
+        attributes: std::ptr::null(),
+        stack_size,
+        flags: STACK_RESERVATION,
+    };
+    // SAFETY: no title arguments; the body is the installed setup's.
+    let (raw, _) = unsafe { start_thread(rt, Body::Main, &creation) }?;
+    // SAFETY: a thread handle the host just made for us, owned by nobody else.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+/// Makes a title thread running `body`, registered in `rt`'s live list
+/// before it runs; returns its host handle (the caller's) and its id. It
+/// stays suspended if `creation` asks for it.
+///
+/// # Safety
+///
+/// `creation.attributes` is null or valid, and a title `body` is title
+/// code that takes its parameter.
+unsafe fn start_thread(
+    rt: &Runtime,
+    body: Body,
+    creation: &Creation,
+) -> Result<(HANDLE, u32), HleError> {
+    let setup = rt.title_threads();
+    let context = Box::into_raw(Box::new(ThreadStart {
+        body,
+        setup: None,
+        live: Arc::clone(rt.live_threads()),
+    }));
+    let mut id = 0;
+    // SAFETY: the caller's attributes; our trampoline takes `context`. The
+    // thread starts suspended, so `context` is ours until it is resumed.
     let raw = unsafe {
         CreateThread(
-            request.attributes,
-            request.stack_size,
+            creation.attributes,
+            creation.stack_size,
             Some(title_thread_main),
             context.cast_const().cast(),
-            request.flags,
-            request.id,
+            creation.flags | CREATE_SUSPENDED,
+            &raw mut id,
         )
     };
     if raw.is_null() {
@@ -280,30 +411,82 @@ pub(crate) unsafe fn spawn(rt: &Runtime, request: &ThreadRequest) -> Result<HAND
         drop(unsafe { Box::from_raw(context) });
         return Err(error);
     }
-    // SAFETY: a thread handle the host just made for us.
-    let object = unsafe { KernelObject::adopt(ObjectKind::Thread, raw) };
-    Ok(slot.fill(object).raw() as HANDLE)
+    match rt.live_threads().register(id, raw, setup) {
+        Ok(pinned) => {
+            // SAFETY: the thread has not run, so nothing reads `context` yet;
+            // resuming it orders this write before its first read.
+            unsafe { (*context).setup = pinned };
+            if creation.flags & CREATE_SUSPENDED == 0 {
+                // SAFETY: the thread handle just made.
+                unsafe { ResumeThread(raw) };
+            }
+            Ok((raw, id))
+        }
+        Err(error) => {
+            // SAFETY: as above; the thread never ran.
+            unsafe { discard(raw, context) };
+            Err(error)
+        }
+    }
+}
+
+/// Ends a suspended thread that never ran and frees its start record.
+///
+/// # Safety
+///
+/// `raw` is the handle of a thread made suspended with `context`, never
+/// resumed.
+unsafe fn discard(raw: HANDLE, context: *mut ThreadStart) {
+    // SAFETY: the caller's promise: the thread is ours and never ran.
+    let terminated = unsafe { TerminateThread(raw, 0) } != 0;
+    // SAFETY: the thread's handle.
+    let ended =
+        terminated && unsafe { WaitForSingleObject(raw, REFUSED_THREAD_WAIT_MS) } == WAIT_OBJECT_0;
+    if ended {
+        // SAFETY: the thread ended without running, so it never took `context`.
+        drop(unsafe { Box::from_raw(context) });
+    }
+    // SAFETY: the handle CreateThread gave us.
+    unsafe { CloseHandle(raw) };
 }
 
 /// Where every title thread starts.
 ///
 /// # Safety
 ///
-/// `context` is a `ThreadStart` from [`spawn`], given to this thread only.
+/// `context` is a `ThreadStart` from [`start_thread`], given to this
+/// thread only.
 unsafe extern "system" fn title_thread_main(context: *mut c_void) -> u32 {
-    // SAFETY: `spawn` made this box and handed it to this thread alone.
+    // SAFETY: `start_thread` made this box and handed it to this thread alone.
     let start = unsafe { Box::from_raw(context.cast::<ThreadStart>()) };
-    let ThreadStart {
-        routine,
-        parameter,
-        setup,
-    } = *start;
-    // SAFETY: the title's routine with its parameter, as CreateThread runs it.
-    let mut body = || unsafe { routine(parameter) };
-    match setup {
-        Some(setup) => run_setup(setup.as_ref(), &mut body),
-        None => body(),
-    }
+    let ThreadStart { body, setup, live } = *start;
+    // SAFETY: this thread's entry pins the setup until it unregisters below.
+    let setup = setup.map(|setup| unsafe { setup.get() });
+    let code = match (body, setup) {
+        (Body::Title { routine, parameter }, Some(setup)) => {
+            // SAFETY: the title's routine with its parameter, as CreateThread runs it.
+            run_setup(setup, &mut || unsafe { routine(parameter) })
+        }
+        // SAFETY: as above.
+        (Body::Title { routine, parameter }, None) => unsafe { routine(parameter) },
+        (Body::Main, Some(setup)) => run_main(setup),
+        (Body::Main, None) => {
+            tracing::error!("the title's main thread started without a setup");
+            0
+        }
+    };
+    // SAFETY: no arguments.
+    live.unregister(unsafe { GetCurrentThreadId() });
+    code
+}
+
+/// Runs the title's main thread through `setup`; a panic is logged and
+/// ends the thread with exit code 0.
+fn run_main(setup: &dyn TitleThreads) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| setup.start())).unwrap_or_else(|_| {
+        tracing::error!("the title's main thread setup panicked");
+        0
+    })
 }
 
 /// Runs the title's `body` through `setup`; a panic in `setup` is logged
@@ -322,11 +505,21 @@ pub(crate) fn run_setup(setup: &dyn TitleThreads, body: &mut dyn FnMut() -> u32)
 ///
 /// As the host's: the calling thread ends without unwinding.
 pub(crate) unsafe extern "system" fn exit_thread(code: u32) -> ! {
-    if let Some(setup) = runtime().title_threads()
+    end_calling_thread(runtime(), code)
+}
+
+/// Ends the calling title thread with `code`: the setup's
+/// [`TitleThreads::exit`], the thread leaves `rt`'s live list, then the
+/// host's `ExitThread`. Nothing of the thread's frames runs again.
+pub(crate) fn end_calling_thread(rt: &Runtime, code: u32) -> ! {
+    if let Some(setup) = rt.title_threads()
         && catch_unwind(AssertUnwindSafe(|| setup.exit())).is_err()
     {
         tracing::error!("a title thread exit hook panicked");
     }
+    // SAFETY: no arguments.
+    rt.live_threads()
+        .unregister(unsafe { GetCurrentThreadId() });
     // SAFETY: ends the calling thread, as the title asked.
     unsafe { ExitThread(code) }
 }

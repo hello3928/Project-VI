@@ -173,6 +173,8 @@ pub enum Family {
     Files,
     /// [`crate::memory`].
     Memory,
+    /// [`crate::process`].
+    Process,
 }
 
 /// The address of one of our functions.
