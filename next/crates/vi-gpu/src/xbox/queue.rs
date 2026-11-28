@@ -39,6 +39,7 @@ use crate::submit::{MAX_LISTS_PER_SUBMIT, Queue, Recording};
 use crate::xbox::device::{DeviceRef, answer_device};
 use crate::xbox::fence;
 use crate::xbox::list;
+use crate::xbox::list_commands::Signals;
 use crate::xbox::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table,
     This, guard,
@@ -228,16 +229,20 @@ extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token:
     execute(this, count, lists);
 }
 
-/// Submits the recordings of `lists`, [`MAX_LISTS_PER_SUBMIT`] at a time.
+/// Submits the recordings of `lists`, [`MAX_LISTS_PER_SUBMIT`] at a time,
+/// each chunk followed by the fence signals its lists' bottom-of-pipe
+/// writes ask for.
 fn submit(queue: &QueueBody, lists: &[This]) {
     let mut host = queue.host();
     for chunk in lists.chunks(MAX_LISTS_PER_SUBMIT) {
         let mut taken: [Option<Recording>; MAX_LISTS_PER_SUBMIT] =
             [const { None }; MAX_LISTS_PER_SUBMIT];
+        let mut signals: [Signals; MAX_LISTS_PER_SUBMIT] = Default::default();
         let mut n = 0;
         for &title_list in chunk {
-            if let Some(recording) = list::take_for_submission(title_list) {
+            if let Some((recording, asked)) = list::take_for_submission(title_list) {
                 taken[n] = Some(recording);
+                signals[n] = asked;
                 n += 1;
             }
         }
@@ -246,6 +251,12 @@ fn submit(queue: &QueueBody, lists: &[This]) {
         }
         if let Err(error) = host.submit_all(taken.into_iter().flatten()) {
             tracing::warn!(%error, lists = n, "a submission failed; its lists were dropped");
+        }
+        for (mirror, value) in signals.iter().flatten().flatten() {
+            if let Err(error) = host.gpu_signal(mirror.fence(), *value) {
+                tracing::warn!(%error, value, "a list's fence write failed");
+            }
+            queue.device.gpu().fences().wake_at(mirror.fence(), *value);
         }
     }
     drop(host);
@@ -262,7 +273,10 @@ extern "system" fn signal(this: This, title_fence: This, value: u64) -> Hresult 
         // SAFETY: the title passes one of our live fences.
         let host_fence = unsafe { fence::host_fence(title_fence) };
         match queue(this).host().gpu_signal(host_fence, value) {
-            Ok(()) => S_OK,
+            Ok(()) => {
+                queue(this).device.gpu().fences().wake_at(host_fence, value);
+                S_OK
+            }
             Err(error) => {
                 tracing::warn!(%error, value, "queue signal failed");
                 E_INVALIDARG

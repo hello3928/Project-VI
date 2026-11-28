@@ -130,6 +130,21 @@ fn a_fence_keeps_its_device_and_both_are_destroyed_by_their_last_release() {
         mirrored.addr() as u64,
         "the mirror's address"
     );
+    // The host fence moves without the title calling a method: the
+    // mirror follows.
+    // SAFETY: the live fence the test holds.
+    let host = unsafe { crate::xbox::fence::host_fence(fence) };
+    // SAFETY: sets a live host fence from the CPU.
+    unsafe { host.Signal(12) }.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    // SAFETY: as above.
+    while unsafe { mirrored.read_volatile() } != 12 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    // SAFETY: as above.
+    assert_eq!(unsafe { mirrored.read_volatile() }, 12, "mirrored");
+    // SAFETY: the live device the test holds.
+    assert!(unsafe { gpu_of(device) }.fences().mirrored() >= 1);
     let mut parent = core::ptr::null_mut();
     assert_eq!(
         get_device(fence, &ID3D12Device11::IID, &raw mut parent),

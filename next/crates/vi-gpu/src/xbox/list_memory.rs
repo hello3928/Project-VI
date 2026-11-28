@@ -12,7 +12,10 @@
 //! true. `Barrier(group count, groups)` (0x490) takes enhanced barrier
 //! groups of 16 bytes `(type, count, barriers)`.
 //!
-//! **What we do.** A write into a title buffer that lives in title memory
+//! **What we do.** A 64-bit write to a fence's value (the address
+//! `GetGpuAddress` hands out) is that fence's signal, which the list's
+//! queue makes after the list (`crate::xbox::queue`). A write into a
+//! title buffer that lives in title memory
 //! (a section home) is a host `WriteBufferImmediate` at the bottom of the
 //! pipe, one per 32-bit word, so CPU and GPU see it where the console
 //! would. Anything else (memory no buffer resource holds, or a buffer
@@ -69,9 +72,39 @@ fn write(this: This, address: u64, value: u64, bytes: usize) {
         return;
     }
     let (words, count) = words(value, bytes);
-    if this.is_null() || !write_on_gpu(this, address, &words[..count]) {
+    if this.is_null() {
+        write_now(address, &words[..count]);
+        return;
+    }
+    if bytes == 8 && signal_fence(this, address, value) {
+        return;
+    }
+    if !write_on_gpu(this, address, &words[..count]) {
         write_now(address, &words[..count]);
     }
+}
+
+/// When title address `address` is a fence's value (`GetGpuAddress`),
+/// asks for the fence to reach `value` after the list at `this`, or, past
+/// the list's ceiling, sets it from the CPU now; false when no fence's
+/// value is there.
+fn signal_fence(this: This, address: u64, value: u64) -> bool {
+    // SAFETY: called from list methods with the live list the title
+    // passes.
+    let gpu = unsafe { crate::xbox::list::body(this) }.device().gpu();
+    let Some(mirror) = gpu.fences().mirror_at(address) else {
+        return false;
+    };
+    let fence = mirror.fence().clone();
+    let asked = with_recording(this, |_, draw| draw.signal_after(mirror, value));
+    if asked != Some(true) {
+        // SAFETY: sets a live host fence from the CPU.
+        if let Err(error) = unsafe { fence.Signal(value) } {
+            tracing::debug!(%error, value, "a fence write could not set the fence");
+        }
+        gpu.fences().wake_at(&fence, value);
+    }
+    true
 }
 
 /// Records `words` written at the bottom of the pipe at title address
@@ -202,6 +235,48 @@ mod tests {
             ([0x5566_7788, 0x1122_3344], 2)
         );
         assert_eq!(words(0xAABB_CCDD, 4).1, 1);
+    }
+
+    #[test]
+    fn a_fence_s_value_address_names_its_mirror_and_lists_keep_its_signals() {
+        use crate::xbox::device::gpu_of;
+        use crate::xbox::list_commands::{DrawState, MAX_LIST_SIGNALS};
+        use crate::xbox::testing::{device, iid, method, release, serial};
+        use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+        type CreateFence = extern "system" fn(
+            This,
+            u64,
+            u32,
+            *const windows::core::GUID,
+            *mut This,
+        ) -> crate::xbox::object::Hresult;
+        type Address = extern "system" fn(This) -> u64;
+        let _serial = serial();
+        let Some(device) = device() else {
+            return;
+        };
+        let mut fence = core::ptr::null_mut();
+        method::<CreateFence>(device, 0x120)(device, 0, 0, &iid::<ID3D12Fence>(), &raw mut fence);
+        let address = method::<Address>(fence, 0x60)(fence);
+        // SAFETY: the live device the test holds.
+        let fences = unsafe { gpu_of(device) }.fences();
+        let mirror = fences.mirror_at(address).expect("the fence's mirror");
+        assert!(fences.mirror_at(address + 8).is_none());
+        let mut draw = DrawState::new();
+        for value in 0..MAX_LIST_SIGNALS as u64 {
+            assert!(draw.signal_after(std::sync::Arc::clone(&mirror), value));
+        }
+        assert!(
+            !draw.signal_after(std::sync::Arc::clone(&mirror), 99),
+            "full"
+        );
+        let taken = draw.take_signals();
+        assert_eq!(taken.iter().flatten().count(), MAX_LIST_SIGNALS);
+        assert!(draw.take_signals().iter().all(Option::is_none));
+        drop((taken, mirror));
+        release(fence, 1);
+        assert!(fences.mirror_at(address).is_none(), "gone with the fence");
+        release(device, 1);
     }
 
     #[test]

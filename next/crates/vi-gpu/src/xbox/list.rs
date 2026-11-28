@@ -39,7 +39,7 @@ use windows::core::{GUID, Interface};
 
 use crate::submit::Recording;
 use crate::xbox::device::{DeviceRef, answer_device};
-use crate::xbox::list_commands::{self, DrawState};
+use crate::xbox::list_commands::{self, DrawState, Signals};
 use crate::xbox::object::{
     self, E_INVALIDARG, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table, This, guard,
 };
@@ -161,9 +161,10 @@ pub(crate) fn with_recording<R>(
     Some(record(recording, &mut state.draw))
 }
 
-/// The recording of the closed list at `this`, for its submission: `None`
-/// when nothing was recorded, or the list is open.
-pub(crate) fn take_for_submission(this: This) -> Option<Recording> {
+/// The recording of the closed list at `this`, for its submission, and
+/// the fence signals its queue makes after it: `None` when nothing was
+/// recorded, or the list is open.
+pub(crate) fn take_for_submission(this: This) -> Option<(Recording, Signals)> {
     if this.is_null() {
         return None;
     }
@@ -184,7 +185,7 @@ pub(crate) fn take_for_submission(this: This) -> Option<Recording> {
             "a list used more resources than are copied in"
         );
     }
-    Some(recording)
+    Some((recording, state.draw.take_signals()))
 }
 
 /// `ID3D12Device::CreateCommandAllocator`.

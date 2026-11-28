@@ -19,6 +19,7 @@
 //! fence gets there, at most [`BLOCK_LIMIT_MS`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FENCE_FLAGS, ID3D12DeviceChild, ID3D12Fence, ID3D12Fence1, ID3D12Object, ID3D12Pageable,
@@ -27,6 +28,7 @@ use windows::core::{GUID, Interface};
 
 use crate::os::Event;
 use crate::xbox::device::{DeviceRef, answer_device};
+use crate::xbox::fence_watch::Mirror;
 use crate::xbox::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table,
     This, guard,
@@ -55,7 +57,17 @@ pub(crate) struct FenceBody {
     value: AtomicU64,
     flags: u32,
     host: ID3D12Fence,
+    /// What keeps `value` up to date, once the fence is boxed.
+    mirror: OnceLock<Arc<Mirror>>,
     device: DeviceRef,
+}
+
+impl Drop for FenceBody {
+    fn drop(&mut self) {
+        if let Some(mirror) = self.mirror.get() {
+            self.device.gpu().fences().unmirror(mirror);
+        }
+    }
 }
 
 const _: () = assert!(core::mem::offset_of!(Object<FenceBody>, body) == 0x10);
@@ -99,12 +111,28 @@ pub(crate) extern "system" fn create(
             value: AtomicU64::new(initial),
             flags,
             host,
+            mirror: OnceLock::new(),
             device,
         };
+        let made = Object::hand_out(&FUNCTIONS, body);
+        start_mirror(fence(made));
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(Object::hand_out(&FUNCTIONS, body)) };
+        unsafe { out.write(made) };
         S_OK
     })
+}
+
+/// Starts keeping `fence`'s value at 0x10 up to date, which the title
+/// reads itself.
+fn start_mirror(fence: &FenceBody) {
+    // SAFETY: the value is in the boxed object, which stays where it is
+    // until the body's drop ends the mirror.
+    let mirror = Arc::new(unsafe { Mirror::new(fence.host.clone(), &fence.value) });
+    if fence.device.gpu().fences().mirror(&mirror) {
+        let _ = fence.mirror.set(mirror);
+    } else {
+        tracing::warn!("too many fences to mirror; this one moves when its methods are called");
+    }
 }
 
 /// The host fence of the title fence at `this`, for queues.

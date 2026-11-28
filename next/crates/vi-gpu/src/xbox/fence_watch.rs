@@ -10,6 +10,19 @@
 //! `SetEvent` ([`crate::xbox::hle::set_event`]). A removed device reads
 //! every fence as `u64::MAX`, so its waiters are all set.
 //!
+//! **Mirrors.** The title reads a fence's value at 0x10 of the object
+//! itself (the console's inlined `GetCompletedValue`, and the address
+//! `GetGpuAddress` hands out), which the console's GPU writes. So every
+//! fence's value is a [`Mirror`] the thread keeps up to date: on every
+//! pass it reads each mirrored host fence and stores the value. A queue's
+//! signal asks the host fence to wake the thread when it gets there
+//! ([`FenceWatch::wake_at`]), so the mirror moves when the GPU does, not a
+//! poll later. At most [`MAX_MIRRORS`] fences are mirrored; past that a
+//! fence's mirror moves only when the title calls its methods (logged).
+//! A mirror's fence is read with no lock held; its value is stored under
+//! the mirror's own lock, which the fence takes to end the mirror before
+//! its memory goes.
+//!
 //! The table holds [`MAX_FENCE_WAITS`] waiters; past that a request is
 //! refused (the title sees `E_OUTOFMEMORY`). No lock is held across a
 //! D3D12 call or a `SetEvent`: the thread takes up to [`SCAN_BATCH`]
@@ -17,7 +30,7 @@
 //! no one else fills them), reads their fences with the lock released,
 //! and puts back under the lock the ones that have not got there.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
@@ -35,6 +48,60 @@ pub(crate) const WATCH_POLL_MS: u32 = 20;
 
 /// The most waiters one look takes out of the table.
 pub(crate) const SCAN_BATCH: usize = 64;
+
+/// The most fences mirrored at once.
+pub(crate) const MAX_MIRRORS: usize = 256;
+
+/// A fence's value in its title object, kept up to date from its host
+/// fence.
+#[derive(Debug)]
+pub(crate) struct Mirror {
+    fence: ID3D12Fence,
+    /// The value's address in the title object, while the object lives;
+    /// `None` once it is gone.
+    at: Mutex<Option<usize>>,
+}
+
+impl Mirror {
+    /// The mirror of `fence` into `value`.
+    ///
+    /// # Safety
+    /// `value` stays where it is until [`Mirror::end`] has been called.
+    pub(crate) unsafe fn new(fence: ID3D12Fence, value: &AtomicU64) -> Self {
+        Self {
+            fence,
+            at: Mutex::new(Some(core::ptr::from_ref(value).expose_provenance())),
+        }
+    }
+
+    /// The host fence.
+    pub(crate) fn fence(&self) -> &ID3D12Fence {
+        &self.fence
+    }
+
+    /// The value's address, while the object lives.
+    fn address(&self) -> Option<usize> {
+        *self.at.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stops writing the value: its memory is about to go.
+    pub(crate) fn end(&self) {
+        *self.at.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Reads the host fence and stores its value, if the object lives.
+    fn update(&self) {
+        // SAFETY: reads a live fence the mirror holds.
+        let value = unsafe { self.fence.GetCompletedValue() };
+        let at = self.at.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = *at {
+            let to: *const AtomicU64 = core::ptr::with_exposed_provenance(at);
+            // SAFETY: the value lives while the mirror is not ended, and
+            // ending takes this lock, which is held.
+            unsafe { &*to }.fetch_max(value, Ordering::AcqRel);
+        }
+    }
+}
 
 /// One title event waiting for a fence value.
 #[derive(Debug)]
@@ -59,6 +126,7 @@ enum Slot {
 #[derive(Debug)]
 struct Shared {
     slots: Mutex<Vec<Slot>>,
+    mirrors: Mutex<Vec<Arc<Mirror>>>,
     wake: Event,
     shutdown: AtomicBool,
 }
@@ -81,6 +149,7 @@ impl FenceWatch {
         slots.resize_with(MAX_FENCE_WAITS, || Slot::Empty);
         let shared = Arc::new(Shared {
             slots: Mutex::new(slots),
+            mirrors: Mutex::new(Vec::with_capacity(MAX_MIRRORS)),
             wake: Event::new()?,
             shutdown: AtomicBool::new(false),
         });
@@ -128,6 +197,72 @@ impl FenceWatch {
         // SAFETY: asks a live fence to set our live event at `value`.
         unsafe { fence.SetEventOnCompletion(value, self.shared.wake.handle()) }
             .map_err(|e| GpuError::call("SetEventOnCompletion", &e))
+    }
+
+    /// Keeps `mirror` up to date from now on; false when
+    /// [`MAX_MIRRORS`] are kept already.
+    pub(crate) fn mirror(&self, mirror: &Arc<Mirror>) -> bool {
+        let mut mirrors = self
+            .shared
+            .mirrors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if mirrors.len() >= MAX_MIRRORS {
+            return false;
+        }
+        mirrors.push(Arc::clone(mirror));
+        true
+    }
+
+    /// The mirror whose value is at title address `address`, if a fence's
+    /// is.
+    pub(crate) fn mirror_at(&self, address: u64) -> Option<Arc<Mirror>> {
+        let address = usize::try_from(address).ok()?;
+        let mirrors = self
+            .shared
+            .mirrors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        mirrors
+            .iter()
+            .find(|m| m.address() == Some(address))
+            .map(Arc::clone)
+    }
+
+    /// Stops keeping `mirror` up to date (and ends it).
+    pub(crate) fn unmirror(&self, mirror: &Arc<Mirror>) {
+        mirror.end();
+        let gone = {
+            let mut mirrors = self
+                .shared
+                .mirrors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let at = mirrors.iter().position(|m| Arc::ptr_eq(m, mirror));
+            at.map(|at| mirrors.swap_remove(at))
+        };
+        // The table's reference goes after the lock: it may be the last.
+        drop(gone);
+    }
+
+    /// Wakes the thread when `fence` reaches `value`, so the mirrors move
+    /// then.
+    pub(crate) fn wake_at(&self, fence: &ID3D12Fence, value: u64) {
+        // SAFETY: asks a live fence to set our live event at `value`.
+        if let Err(error) = unsafe { fence.SetEventOnCompletion(value, self.shared.wake.handle()) }
+        {
+            tracing::debug!(%error, value, "a fence cannot wake the mirror thread");
+        }
+    }
+
+    /// How many fences are mirrored.
+    #[cfg(test)]
+    pub(crate) fn mirrored(&self) -> usize {
+        self.shared
+            .mirrors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// How many title events wait now (those the thread is looking at
@@ -183,9 +318,28 @@ fn watch_loop(shared: &Shared) {
         let (next, wrapped) = take_batch(shared, cursor, &mut batch);
         cursor = next;
         settle(shared, &mut batch);
+        update_mirrors(shared);
         if wrapped && let Err(error) = shared.wake.wait(WATCH_POLL_MS) {
             tracing::warn!(%error, "fence event wait failed");
         }
+    }
+}
+
+/// Updates every mirror: their references are taken under the lock (no
+/// D3D12 call), their fences read after it.
+fn update_mirrors(shared: &Shared) {
+    let mut taken: [Option<Arc<Mirror>>; MAX_MIRRORS] = [const { None }; MAX_MIRRORS];
+    {
+        let mirrors = shared
+            .mirrors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (to, mirror) in taken.iter_mut().zip(mirrors.iter()) {
+            *to = Some(Arc::clone(mirror));
+        }
+    }
+    for mirror in taken.iter().flatten() {
+        mirror.update();
     }
 }
 
