@@ -27,6 +27,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 
 use crate::error::{GpuError, Result};
+use crate::submit::Stamp;
 use crate::texture::HostTexture;
 use crate::xbox::formats;
 use crate::xbox::gpu::Gpu;
@@ -137,8 +138,10 @@ impl TextureStates {
         }
     }
 
-    /// Moves `texture` to `state` on `list`, uploading it first if its
-    /// title memory changed.
+    /// Moves `texture` to `state` on `list`, the list of the recording
+    /// `stamp` names, uploading it first if its title memory changed. The
+    /// texture is noted as used by the recording's list: once released,
+    /// it is kept for that list (`crate::submit::reclaim`).
     ///
     /// # Errors
     /// [`GpuError::Full`] past [`MAX_LIST_TEXTURES`]; what an upload fails
@@ -147,15 +150,16 @@ impl TextureStates {
         &mut self,
         gpu: &Gpu,
         list: &ID3D12GraphicsCommandList,
-        epoch: u64,
+        stamp: Stamp,
         texture: &Arc<HostTexture>,
         state: D3D12_RESOURCE_STATES,
     ) -> Result<()> {
+        texture.note_use(stamp.lists);
         let at = self.entry(texture)?;
         if texture.check(gpu.frame(), gpu.hash_budget()) {
             self.move_to(list, at, D3D12_RESOURCE_STATE_COPY_DEST);
             if let Some(staging) = texture.upload(gpu.device(), list)? {
-                gpu.keep(epoch, staging);
+                gpu.keep(stamp, staging);
             }
         }
         self.move_to(list, at, state);

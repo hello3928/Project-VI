@@ -24,7 +24,8 @@
 //!   a graphics pipeline's fixed-function state; `pipeline_build`: the
 //!   thread that makes host pipelines with the installed translator
 //!   ([`install_translator`]).
-//! - `gpu`: what the device's children share on the host;
+//! - `gpu`: what the device's children share on the host; `counters`:
+//!   the ten-second line of what its pools hold;
 //!   `fixed_samplers`: the samplers programs' code fixes.
 //! - `hle`: the console APIs of `vi-hle` the objects call.
 //! - [`exports`]: the export table the resolver chain consults.
@@ -38,6 +39,7 @@ use std::sync::{Mutex, OnceLock};
 use vi_core::RateLimited;
 
 pub(crate) mod bind;
+pub(crate) mod counters;
 pub(crate) mod descriptor_heap;
 pub(crate) mod device;
 pub(crate) mod dxgi;

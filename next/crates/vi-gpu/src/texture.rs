@@ -36,6 +36,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DE
 
 use crate::error::{GpuError, Result};
 use crate::shader::shader_hash;
+use crate::submit::reclaim::Lists;
 
 /// The most subresources an upload covers.
 pub const MAX_SUBRESOURCES: usize = 256;
@@ -61,6 +62,9 @@ pub struct HostTexture {
     checked: AtomicU64,
     /// An upload was refused for its layout, logged.
     refused: AtomicBool,
+    /// The pool lists whose recordings used it, as bits
+    /// (`crate::submit::Lists`): a released texture waits for them.
+    users: AtomicU64,
 }
 
 // SAFETY: a free-threaded COM object, plain data and atomics.
@@ -115,7 +119,19 @@ impl HostTexture {
             hash: AtomicU64::new(0),
             checked: AtomicU64::new(0),
             refused: AtomicBool::new(false),
+            users: AtomicU64::new(0),
         })
+    }
+
+    /// A recording on one of `lists` uses it (`crate::submit::reclaim`).
+    pub fn note_use(&self, lists: Lists) {
+        self.users.fetch_or(lists.bits(), Ordering::AcqRel);
+    }
+
+    /// The lists whose recordings have used it.
+    #[must_use]
+    pub fn users(&self) -> Lists {
+        Lists::from_bits(self.users.load(Ordering::Acquire))
     }
 
     /// The host texture.

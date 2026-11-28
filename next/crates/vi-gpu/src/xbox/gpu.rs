@@ -8,6 +8,15 @@
 //!
 //! Locks are taken one at a time, never nested, and never held across a
 //! D3D12 call; the pool takes none.
+//!
+//! **Reclamation.** What lists read and the device keeps for the GPU
+//! (descriptor slots, released resources' host objects, the page table's
+//! views, removed slot tables, staging buffers) is stamped with an epoch
+//! and the lists that may read it, and let go of with each submission
+//! ([`Gpu::retire`]) once the pool's holders free the stamp
+//! (`crate::submit::reclaim`): a recording the title keeps open holds
+//! back only what it references. The user-data ring follows the same
+//! rule by the epochs the pool holds (`crate::binding::ring`).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,8 +36,9 @@ use crate::descriptor::{
 use crate::device::{Caps, HostDevice};
 use crate::error::Result;
 use crate::section::{SectionBuffer, SectionCounts, SectionHeaps};
-use crate::submit::{CommandPool, MAX_COMMAND_LISTS, PoolCounts, Recording};
+use crate::submit::{CommandPool, Holders, Lists, MAX_COMMAND_LISTS, PoolCounts, Recording, Stamp};
 use crate::texture::HostTexture;
+use crate::xbox::counters::CounterLine;
 use crate::xbox::fence_watch::FenceWatch;
 use crate::xbox::fixed_samplers::{FixedSamplers, MAX_DISTINCT_FIXED_SAMPLERS};
 use crate::xbox::frame::FrameClock;
@@ -77,6 +87,17 @@ pub struct GpuDiagnostics {
     pub views: SlotCounts,
     /// The sampler descriptor cache.
     pub samplers: SlotCounts,
+    /// The view cache's fixed slots handed out (the page table's views).
+    pub fixed_views: u32,
+    /// Removed title heaps' slot tables kept for the GPU.
+    pub dying_tables: usize,
+    /// Mappings of title memory viewed by the page table, and forgotten
+    /// ones whose views are kept for the GPU.
+    pub page_views: (usize, usize),
+    /// Staging buffers kept for the GPU.
+    pub staging: usize,
+    /// User-data ring blocks held by recordings, and the ring's blocks.
+    pub ring_blocks: (usize, usize),
 }
 
 /// Draws and dispatches recorded since the last frame line, and the line.
@@ -143,10 +164,12 @@ pub(crate) struct Gpu {
     presents: AtomicU64,
     /// Draws and dispatches recorded, for the frame line.
     recorded: Recorded,
+    /// What the pools hold, every ten seconds.
+    counters: CounterLine,
     /// Title texture bytes still to hash this frame.
     hash_budget: AtomicU64,
-    /// Host objects lists in flight use, with the epoch of the last.
-    kept: Mutex<VecDeque<(u64, ID3D12Resource)>>,
+    /// Staging buffers recordings use, with their stamps.
+    kept: Mutex<VecDeque<(Stamp, ID3D12Resource)>>,
     shaders: Mutex<Shaders>,
     builder: Builder,
     /// A list's commands were dropped: the pool was full.
@@ -234,6 +257,7 @@ impl Gpu {
             notes: BindNotes::default(),
             presents: AtomicU64::new(0),
             recorded: Recorded::default(),
+            counters: CounterLine::new(host.device()),
             hash_budget: AtomicU64::new(HASH_BUDGET),
             kept: Mutex::new(VecDeque::with_capacity(MAX_KEPT)),
             shaders: Mutex::new(Shaders::default()),
@@ -341,14 +365,14 @@ impl Gpu {
         self.recorded.counts[usize::from(compute)].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Keeps `object` until the pool's retired epoch reaches `epoch`: a
-    /// list of that epoch reads it. Past [`MAX_KEPT`] the oldest is let go
+    /// Keeps `object` for the recording of `stamp`, which reads it, until
+    /// the rule frees the stamp. Past [`MAX_KEPT`] the oldest is let go
     /// early (logged).
-    pub(crate) fn keep(&self, epoch: u64, object: ID3D12Resource) {
+    pub(crate) fn keep(&self, stamp: Stamp, object: ID3D12Resource) {
         let early = {
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
             let early = (kept.len() >= MAX_KEPT).then(|| kept.pop_front()).flatten();
-            kept.push_back((epoch, object));
+            kept.push_back((stamp, object));
             early
         };
         if early.is_some() {
@@ -357,19 +381,39 @@ impl Gpu {
         drop(early);
     }
 
-    /// Lets go of what lists up to `retired` used, after the lock.
-    fn release_kept(&self, retired: u64) {
+    /// Lets go of the staging buffers `holders` frees, after the lock:
+    /// [`BURY_BATCH`] at most, of as many looked at; those still read go
+    /// to the back.
+    fn release_kept(&self, holders: &Holders) {
         let mut done: [Option<ID3D12Resource>; BURY_BATCH] = [const { None }; BURY_BATCH];
         {
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-            for slot in &mut done {
-                if kept.front().is_none_or(|(e, _)| *e > retired) {
+            let mut n = 0;
+            let looks = kept.len().min(MAX_KEPT);
+            for _ in 0..looks {
+                if n == done.len() {
                     break;
                 }
-                *slot = kept.pop_front().map(|(_, object)| object);
+                let Some((stamp, object)) = kept.pop_front() else {
+                    break;
+                };
+                if holders.frees(stamp) {
+                    done[n] = Some(object);
+                    n += 1;
+                } else {
+                    kept.push_back((stamp, object));
+                }
             }
         }
         drop(done);
+    }
+
+    /// Staging buffers kept for the GPU.
+    fn kept_count(&self) -> usize {
+        self.kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// The host write of `len` bytes at title address `at` (a file read)
@@ -447,33 +491,47 @@ impl Gpu {
         cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The title released the resource `key` while lists up to `epoch`
-    /// may read it: its host home is kept for them, and the host views of
-    /// it are named by nothing from now on.
+    /// The title released the resource `key` when the pool's epoch was
+    /// `epoch`: the host views of it are named by nothing from now on,
+    /// and its host home is kept for the lists that may read it (those
+    /// that used it, directly or through its views, and those in flight).
     pub(crate) fn forget_resource(&self, key: ResourceKey, epoch: u64) {
-        let home = self.resources().remove(key, epoch);
-        self.cache(CacheKind::Views).release_resource(key.id);
-        if let Some(Home::Buffer(BufferHome::Section { buffer, .. })) = &home {
+        let removed = self.resources().remove(key);
+        let viewers = self.cache(CacheKind::Views).release_resource(key.id);
+        let Some((home, users)) = removed else {
+            return;
+        };
+        if let Home::Buffer(BufferHome::Section { buffer, .. }) = &home {
             self.release_section(buffer, epoch);
         }
-        // The graveyard holds its own reference; this one goes unlocked.
-        drop(home);
+        let lists = users | viewers | self.pool().in_flight();
+        self.resources().entomb(Stamp::new(epoch, lists), home);
     }
 
     /// One title buffer less uses `buffer`'s mapping; the last one unmaps
-    /// its pages (its views kept until the GPU passes `epoch`).
+    /// its pages (its views kept for the lists in flight then, until they
+    /// pass `epoch`).
     pub(crate) fn release_section(&self, buffer: &Arc<SectionBuffer>, epoch: u64) {
         if let Some(forgotten) = self.sections.release(buffer) {
-            self.pages.forgotten(&forgotten, epoch);
+            self.pages.forgotten(&forgotten, epoch, self.pool());
         }
     }
 
+    /// The host home of live buffer `key` for the recording of `lists` to
+    /// use directly (a copy, a vertex buffer, a write): once the buffer is
+    /// released, the home is kept for them.
+    pub(crate) fn use_buffer(&self, key: ResourceKey, lists: Lists) -> Option<BufferHome> {
+        self.resources().use_buffer(key, lists)
+    }
+
     /// Lets go of host objects and descriptor slots no list reads any
-    /// more; called with each submission.
+    /// more, as the pool's holders say now; called with each submission.
+    /// Every ten seconds, logs what the pools hold, with the process's
+    /// commit and the adapter's memory (`crate::xbox::counters`).
     pub(crate) fn retire(&self) {
-        let retired = self.pool().retired_epoch();
+        let holders = self.pool().holders();
         let mut buried: [Option<Home>; BURY_BATCH] = [const { None }; BURY_BATCH];
-        let count = self.resources().bury(retired, &mut buried);
+        let count = self.resources().bury(&holders, &mut buried);
         // Released after the table's lock: the last reference releases
         // D3D12 objects.
         drop(buried);
@@ -484,13 +542,18 @@ impl Gpu {
             let mut tables: [Option<Box<dyn TableMemory>>; 8] = Default::default();
             {
                 let mut cache = self.cache(kind);
-                cache.set_completed(retired);
-                cache.collect_tables(retired, &mut tables);
+                cache.set_holders(&holders);
+                cache.collect_tables(&holders, &mut tables);
             }
             drop(tables);
         }
-        self.pages.retire(self, retired);
-        self.release_kept(retired);
+        self.pages.retire(self, &holders);
+        self.release_kept(&holders);
+        // Here rather than at a present: a title that submits without
+        // presenting (a loading screen that hangs) still gets the line.
+        if self.counters.due() {
+            self.counters.log(&self.diagnostics());
+        }
     }
 
     /// Counts a skipped draw or dispatch whose pipeline has `shaders`;
@@ -574,7 +637,17 @@ impl Gpu {
     /// What it holds now, for the diagnostics line.
     pub(crate) fn diagnostics(&self) -> GpuDiagnostics {
         let (resources, kept) = self.resources().counts();
+        let (fixed_views, dying_tables) = {
+            let views = self.cache(CacheKind::Views);
+            (views.fixed_counts().0, views.dying_tables())
+        };
+        let dying_tables = dying_tables + self.cache(CacheKind::Samplers).dying_tables();
         GpuDiagnostics {
+            fixed_views,
+            dying_tables,
+            page_views: self.pages.counts(),
+            staging: self.kept_count(),
+            ring_blocks: self.ring.counts(self.pool()),
             lists: self.pool().counts(),
             resources,
             kept_for_gpu: kept,
@@ -602,3 +675,7 @@ impl Gpu {
         &self.fences
     }
 }
+
+#[cfg(test)]
+#[path = "reclaim_tests.rs"]
+mod reclaim_tests;

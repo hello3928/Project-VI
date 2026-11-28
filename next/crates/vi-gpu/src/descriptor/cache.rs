@@ -49,6 +49,7 @@ use crate::descriptor::slots::{
 };
 use crate::device::HostDevice;
 use crate::error::{GpuError, Result};
+use crate::submit::reclaim::{Holders, Lists, Stamp};
 
 /// The most view slots a host heap has: a quarter of the 1,000,000 NVIDIA
 /// allows, far above what a frame references.
@@ -139,10 +140,11 @@ impl Claim {
     }
 }
 
-/// A removed title heap's slot table, kept until the GPU passes `epoch`.
+/// A removed title heap's slot table, kept until the reclamation rule
+/// frees `stamp` (`crate::submit::reclaim`).
 #[derive(Debug)]
 struct Dying {
-    epoch: u64,
+    stamp: Stamp,
     memory: Box<dyn TableMemory>,
 }
 
@@ -162,6 +164,8 @@ pub struct DescriptorCache {
     fixed: u32,
     /// Each title heap's slot table address on the GPU (0: none).
     table_addresses: [u64; MAX_TITLE_HEAPS],
+    /// The lists that bound each title heap's slot table.
+    table_users: [Lists; MAX_TITLE_HEAPS],
     dying: Vec<Dying>,
 }
 
@@ -255,6 +259,7 @@ impl DescriptorCache {
             fixed_free: (capacity..total).rev().collect(),
             fixed,
             table_addresses: [0; MAX_TITLE_HEAPS],
+            table_users: [Lists::NONE; MAX_TITLE_HEAPS],
             dying: Vec::with_capacity(MAX_TITLE_HEAPS),
         })
     }
@@ -321,37 +326,45 @@ impl DescriptorCache {
         let address = memory.gpu_address();
         let heap = self.book.add_title_heap_in(memory)?;
         self.table_addresses[heap.index()] = address;
+        self.table_users[heap.index()] = Lists::NONE;
         Ok(heap)
     }
 
-    /// Forgets a title heap; its slots are freed, and its slot table let
-    /// go of, once the GPU is past `epoch`.
+    /// Forgets a title heap released as `released` says (the pool's
+    /// epoch, and the lists in flight then); its slots are freed as their
+    /// own stamps allow, and its slot table let go of once the lists that
+    /// bound it, and those of `released`, are past the epoch.
     ///
     /// # Errors
     /// [`GpuError::OutOfRange`] for a heap that is not registered.
-    pub fn remove_title_heap(&mut self, heap: TitleHeapId, epoch: u64) -> Result<()> {
+    pub fn remove_title_heap(
+        &mut self,
+        heap: TitleHeapId,
+        released: impl Into<Stamp>,
+    ) -> Result<()> {
         let memory = self.book.remove_title_heap(heap)?;
         self.table_addresses[heap.index()] = 0;
+        let users = core::mem::take(&mut self.table_users[heap.index()]);
+        let stamp = released.into().merge(Stamp::new(0, users));
         if self.dying.len() < self.dying.capacity() {
-            self.dying.push(Dying { epoch, memory });
+            self.dying.push(Dying { stamp, memory });
         } else {
             tracing::warn!("too many slot tables wait for the GPU; one is let go early");
         }
         Ok(())
     }
 
-    /// Moves the slot tables of removed heaps that the GPU is past
-    /// `completed` into `out`, for the caller to drop with no lock held;
-    /// how many.
+    /// Moves the slot tables of removed heaps that `holders` frees into
+    /// `out`, for the caller to drop with no lock held; how many.
     pub fn collect_tables(
         &mut self,
-        completed: u64,
+        holders: &Holders,
         out: &mut [Option<Box<dyn TableMemory>>],
     ) -> usize {
         let mut count = 0;
         let mut at = 0;
         while at < self.dying.len() && count < out.len() {
-            if self.dying[at].epoch <= completed {
+            if holders.frees(self.dying[at].stamp) {
                 out[count] = Some(self.dying.swap_remove(at).memory);
                 count += 1;
             } else {
@@ -366,6 +379,21 @@ impl DescriptorCache {
     pub fn table_address(&self, heap: TitleHeapId) -> Option<u64> {
         let address = *self.table_addresses.get(heap.index())?;
         (address != 0).then_some(address)
+    }
+
+    /// The GPU address of `heap`'s slot table, as
+    /// [`DescriptorCache::table_address`], for a recording of `lists` to
+    /// bind: once the heap is removed, the table is kept for them.
+    pub fn bind_table(&mut self, heap: TitleHeapId, lists: Lists) -> Option<u64> {
+        let address = self.table_address(heap)?;
+        self.table_users[heap.index()] |= lists;
+        Some(address)
+    }
+
+    /// Removed title heaps' slot tables kept for the GPU.
+    #[must_use]
+    pub fn dying_tables(&self) -> usize {
+        self.dying.len()
     }
 
     /// The host slot of descriptor `index` of `heap` (`u32::MAX`: none).
@@ -389,19 +417,26 @@ impl DescriptorCache {
     }
 
     /// The resource `resource` died: the slots that view it are named by
-    /// nothing from now on.
-    pub fn release_resource(&mut self, resource: ResourceId) {
-        self.book.release_resource(resource);
+    /// nothing from now on. Returns the lists that used them, which the
+    /// resource's host object waits for as well.
+    pub fn release_resource(&mut self, resource: ResourceId) -> Lists {
+        self.book.release_resource(resource)
     }
 
-    /// The GPU has finished every submission up to fence value
-    /// `completed`.
+    /// Every recording up to epoch `completed` has completed, and nothing
+    /// later is known ([`Holders::through`]).
     pub fn set_completed(&mut self, completed: u64) {
         self.book.set_completed(completed);
     }
 
+    /// Which lists hold which recordings now: the slots no recording may
+    /// read any more are freed (`crate::submit::reclaim`).
+    pub fn set_holders(&mut self, holders: &Holders) {
+        self.book.set_holders(holders);
+    }
+
     /// Finds the host slot for view descriptor `index` of `heap`, whose
-    /// words are `words`, used by the submission `use_at`; or claims one
+    /// words are `words`, used by the recording `use_at`; or claims one
     /// for the caller to fill.
     ///
     /// # Errors
@@ -414,7 +449,7 @@ impl DescriptorCache {
         index: u32,
         words: &ViewWords,
         access: Access,
-        use_at: u64,
+        use_at: impl Into<Stamp>,
     ) -> Result<ViewRef> {
         debug_assert_eq!(self.kind, CacheKind::Views, "a view heap");
         let key = view_key(words, access);
@@ -437,7 +472,7 @@ impl DescriptorCache {
 
     /// Records a slot [`DescriptorCache::begin_view`] or
     /// [`DescriptorCache::begin_sampler`] claimed, whose descriptor is now
-    /// written, viewing `resource`, used by the submission `use_at`.
+    /// written, viewing `resource`, used by the recording `use_at`.
     ///
     /// # Errors
     /// [`GpuError::OutOfRange`] for an index outside the heap or a
@@ -446,7 +481,7 @@ impl DescriptorCache {
         &mut self,
         claim: &Claim,
         resource: Option<ResourceId>,
-        use_at: u64,
+        use_at: impl Into<Stamp>,
     ) -> Result<HostSlot> {
         let committed = self.book.commit(
             claim.slot,
@@ -478,9 +513,10 @@ impl DescriptorCache {
         heap: TitleHeapId,
         index: u32,
         words: &ViewWords,
-        use_at: u64,
+        use_at: impl Into<Stamp>,
         maker: &mut impl ViewMaker,
     ) -> Result<HostSlot> {
+        let use_at = use_at.into();
         match self.begin_view(heap, index, words, Access::Read, use_at)? {
             ViewRef::Hit(slot) => Ok(slot),
             ViewRef::Make { claim, view, dest } => {
@@ -507,7 +543,7 @@ impl DescriptorCache {
         heap: TitleHeapId,
         index: u32,
         words: &SamplerWords,
-        use_at: u64,
+        use_at: impl Into<Stamp>,
     ) -> Result<SamplerRef> {
         debug_assert_eq!(self.kind, CacheKind::Samplers, "a sampler heap");
         let key = sampler_key(words);
@@ -538,8 +574,9 @@ impl DescriptorCache {
         heap: TitleHeapId,
         index: u32,
         words: &SamplerWords,
-        use_at: u64,
+        use_at: impl Into<Stamp>,
     ) -> Result<HostSlot> {
+        let use_at = use_at.into();
         match self.begin_sampler(heap, index, words, use_at)? {
             SamplerRef::Hit(slot) => Ok(slot),
             SamplerRef::Make { claim, sampler, at } => {

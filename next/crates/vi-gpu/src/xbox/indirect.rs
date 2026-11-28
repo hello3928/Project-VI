@@ -31,6 +31,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::{GUID, Interface};
 
 use crate::breadcrumbs::CommandKind;
+use crate::submit::Lists;
 use crate::xbox::bind::DrawValues;
 use crate::xbox::device::{DeviceRef, answer_device};
 use crate::xbox::list_commands;
@@ -153,18 +154,19 @@ pub(crate) extern "system" fn create(
     })
 }
 
-/// The host home of title buffer `this` at `offset`: its resource and
-/// offset there.
+/// The host home of title buffer `this` at `offset`, for a recording on
+/// `lists` to read: its resource and offset there.
 fn buffer_at(
     this: This,
     offset: u64,
+    lists: Lists,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
     if this.is_null() {
         return None;
     }
     // SAFETY: the title passes one of our live resources.
     let r = unsafe { resource::resource(this) };
-    let home = r.device().gpu().buffer(r.key())?;
+    let home = r.device().gpu().use_buffer(r.key(), lists)?;
     (offset < home.bytes()).then(|| (home.resource().clone(), home.offset() + offset))
 }
 
@@ -185,12 +187,14 @@ extern "system" fn execute(
         }
         // SAFETY: the title passes one of our live signatures.
         let body = &unsafe { Object::<SignatureBody>::get(signature) }.body;
-        let (Some(host), Some((args, at))) = (body.host.clone(), buffer_at(arguments, offset))
+        let lists = crate::xbox::list::recording_lists(list);
+        let (Some(host), Some((args, at))) =
+            (body.host.clone(), buffer_at(arguments, offset, lists))
         else {
             list_commands::skipped(list);
             return;
         };
-        let counted = buffer_at(count, count_offset);
+        let counted = buffer_at(count, count_offset, lists);
         list_commands::run(list, body.kind, DrawValues::default(), |l| {
             // SAFETY: an indirect execution over live host buffers, inside
             // them, with the list's pipeline bound.

@@ -53,7 +53,7 @@ pub(super) fn compute_pipeline(device: This, program: &'static [u8]) -> This {
 }
 
 /// A shader-visible view heap of 16 descriptors on `device`, and its start.
-pub(super) fn view_heap(device: This) -> (This, u64) {
+pub(crate) fn view_heap(device: This) -> (This, u64) {
     let desc = [0u32, 16, 1, 0];
     let mut heap = core::ptr::null_mut();
     let create = method::<CreateHeap>(device, 0x70);

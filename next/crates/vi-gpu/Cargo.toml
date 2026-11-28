@@ -19,6 +19,7 @@ tracing.workspace = true
 # Presenting needs the title's window, or one of ours.
 windows-sys = { workspace = true, features = [
     "Win32_Graphics_Gdi",
+    "Win32_System_ProcessStatus",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows.workspace = true

@@ -3,9 +3,12 @@
 //! of that resource's host home.
 //!
 //! A buffer view finds its buffer by address in the device's resource
-//! table and views its host home from the view's offset in it: raw views
-//! as 32-bit words, structured views by their stride, as a shader resource
-//! view or, for a program that writes it, an unordered access view. A
+//! table and views its host home from the view's offset in it. A raw
+//! view ([`Access::Write`]: programs read every raw buffer view as an
+//! `RWByteAddressBuffer`) is a raw unordered access view of 32-bit words,
+//! whatever stride its descriptor gives; a read view (a program that
+//! samples what is a buffer) is raw when the stride is 0 and structured
+//! by its stride otherwise. A
 //! typed view ([`Access::TypedRead`], [`Access::TypedWrite`]) is of the
 //! descriptor's format, an element of that format's size per record. A
 //! view whose offset in its home is not a whole number of elements, or
@@ -84,8 +87,8 @@ impl<'a> TitleViews<'a> {
             .then_some(key.id))
     }
 
-    /// The raw or structured host view of `view`, `offset` bytes into
-    /// `host`; false when the view does not fit it.
+    /// The raw (written) or raw or structured (read) host view of `view`,
+    /// `offset` bytes into `host`; false when the view does not fit it.
     fn untyped(
         &self,
         device: &ID3D12Device,
@@ -94,7 +97,7 @@ impl<'a> TitleViews<'a> {
         offset: u64,
         dest: D3D12_CPU_DESCRIPTOR_HANDLE,
     ) -> bool {
-        let element = if view.stride == 0 {
+        let element = if self.access.writes() || view.stride == 0 {
             4
         } else {
             u64::from(view.stride)
