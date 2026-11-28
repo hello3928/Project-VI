@@ -12,6 +12,8 @@
 //! A shader is named by [`shader_hash`] of its container bytes: the hash
 //! breadcrumbs carry and the translator's cache is keyed by.
 
+pub use crate::binding::Interface;
+
 /// A pipeline stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
@@ -45,13 +47,14 @@ pub struct ShaderCode<'a> {
     pub hash: u64,
 }
 
-/// A translated shader.
+/// A translated shader: a program bound with the fixed root signature of
+/// its stage set (`crate::binding::root`), never one of its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Translated {
     /// The host program (DXIL, signed).
     pub dxil: Vec<u8>,
-    /// The serialized host root signature the program is bound with.
-    pub root_signature: Vec<u8>,
+    /// What it reads, which is all a draw binds for it.
+    pub interface: Interface,
 }
 
 /// Why a shader was not translated.

@@ -194,16 +194,16 @@ fn views_are_made_on_first_use_reused_evicted_and_released_to_zero() {
         .reference_view(heap, 10, &extra, 3, &mut maker)
         .unwrap();
     assert_eq!(cache.counts().evictions, 1);
-    let table = cache.title_table(heap).unwrap();
-    assert_eq!(table[1_050_000], u32::MAX, "the least recently used went");
+    let evicted = cache.title_entry(heap, 1_050_000).unwrap();
+    assert_eq!(evicted, u32::MAX, "the least recently used went");
     cache.release_resource(ResourceId(1));
     assert_eq!(
-        cache.title_table(heap).unwrap()[7],
+        cache.title_entry(heap, 7).unwrap(),
         u32::MAX,
         "its resource died"
     );
     assert_eq!(cache.counts().released, 1);
-    cache.remove_title_heap(heap).unwrap();
+    cache.remove_title_heap(heap, 3).unwrap();
     cache.set_completed(3);
     let counts = cache.counts();
     assert_eq!(
@@ -234,7 +234,7 @@ fn samplers_are_made_from_their_words_and_reused() {
 
 /// Records `commands` copies of 256 bytes into one list.
 fn record_copies(
-    pool: &mut CommandPool,
+    pool: &CommandPool,
     src: &ID3D12Resource,
     dst: &ID3D12Resource,
     commands: u64,
@@ -256,7 +256,7 @@ fn submit_returns_before_the_gpu_runs_and_the_wait_is_bounded() {
         return;
     };
     let d = device.device();
-    let mut pool = CommandPool::new(&device, 2).unwrap();
+    let pool = CommandPool::new(&device, 2).unwrap();
     let mut queue = Queue::new(&device, &pool).unwrap();
     let (src, dst) = (
         buffer(d, D3D12_HEAP_TYPE_UPLOAD, 4096),
@@ -265,7 +265,7 @@ fn submit_returns_before_the_gpu_runs_and_the_wait_is_bounded() {
     // SAFETY: a fence on a live device; only the CPU signals it.
     let gate: ID3D12Fence = unsafe { d.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
     queue.gpu_wait(&gate, 1).unwrap();
-    let recording = record_copies(&mut pool, &src, &dst, 2);
+    let recording = record_copies(&pool, &src, &dst, 2);
     let started = Instant::now();
     let ticket = queue.submit([recording]).unwrap();
     assert!(
@@ -307,7 +307,7 @@ fn breadcrumbs_read_back_what_ran_and_what_waits() {
         return;
     }
     let d = device.device();
-    let mut pool = CommandPool::new(&device, 2).unwrap();
+    let pool = CommandPool::new(&device, 2).unwrap();
     let mut queue = Queue::new(&device, &pool).unwrap();
     let (src, dst) = (
         buffer(d, D3D12_HEAP_TYPE_UPLOAD, 4096),
@@ -315,13 +315,13 @@ fn breadcrumbs_read_back_what_ran_and_what_waits() {
     );
     // SAFETY: a fence on a live device; only the CPU signals it.
     let gate: ID3D12Fence = unsafe { d.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
-    let first = record_copies(&mut pool, &src, &dst, 5);
+    let first = record_copies(&pool, &src, &dst, 5);
     let first_slot = first.slot();
     let ran = queue.submit([first]).unwrap();
     queue.wait(ran, WAIT).unwrap();
     assert_eq!(pool.breadcrumbs().read(first_slot), (5, 5), "all five ran");
     queue.gpu_wait(&gate, 1).unwrap();
-    let second = record_copies(&mut pool, &src, &dst, 3);
+    let second = record_copies(&pool, &src, &dst, 3);
     let second_slot = second.slot();
     let waits = queue.submit([second]).unwrap();
     assert_eq!(
@@ -351,7 +351,7 @@ fn lists_of_one_pool_retire_by_the_queue_that_ran_them() {
         return;
     };
     let d = device.device();
-    let mut pool = CommandPool::new(&device, 2).unwrap();
+    let pool = CommandPool::new(&device, 2).unwrap();
     let mut gated = Queue::new(&device, &pool).unwrap();
     let mut open = Queue::new(&device, &pool).unwrap();
     let (src, dst) = (
@@ -361,10 +361,10 @@ fn lists_of_one_pool_retire_by_the_queue_that_ran_them() {
     // SAFETY: a fence on a live device; only the CPU signals it.
     let gate: ID3D12Fence = unsafe { d.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
     gated.gpu_wait(&gate, 1).unwrap();
-    let first = record_copies(&mut pool, &src, &dst, 1);
+    let first = record_copies(&pool, &src, &dst, 1);
     let first_epoch = first.epoch();
     let waits = gated.submit_all(core::iter::once(first)).unwrap();
-    let second = record_copies(&mut pool, &src, &dst, 1);
+    let second = record_copies(&pool, &src, &dst, 1);
     let second_slot = second.slot();
     let runs = open.submit([second]).unwrap();
     open.wait(runs, WAIT).unwrap();
@@ -405,4 +405,27 @@ fn a_submission_takes_lists_and_a_queue_signals_fences_on_the_gpu() {
         assert!(Instant::now() < deadline, "the queue signalled the fence");
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn threads_acquire_from_one_pool_at_once_and_get_distinct_lists() {
+    let Some((device, _gpu)) = device() else {
+        return;
+    };
+    let pool = CommandPool::new(&device, 8).unwrap();
+    let slots: Vec<u32> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| pool.acquire().expect("a list each")))
+            .collect();
+        let held: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(matches!(pool.acquire(), Err(GpuError::Full { .. })));
+        held.iter().map(vi_gpu::Recording::slot).collect()
+    });
+    let mut sorted = slots.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), 8, "every thread got its own list: {slots:?}");
+    let counts = pool.counts();
+    assert_eq!((counts.lists, counts.recording), (8, 0));
+    assert_eq!(pool.retired_epoch(), pool.epoch(), "nothing holds");
 }

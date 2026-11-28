@@ -16,7 +16,8 @@ pub mod host;
 pub mod slots;
 
 pub use cache::{
-    CacheKind, DescriptorCache, MAX_HOST_SAMPLER_SLOTS, MAX_HOST_VIEW_SLOTS, ViewMaker,
+    Access, CacheKind, Claim, DescriptorCache, MAX_FIXED_SLOTS, MAX_HOST_SAMPLER_SLOTS,
+    MAX_HOST_VIEW_SLOTS, SamplerRef, ViewMaker, ViewRef, table_memory, write_sampler,
 };
 pub use decode::{
     BufferView, Channel, ConsoleView, DecodeError, Format, ImageKind, ImageView,
@@ -25,5 +26,5 @@ pub use decode::{
 };
 pub use slots::{
     HostSlot, MAX_TITLE_HEAP_DESCRIPTORS, MAX_TITLE_HEAPS, MAX_TRACKED_RESOURCES, ResourceId,
-    SlotCounts, TitleHeapId,
+    SlotCounts, TableMemory, TitleHeapId,
 };

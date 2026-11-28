@@ -1,66 +1,59 @@
-//! D3D12.X root signatures and pipeline states, and the worker that makes
-//! host pipelines of them off the title's threads.
+//! D3D12.X root signatures and pipeline states.
 //!
 //! **The console's contract.** `CreateRootSignature(nodes, blob, size,
 //! iid, out)` makes a root signature of a serialized one.
 //! `CreateGraphicsPipelineState` and `CreateComputePipelineState` take
 //! PC's descriptions (the root signature, then the stages' bytecode: five
-//! for graphics in the order vertex, pixel, domain, hull, geometry; one
-//! for compute); `CreatePipelineState` (0x2b0) a stream of subobjects,
-//! each a type and its data padded to 8 bytes, where the console numbers
-//! amplification and mesh shaders 23 and 24; `CreateComputePipelineStateX`
-//! (0x1f0) adds console extensions. The title's inlined code copies a
-//! pipeline's 32-byte packet at 0x10. Grand Theft Auto VI makes some 60,000
-//! pipelines in its first 20 seconds and draws with a few dozen (as the old
-//! runtime found it, `crates/pvi-gpu/src/pipeline.rs`).
+//! for graphics in the order vertex, pixel, domain, hull, geometry,
+//! followed by the fixed-function state; one for compute);
+//! `CreatePipelineState` (0x2b0) a stream of subobjects, each a type and
+//! its data padded to 8 bytes, where the console numbers amplification and
+//! mesh shaders 23 and 24; `CreateComputePipelineStateX` (0x1f0) adds
+//! console extensions. The title's inlined code copies a pipeline's
+//! 32-byte packet at 0x10. Grand Theft Auto VI makes some 60,000 pipelines
+//! in its first 20 seconds and draws with a few dozen (as the old runtime
+//! found it, `crates/pvi-gpu/src/pipeline.rs`).
 //!
 //! **What we do.** A pipeline keeps its shaders (each container shared by
-//! hash across pipelines, [`MAX_SHADERS`] at most) and nothing else is
-//! done when it is made. Its first draw asks the device's builder for its
-//! host pipeline ([`request`]) and is skipped; the builder's thread
-//! translates the shaders with the installed translator
-//! (`crate::shader`) and makes the host pipeline, and draws use it once it
-//! is ready. A pipeline whose shaders the translator refuses is marked
-//! failed and its draws are skipped from then on, counted. The packet stays
-//! zero: lists keep every inline limit at zero, so the title never copies
-//! it.
+//! hash across pipelines, [`MAX_SHADERS`] at most) and, for graphics, its
+//! fixed-function state copied out of title memory
+//! ([`crate::xbox::pipeline_state`]); nothing else is done when it is
+//! made. Its first draw asks the device's builder for its host pipeline
+//! ([`request`]) and is skipped; the builder's thread
+//! ([`crate::xbox::pipeline_build`]) translates the shaders and makes the
+//! host pipeline with the fixed root signature of its stage set, and draws
+//! use it once it is ready. A pipeline that cannot be made is marked
+//! failed and its draws are skipped from then on, counted. The title's
+//! root signatures are kept, not used: programs are bound by the contract
+//! (`crate::binding`). The packet stays zero: lists keep every inline
+//! limit at zero, so the title never copies it.
 //!
-//! **Unknown, and what is not done yet.** The console's subobject types
-//! from 25 on are not sized: the rest of such a stream is ignored, logged.
-//! Graphics host pipelines need the stream's state translated (blend,
-//! rasterizer, depth, input layout, formats), which is not written yet:
-//! a graphics pipeline whose shaders translate is marked failed with that
-//! reason. Compute host pipelines are made from the translation alone.
+//! **Unknown.** The console's subobject types from 25 on are not sized:
+//! the rest of such a stream is ignored, logged.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, OnceLock, Weak};
-use std::thread::JoinHandle;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE, ID3D12Device, ID3D12DeviceChild,
-    ID3D12Object, ID3D12Pageable, ID3D12PipelineState, ID3D12RootSignature,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC, ID3D12DeviceChild, ID3D12Object, ID3D12Pageable,
+    ID3D12PipelineState, ID3D12RootSignature,
 };
 use windows::core::{GUID, Interface};
 
 use crate::breadcrumbs::ShaderHashes;
-use crate::error::{GpuError, Result};
-use crate::shader::{Refusal, ShaderCode, Stage, Translated, shader_hash};
+use crate::shader::{Refusal, ShaderCode, ShaderTranslator, Stage, Translated, shader_hash};
 use crate::xbox::device::{DeviceRef, answer_device};
 use crate::xbox::object::{
     self, E_INVALIDARG, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table, This, guard,
 };
+use crate::xbox::pipeline_build::{Build, Status};
+use crate::xbox::pipeline_state::GraphicsState;
 
 /// The most distinct shader containers kept at once.
 pub(crate) const MAX_SHADERS: usize = 65_536;
 
 /// The largest shader container or root signature taken.
 pub(crate) const MAX_SHADER_BYTES: usize = 4 << 20;
-
-/// The most pipelines waiting for the builder; a draw past it asks again
-/// next time.
-pub(crate) const BUILD_QUEUE: usize = 1_024;
 
 const PIPELINE_IIDS: [GUID; 4] = [
     ID3D12PipelineState::IID,
@@ -83,6 +76,37 @@ pub(crate) struct Shader {
     hash: u64,
     bytes: Vec<u8>,
     translated: OnceLock<core::result::Result<Translated, Refusal>>,
+}
+
+impl Shader {
+    /// Its stage.
+    pub(crate) fn stage(&self) -> Stage {
+        self.stage
+    }
+
+    /// Its hash.
+    pub(crate) fn hash(&self) -> u64 {
+        self.hash
+    }
+
+    /// Its translation, once made.
+    pub(crate) fn translated(&self) -> Option<core::result::Result<&Translated, &Refusal>> {
+        self.translated.get().map(core::result::Result::as_ref)
+    }
+
+    /// Its translation, made with `translator` the first time.
+    pub(crate) fn translate_with(
+        &self,
+        translator: &dyn ShaderTranslator,
+    ) -> &core::result::Result<Translated, Refusal> {
+        self.translated.get_or_init(|| {
+            translator.translate(&ShaderCode {
+                stage: self.stage,
+                bytes: &self.bytes,
+                hash: self.hash,
+            })
+        })
+    }
 }
 
 /// The device's shader containers by hash.
@@ -120,176 +144,6 @@ impl Shaders {
     }
 }
 
-/// Where a pipeline's host pipeline is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum Status {
-    /// Nobody has asked for it.
-    Unrequested = 0,
-    /// Waiting for the builder.
-    Queued = 1,
-    /// Made.
-    Ready = 2,
-    /// Not made, and never will be.
-    Failed = 3,
-}
-
-/// What the builder makes a host pipeline of, and the result.
-#[derive(Debug)]
-pub(crate) struct Build {
-    status: AtomicU8,
-    compute: bool,
-    shaders: Vec<Arc<Shader>>,
-    hashes: ShaderHashes,
-    host: OnceLock<(ID3D12PipelineState, ID3D12RootSignature)>,
-}
-
-impl Build {
-    fn status(&self) -> Status {
-        match self.status.load(Ordering::Acquire) {
-            1 => Status::Queued,
-            2 => Status::Ready,
-            3 => Status::Failed,
-            _ => Status::Unrequested,
-        }
-    }
-
-    fn set(&self, status: Status) {
-        self.status.store(status as u8, Ordering::Release);
-    }
-}
-
-/// The thread that makes host pipelines, and its queue.
-#[derive(Debug)]
-pub(crate) struct Builder {
-    jobs: Option<SyncSender<Arc<Build>>>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Builder {
-    /// The builder for host device `device`.
-    ///
-    /// # Errors
-    /// [`GpuError::Thread`] when its thread cannot start.
-    pub(crate) fn new(device: &ID3D12Device) -> Result<Self> {
-        let (jobs, received) = sync_channel(BUILD_QUEUE);
-        let device = device.clone();
-        let thread = std::thread::Builder::new()
-            .name("vi-gpu pipelines".into())
-            .spawn(move || build_loop(&device, &received))
-            .map_err(|_| GpuError::Thread { what: "pipeline" })?;
-        Ok(Self {
-            jobs: Some(jobs),
-            thread: Some(thread),
-        })
-    }
-
-    /// Queues `build`; false when the queue is full (ask again later).
-    fn queue(&self, build: &Arc<Build>) -> bool {
-        let Some(jobs) = &self.jobs else {
-            return false;
-        };
-        match jobs.try_send(Arc::clone(build)) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
-        }
-    }
-}
-
-impl Drop for Builder {
-    fn drop(&mut self) {
-        // Closing the queue ends the thread after its current build.
-        drop(self.jobs.take());
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            tracing::error!("the pipeline thread panicked");
-        }
-    }
-}
-
-/// The builder's thread: makes each queued pipeline until the queue
-/// closes.
-fn build_loop(device: &ID3D12Device, jobs: &Receiver<Arc<Build>>) {
-    while let Ok(build) = jobs.recv() {
-        let made = make(device, &build);
-        match made {
-            Ok(host) => {
-                let _ = build.host.set(host);
-                build.set(Status::Ready);
-            }
-            Err(why) => {
-                tracing::debug!(shaders = ?build.hashes, %why, "no host pipeline");
-                build.set(Status::Failed);
-            }
-        }
-    }
-}
-
-/// Why a host pipeline was not made.
-#[derive(Debug, thiserror::Error)]
-enum NotMade {
-    #[error("{0}")]
-    Refused(Refusal),
-    #[error("graphics pipeline state is not translated yet")]
-    Graphics,
-    #[error("{0}")]
-    Host(GpuError),
-}
-
-/// The host pipeline of `build`.
-fn make(
-    device: &ID3D12Device,
-    build: &Build,
-) -> core::result::Result<(ID3D12PipelineState, ID3D12RootSignature), NotMade> {
-    let translator = crate::xbox::translator();
-    let mut first: Option<&Translated> = None;
-    for shader in &build.shaders {
-        let translated = shader.translated.get_or_init(|| {
-            translator.translate(&ShaderCode {
-                stage: shader.stage,
-                bytes: &shader.bytes,
-                hash: shader.hash,
-            })
-        });
-        match translated {
-            Ok(t) => {
-                first.get_or_insert(t);
-            }
-            Err(refusal) => return Err(NotMade::Refused(refusal.clone())),
-        }
-    }
-    let (Some(program), true) = (first, build.compute) else {
-        return Err(NotMade::Graphics);
-    };
-    compute_pipeline(device, program).map_err(NotMade::Host)
-}
-
-/// A host compute pipeline of `program`.
-fn compute_pipeline(
-    device: &ID3D12Device,
-    program: &Translated,
-) -> Result<(ID3D12PipelineState, ID3D12RootSignature)> {
-    // SAFETY: makes a root signature from bytes the translator serialized;
-    // the call checks them.
-    let root: ID3D12RootSignature =
-        unsafe { device.CreateRootSignature(0, &program.root_signature) }
-            .map_err(|e| GpuError::call("CreateRootSignature", &e))?;
-    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        pRootSignature: core::mem::ManuallyDrop::new(Some(root.clone())),
-        CS: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: program.dxil.as_ptr().cast(),
-            BytecodeLength: program.dxil.len(),
-        },
-        ..Default::default()
-    };
-    // SAFETY: a description whose pointers outlive the call.
-    let made = unsafe { device.CreateComputePipelineState::<ID3D12PipelineState>(&raw const desc) };
-    drop(core::mem::ManuallyDrop::into_inner(desc.pRootSignature));
-    let pipeline = made.map_err(|e| GpuError::call("CreateComputePipelineState", &e))?;
-    Ok((pipeline, root))
-}
-
 /// A pipeline's body: the packet at 0x10, then ours.
 #[repr(C)]
 pub(crate) struct PipelineBody {
@@ -300,22 +154,20 @@ pub(crate) struct PipelineBody {
 
 const _: () = assert!(core::mem::offset_of!(Object<PipelineBody>, body) == 0x10);
 
-/// A root signature's body: the serialized form, kept for the translator.
+/// A root signature's body: the serialized form, kept.
 #[repr(C)]
 pub(crate) struct RootBody {
     blob: Vec<u8>,
     device: DeviceRef,
 }
 
-/// What a draw with the pipeline at `this` runs: its host pipeline, root
-/// signature and shader hashes, or `None` (the draw is skipped) while it
-/// is not ready, asking the builder for it the first time.
+/// What a draw with the pipeline at `this` runs: its build, whose host
+/// pipeline is ready, or why not (the draw is skipped), asking the
+/// builder for it the first time.
 ///
 /// # Safety
 /// `this` is null or a live pipeline of ours.
-pub(crate) unsafe fn request(
-    this: This,
-) -> core::result::Result<(ID3D12PipelineState, ID3D12RootSignature, ShaderHashes), Status> {
+pub(crate) unsafe fn request(this: This) -> core::result::Result<Arc<Build>, Status> {
     if this.is_null() {
         return Err(Status::Failed);
     }
@@ -323,14 +175,11 @@ pub(crate) unsafe fn request(
     let body = &unsafe { Object::<PipelineBody>::get(this) }.body;
     let build = &body.build;
     match build.status() {
-        Status::Ready => build
-            .host
-            .get()
-            .map(|(p, r)| (p.clone(), r.clone(), build.hashes))
-            .ok_or(Status::Failed),
+        Status::Ready if build.host().is_some() => Ok(Arc::clone(build)),
+        Status::Ready => Err(Status::Failed),
         Status::Unrequested => {
             if body.device.gpu().builder().queue(build) {
-                build.set(Status::Queued);
+                build.set_status(Status::Queued);
             }
             Err(Status::Queued)
         }
@@ -350,7 +199,7 @@ pub(crate) unsafe fn hashes(this: This) -> ShaderHashes {
     unsafe { Object::<PipelineBody>::get(this) }
         .body
         .build
-        .hashes
+        .hashes()
 }
 
 /// Bytecode as descriptions hold it.
@@ -362,6 +211,15 @@ pub(crate) struct Bytecode {
 }
 
 impl Bytecode {
+    /// Bytecode naming `bytes`, as a title passes it.
+    #[cfg(test)]
+    pub(crate) fn of(bytes: &'static [u8]) -> Self {
+        Self {
+            code: bytes.as_ptr(),
+            size: bytes.len(),
+        }
+    }
+
     /// The bytes it names, if any (at most [`MAX_SHADER_BYTES`]).
     fn bytes<'a>(self) -> Option<&'a [u8]> {
         if self.code.is_null() || self.size == 0 || self.size > MAX_SHADER_BYTES {
@@ -373,12 +231,17 @@ impl Bytecode {
 }
 
 /// The start of a graphics description: the root signature and five
-/// stages.
+/// stages (the fixed-function state follows, as PC lays it out).
 #[repr(C)]
 pub(crate) struct GraphicsHead {
     root: This,
     stages: [Bytecode; 5],
 }
+
+const _: () = assert!(
+    core::mem::offset_of!(D3D12_GRAPHICS_PIPELINE_STATE_DESC, StreamOutput)
+        == size_of::<GraphicsHead>()
+);
 
 /// A compute description: the root signature and its stage.
 #[repr(C)]
@@ -387,11 +250,33 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+impl ComputeHead {
+    /// A description of `stage` with no root signature.
+    #[cfg(test)]
+    pub(crate) fn new(stage: Bytecode) -> Self {
+        Self {
+            root: core::ptr::null_mut(),
+            stage,
+        }
+    }
+}
+
 /// A stream description: its size and bytes.
 #[repr(C)]
 pub(crate) struct StreamDesc {
     size: usize,
     stream: *const u8,
+}
+
+impl StreamDesc {
+    /// A description of `stream`, as a title passes it.
+    #[cfg(test)]
+    pub(crate) fn new(stream: &[u8]) -> Self {
+        Self {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        }
+    }
 }
 
 const GRAPHICS_STAGES: [Stage; 5] = [
@@ -402,11 +287,12 @@ const GRAPHICS_STAGES: [Stage; 5] = [
     Stage::Geometry,
 ];
 
-/// Hands out a pipeline of `stages` on `device`.
+/// Hands out a pipeline of `stages` on `device`, with `graphics` state for
+/// a graphics or mesh pipeline.
 fn hand_out(
     device: This,
     stages: &[(Stage, &[u8])],
-    compute: bool,
+    graphics: Option<GraphicsState>,
     iid: *const GUID,
     out: *mut This,
 ) -> Hresult {
@@ -427,17 +313,9 @@ fn hand_out(
             .map(|&(stage, bytes)| known.get(stage, bytes))
             .collect()
     };
-    let hash = |at: usize| shaders.get(at).map_or(0, |s| s.hash);
-    let build = Arc::new(Build {
-        status: AtomicU8::new(Status::Unrequested as u8),
-        compute,
-        hashes: ShaderHashes([hash(0), hash(1)]),
-        shaders,
-        host: OnceLock::new(),
-    });
     let body = PipelineBody {
         packet: [0; 8],
-        build,
+        build: Arc::new(Build::new(shaders, graphics)),
         device,
     };
     // SAFETY: checked non-null; the title passes room for a pointer.
@@ -454,18 +332,20 @@ pub(crate) extern "system" fn create_graphics(
 ) -> Hresult {
     guard(E_UNEXPECTED, || {
         // SAFETY: the title passes a description or null.
-        let Some(desc) = (unsafe { desc.as_ref() }) else {
+        let Some(head) = (unsafe { desc.as_ref() }) else {
             return E_INVALIDARG;
         };
         let mut stages: [(Stage, &[u8]); 5] = [(Stage::Vertex, &[]); 5];
         let mut n = 0;
-        for (stage, code) in GRAPHICS_STAGES.iter().zip(desc.stages) {
+        for (stage, code) in GRAPHICS_STAGES.iter().zip(head.stages) {
             if let Some(bytes) = code.bytes() {
                 stages[n] = (*stage, bytes);
                 n += 1;
             }
         }
-        hand_out(device, &stages[..n], false, iid, out)
+        // SAFETY: the title passes a whole PC graphics description.
+        let state = unsafe { GraphicsState::from_desc(desc.cast()) };
+        hand_out(device, &stages[..n], Some(state), iid, out)
     })
 }
 
@@ -484,10 +364,9 @@ pub(crate) extern "system" fn create_compute(
         let Some(bytes) = desc.stage.bytes() else {
             return E_INVALIDARG;
         };
-        hand_out(device, &[(Stage::Compute, bytes)], true, iid, out)
+        hand_out(device, &[(Stage::Compute, bytes)], None, iid, out)
     })
 }
-
 /// `CreateComputePipelineStateX(desc, extension count, extensions, iid,
 /// out)`: the console extensions tune the console's shader and are not
 /// used.
@@ -528,12 +407,37 @@ fn subobject(kind: u32) -> Option<(usize, Option<Stage>)> {
     }
 }
 
-/// The shader stages of stream `stream`, at most eight.
-fn stream_stages(stream: &[u8]) -> ([(Stage, &[u8]); 8], usize) {
-    let mut stages: [(Stage, &[u8]); 8] = [(Stage::Vertex, &[]); 8];
-    let mut n = 0;
+/// The bytecode of the shader subobject at `at` of `stream` (pointer and
+/// size at +8).
+fn shader_code(stream: &[u8], at: usize) -> Option<&[u8]> {
+    let word = |from: usize| {
+        let bytes: [u8; 8] = stream.get(from..from + 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(bytes))
+    };
+    let code = Bytecode {
+        code: core::ptr::with_exposed_provenance(usize::try_from(word(at + 8)?).ok()?),
+        size: usize::try_from(word(at + 16)?).ok()?,
+    };
+    code.bytes()
+}
+
+/// What a stream holds: its shader stages (at most eight) and its
+/// fixed-function state.
+struct Stream<'a> {
+    stages: [(Stage, &'a [u8]); 8],
+    count: usize,
+    state: GraphicsState,
+}
+
+/// The shader stages and state of stream `stream`.
+fn read_stream(stream: &[u8]) -> Stream<'_> {
+    let mut read = Stream {
+        stages: [(Stage::Vertex, &[]); 8],
+        count: 0,
+        state: GraphicsState::default(),
+    };
     let mut at = 0;
-    while at + 8 <= stream.len() && n < stages.len() {
+    while at + 8 <= stream.len() && read.count < read.stages.len() {
         let mut word = [0u8; 4];
         word.copy_from_slice(&stream[at..at + 4]);
         let kind = u32::from_le_bytes(word);
@@ -548,27 +452,18 @@ fn stream_stages(stream: &[u8]) -> ([(Stage, &[u8]); 8], usize) {
         if at + size > stream.len() {
             break;
         }
-        if let Some(stage) = stage {
-            let word = |from: usize| {
-                let mut bytes = [0u8; 8];
-                bytes.copy_from_slice(&stream[from..from + 8]);
-                u64::from_le_bytes(bytes)
-            };
-            // A shader subobject has its bytecode (pointer, size) at +8.
-            let code = Bytecode {
-                code: core::ptr::with_exposed_provenance(
-                    usize::try_from(word(at + 8)).unwrap_or(0),
-                ),
-                size: usize::try_from(word(at + 16)).unwrap_or(0),
-            };
-            if let Some(bytes) = code.bytes() {
-                stages[n] = (stage, bytes);
-                n += 1;
+        match stage {
+            Some(stage) => {
+                if let Some(bytes) = shader_code(stream, at) {
+                    read.stages[read.count] = (stage, bytes);
+                    read.count += 1;
+                }
             }
+            None => read.state.take_subobject(kind, &stream[at..at + size]),
         }
         at += size;
     }
-    (stages, n)
+    read
 }
 
 /// `CreatePipelineState(desc, iid, out)`: a stream.
@@ -588,9 +483,11 @@ pub(crate) extern "system" fn create_stream(
         }
         // SAFETY: the title passes a whole stream.
         let stream = unsafe { core::slice::from_raw_parts(desc.stream, desc.size) };
-        let (stages, n) = stream_stages(stream);
-        let compute = stages[..n].iter().any(|(s, _)| *s == Stage::Compute);
-        hand_out(device, &stages[..n], compute, iid, out)
+        let read = read_stream(stream);
+        let stages = &read.stages[..read.count];
+        let compute = stages.iter().any(|(s, _)| *s == Stage::Compute);
+        let state = (!compute).then_some(read.state);
+        hand_out(device, stages, state, iid, out)
     })
 }
 

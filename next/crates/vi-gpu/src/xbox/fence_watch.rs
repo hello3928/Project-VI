@@ -11,8 +11,11 @@
 //! every fence as `u64::MAX`, so its waiters are all set.
 //!
 //! The table holds [`MAX_FENCE_WAITS`] waiters; past that a request is
-//! refused (the title sees `E_OUTOFMEMORY`). The thread holds the lock only
-//! to scan the table, never across a wait or a `SetEvent`.
+//! refused (the title sees `E_OUTOFMEMORY`). No lock is held across a
+//! D3D12 call or a `SetEvent`: the thread takes up to [`SCAN_BATCH`]
+//! waiters out of the table under the lock (their slots marked taken, so
+//! no one else fills them), reads their fences with the lock released,
+//! and puts back under the lock the ones that have not got there.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -30,8 +33,8 @@ pub(crate) const MAX_FENCE_WAITS: usize = 1_024;
 /// How long the thread sleeps between looks when no fence wakes it.
 pub(crate) const WATCH_POLL_MS: u32 = 20;
 
-/// The most events set in one scan; the rest wait for the next.
-const SETS_PER_SCAN: usize = 64;
+/// The most waiters one look takes out of the table.
+pub(crate) const SCAN_BATCH: usize = 64;
 
 /// One title event waiting for a fence value.
 #[derive(Debug)]
@@ -41,10 +44,21 @@ struct Waiter {
     event: usize,
 }
 
+/// A slot of the table.
+#[derive(Debug)]
+enum Slot {
+    /// Free for [`FenceWatch::add`].
+    Empty,
+    /// A waiter.
+    Waiting(Waiter),
+    /// The thread holds the slot's waiter while it reads its fence.
+    Taken,
+}
+
 /// What the device and the thread share.
 #[derive(Debug)]
 struct Shared {
-    waiters: Mutex<Vec<Option<Waiter>>>,
+    slots: Mutex<Vec<Slot>>,
     wake: Event,
     shutdown: AtomicBool,
 }
@@ -63,10 +77,10 @@ impl FenceWatch {
     /// [`GpuError::Os`] without an event; [`GpuError::Thread`] when the
     /// thread cannot start.
     pub(crate) fn new() -> Result<Self> {
-        let mut waiters = Vec::with_capacity(MAX_FENCE_WAITS);
-        waiters.resize_with(MAX_FENCE_WAITS, || None);
+        let mut slots = Vec::with_capacity(MAX_FENCE_WAITS);
+        slots.resize_with(MAX_FENCE_WAITS, || Slot::Empty);
         let shared = Arc::new(Shared {
-            waiters: Mutex::new(waiters),
+            slots: Mutex::new(slots),
             wake: Event::new()?,
             shutdown: AtomicBool::new(false),
         });
@@ -95,28 +109,34 @@ impl FenceWatch {
             set(event);
             return Ok(());
         }
+        // The clone is made before the lock: no D3D12 call under it.
+        let waiter = Waiter {
+            fence: fence.clone(),
+            value,
+            event,
+        };
         {
-            let mut waiters = lock(&self.shared.waiters);
-            let Some(free) = waiters.iter_mut().find(|w| w.is_none()) else {
+            let mut slots = lock(&self.shared.slots);
+            let Some(free) = slots.iter_mut().find(|s| matches!(s, Slot::Empty)) else {
                 return Err(GpuError::Full {
                     what: "the fence event table",
                     ceiling: MAX_FENCE_WAITS as u64,
                 });
             };
-            *free = Some(Waiter {
-                fence: fence.clone(),
-                value,
-                event,
-            });
+            *free = Slot::Waiting(waiter);
         }
         // SAFETY: asks a live fence to set our live event at `value`.
         unsafe { fence.SetEventOnCompletion(value, self.shared.wake.handle()) }
             .map_err(|e| GpuError::call("SetEventOnCompletion", &e))
     }
 
-    /// How many title events wait now.
+    /// How many title events wait now (those the thread is looking at
+    /// included).
     pub(crate) fn waiting(&self) -> usize {
-        lock(&self.shared.waiters).iter().flatten().count()
+        lock(&self.shared.slots)
+            .iter()
+            .filter(|s| !matches!(s, Slot::Empty))
+            .count()
     }
 }
 
@@ -131,10 +151,10 @@ impl Drop for FenceWatch {
     }
 }
 
-/// `table`, locked; every change is one assignment, so a poisoned lock is
+/// `slots`, locked; every change is one assignment, so a poisoned lock is
 /// used as it is.
-fn lock(table: &Mutex<Vec<Option<Waiter>>>) -> MutexGuard<'_, Vec<Option<Waiter>>> {
-    table.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock(slots: &Mutex<Vec<Slot>>) -> MutexGuard<'_, Vec<Slot>> {
+    slots.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Sets title event `event`, logging a failure.
@@ -144,40 +164,81 @@ fn set(event: usize) {
     }
 }
 
+/// Waiters taken out of the table for one look, with their slots.
+struct Batch {
+    taken: [Option<(usize, Waiter)>; SCAN_BATCH],
+    count: usize,
+}
+
 /// The thread: sets the events whose fences got there, until shutdown.
+/// It sleeps when a whole pass over the table found nothing more to look
+/// at than one batch.
 fn watch_loop(shared: &Shared) {
-    let mut reached = [0usize; SETS_PER_SCAN];
+    let mut batch = Batch {
+        taken: [const { None }; SCAN_BATCH],
+        count: 0,
+    };
+    let mut cursor = 0;
     while !shared.shutdown.load(Ordering::Acquire) {
-        let count = take_reached(shared, &mut reached);
-        for &event in &reached[..count] {
-            set(event);
-        }
-        if count < SETS_PER_SCAN
-            && let Err(error) = shared.wake.wait(WATCH_POLL_MS)
-        {
+        let (next, wrapped) = take_batch(shared, cursor, &mut batch);
+        cursor = next;
+        settle(shared, &mut batch);
+        if wrapped && let Err(error) = shared.wake.wait(WATCH_POLL_MS) {
             tracing::warn!(%error, "fence event wait failed");
         }
     }
 }
 
-/// Takes up to `out.len()` waiters whose fences reached their values, and
-/// writes their events to `out`; how many.
-fn take_reached(shared: &Shared, out: &mut [usize]) -> usize {
-    let mut waiters = lock(&shared.waiters);
-    let mut count = 0;
-    for slot in waiters.iter_mut() {
-        if count == out.len() {
-            break;
+/// Takes up to [`SCAN_BATCH`] waiters from slot `cursor` on into `batch`,
+/// marking their slots taken; the slot to start at next time, and whether
+/// the look reached the end of the table.
+fn take_batch(shared: &Shared, cursor: usize, batch: &mut Batch) -> (usize, bool) {
+    let mut slots = lock(&shared.slots);
+    let mut at = cursor.min(slots.len());
+    batch.count = 0;
+    while at < slots.len() && batch.count < SCAN_BATCH {
+        if matches!(slots[at], Slot::Waiting(_))
+            && let Slot::Waiting(waiter) = core::mem::replace(&mut slots[at], Slot::Taken)
+        {
+            batch.taken[batch.count] = Some((at, waiter));
+            batch.count += 1;
         }
-        let done = slot.as_ref().is_some_and(|w| {
+        at += 1;
+    }
+    let wrapped = at >= slots.len();
+    (if wrapped { 0 } else { at }, wrapped)
+}
+
+/// Reads the fences of `batch` with no lock held, puts back the waiters
+/// whose fences have not got there, and sets the events of the rest.
+fn settle(shared: &Shared, batch: &mut Batch) {
+    let mut reached = [false; SCAN_BATCH];
+    for (done, taken) in reached.iter_mut().zip(&batch.taken[..batch.count]) {
+        if let Some((_, waiter)) = taken {
             // SAFETY: reads a live fence the waiter holds.
-            let completed = unsafe { w.fence.GetCompletedValue() };
-            completed >= w.value
-        });
-        if done && let Some(waiter) = slot.take() {
-            out[count] = waiter.event;
-            count += 1;
+            *done = unsafe { waiter.fence.GetCompletedValue() } >= waiter.value;
         }
     }
-    count
+    // Waiters whose fences got there leave the lock with their fence
+    // references, which are released (a D3D12 call) after it.
+    let mut finished: [Option<Waiter>; SCAN_BATCH] = [const { None }; SCAN_BATCH];
+    {
+        let mut slots = lock(&shared.slots);
+        let pairs = reached.iter().zip(&mut batch.taken[..batch.count]);
+        for ((done, taken), out) in pairs.zip(finished.iter_mut()) {
+            let Some((at, waiter)) = taken.take() else {
+                continue;
+            };
+            if *done {
+                slots[at] = Slot::Empty;
+                *out = Some(waiter);
+            } else {
+                slots[at] = Slot::Waiting(waiter);
+            }
+        }
+    }
+    batch.count = 0;
+    for waiter in finished.into_iter().flatten() {
+        set(waiter.event);
+    }
 }
