@@ -2,27 +2,16 @@
 //! code calls them, on the real GPU (WARP when there is none; skipped when
 //! neither makes a device).
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
-
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device5, ID3D12Device11, ID3D12Fence};
 
 use super::*;
 use crate::xbox::live_objects;
 use crate::xbox::object::{E_NOINTERFACE, E_NOTIMPL, slot};
+use crate::xbox::testing::{Count, Query, Status, serial};
 
-/// One test at a time: they share the process's one device.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-type Query = extern "system" fn(This, *const GUID, *mut This) -> Hresult;
-type Count = extern "system" fn(This) -> u32;
-type Status = extern "system" fn(This) -> Hresult;
 type Create = extern "system" fn(This, u64, u32, *const GUID, *mut This) -> Hresult;
 type Value = extern "system" fn(This) -> u64;
 type Signal = extern "system" fn(This, u64) -> Hresult;
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// A device as `iid`, or `None` (skip) when no adapter makes one.
 fn create_as(iid: &GUID) -> Option<This> {

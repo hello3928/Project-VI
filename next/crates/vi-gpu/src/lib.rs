@@ -8,18 +8,27 @@
 //! - [`submit`]: pooled command lists and a queue that never waits.
 //! - [`breadcrumbs`]: per-command markers that survive a device removal,
 //!   and [`dred`] what D3D12 itself says then.
-//! - [`xbox`]: the D3D12.X objects the title holds (`d3d12_xs.dll`), as
-//!   far as device creation and object lifetimes go, and its export table.
+//! - [`buffer`]: host buffers standing for title buffer memory until
+//!   section heaps open, behind one seam.
+//! - [`shader`]: the translator seam pipelines are built through.
+//! - [`xbox`]: the D3D12.X objects the title holds (`d3d12_xs.dll`):
+//!   device, fences, queues, allocators, lists, descriptor heaps in title
+//!   memory, heaps and resources, root signatures, pipelines; and its
+//!   export table.
 //!
-//! What this crate does not do yet: pipelines, shaders, draws, resources
-//! placed in title memory, or present.
+//! What this crate does not do yet: bind the title's root arguments and
+//! descriptor tables to translated programs, graphics host pipelines,
+//! host textures (detiling), render targets and clears, indirect
+//! execution, page mappings, or present.
 
 pub mod breadcrumbs;
+pub mod buffer;
 pub mod descriptor;
 pub mod device;
 pub mod dred;
 mod error;
 mod os;
+pub mod shader;
 pub mod submit;
 pub mod xbox;
 

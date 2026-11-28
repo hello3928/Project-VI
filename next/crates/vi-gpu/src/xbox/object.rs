@@ -71,12 +71,39 @@ pub(crate) enum Kind {
     Device = 0,
     /// A fence.
     Fence = 1,
+    /// A command queue.
+    Queue = 2,
+    /// A command allocator.
+    Allocator = 3,
+    /// A command list.
+    List = 4,
+    /// A memory heap.
+    Heap = 5,
+    /// A resource.
+    Resource = 6,
+    /// A descriptor heap.
+    DescriptorHeap = 7,
+    /// A root signature.
+    RootSignature = 8,
+    /// A pipeline state.
+    Pipeline = 9,
 }
 
 /// How many kinds there are.
-pub(crate) const KINDS: usize = 2;
+pub(crate) const KINDS: usize = 10;
 
-const KIND_NAMES: [&str; KINDS] = ["device", "fence"];
+const KIND_NAMES: [&str; KINDS] = [
+    "device",
+    "fence",
+    "queue",
+    "allocator",
+    "list",
+    "heap",
+    "resource",
+    "descriptor heap",
+    "root signature",
+    "pipeline",
+];
 
 /// The header the title's code reads.
 #[repr(C)]
@@ -194,6 +221,53 @@ pub(crate) extern "system" fn release<T>(this: This) -> u32 {
         }
         left
     })
+}
+
+/// Calls `this`'s own `Release` (slot 2), as the title would.
+///
+/// # Safety
+/// `this` is a live object of ours holding a reference the caller gives
+/// up.
+pub(crate) unsafe fn release_through_table(this: This) -> u32 {
+    // SAFETY: promised by the caller: a live object, whose header starts
+    // with its table.
+    let table = unsafe { (*this).functions };
+    // SAFETY: every table has slot 2, `Release`.
+    let function = unsafe { table.wrapping_add(2).read() };
+    // SAFETY: slot 2 of every table is `extern "system" fn(This) -> u32`.
+    let release: extern "system" fn(This) -> u32 = unsafe { core::mem::transmute(function) };
+    release(this)
+}
+
+/// A reference to another object of ours, taken when made and given back
+/// through the object's own `Release` when dropped.
+#[derive(Debug)]
+pub(crate) struct Held(This);
+
+// SAFETY: reference counts are atomic and our objects' methods are safe to
+// call from any thread; the value holds nothing else.
+unsafe impl Send for Held {}
+// SAFETY: as above.
+unsafe impl Sync for Held {}
+
+impl Held {
+    /// A new reference to the live object `this`.
+    pub(crate) fn new(this: This) -> Self {
+        add_ref(this);
+        Self(this)
+    }
+
+    /// The object.
+    pub(crate) fn this(&self) -> This {
+        self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: the reference `new` took, given back once.
+        unsafe { release_through_table(self.0) };
+    }
 }
 
 /// Hands `found` out through `out` with a new reference, or writes null

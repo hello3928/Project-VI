@@ -115,6 +115,12 @@ impl CommandPool {
         })
     }
 
+    /// The device its lists are made on.
+    #[must_use]
+    pub fn device(&self) -> &ID3D12Device {
+        &self.device
+    }
+
     /// The breadcrumb words of its lists.
     #[must_use]
     pub fn breadcrumbs(&self) -> &Arc<BreadcrumbBuffer> {
