@@ -5,7 +5,7 @@ How a title texture (its memory in the console's layout: swizzle mode, mips, arr
 ## The path today
 
 1. **Layout.** When the title makes a texture (`vi-gpu/src/xbox/resource.rs`), its console layout comes from the description (`xbox/layout.rs`): the layout field is `0x100 | mode`, 1 for linear, or 0 for the library's pick (linear for 1D, `64KB_Z_X` for depth, `64KB_R_X` for render targets, `4KB_S` otherwise, the old runtime's rule; `vi-hle`'s `XGSuggestSwizzleMode` gives the same). `vi-formats::Layout` places every mip and slice as addrlib does: block sizes, mip tails, arrays, thick and thin 3D, BC formats as 4x4 blocks of 8 or 16 bytes. Formats it does not lay out (two-plane depth with stencil, video formats) are packed and never uploaded.
-2. **Home.** The texture gets a committed host texture of the same shape (`xbox/textures.rs::host_desc`): the console's format number where PC has one, depth formats as typeless, render-target, depth and UAV flags. Its title memory stays where the title put it.
+2. **Home.** The texture gets a committed host texture of the same shape (`xbox/textures.rs::host_desc`): the console's format number where PC has one, depth formats as typeless, render-target, depth and UAV flags. A format the host cannot render to or write is held wider (`xbox/formats.rs`, `widen.rs`). A depth texture that also asks for UAV (D3D12 refuses both; 315 of the title's 16-bit shadow maps do) gets a colour twin, made at its first UAV view, which its UAV views write; copies through a buffer keep the two the same where the use changes (`texture/twin.rs`). In a 6-minute run none of them was yet used either way. Its title memory stays where the title put it.
 3. **When it is uploaded.** Before a list uses it (a view a draw binds, a target, a present copy), `TextureStates::require` asks `HostTexture::check`: a new texture, or one whose memory the host wrote for the title (file reads and `DirectStorage` report through the write observer), is uploaded; any other is hashed at most once a frame, within 32 MiB of hashing a frame, and uploaded when the hash moved. A texture the GPU wrote is not compared again until the title's memory is reported written. Uploads are recorded on the title's thread, on the list that uses the texture.
 4. **Detiling.** By the GPU pass (`vi-gpu/src/detile.rs`, `vi-formats/src/detile.rs`) when the texture's memory lies in a section a title buffer has opened as a heap: a compute program reads the tiled bytes in place over PCIe and writes linear rows into a video-memory buffer, which `CopyTextureRegion` copies into the texture. Otherwise on the CPU (`vi-formats/src/copy.rs`) into an upload buffer made for the upload.
 5. **Views.** An image view (`T#`) becomes an SRV or UAV of the host texture with the view's dimension, mips, slices and component selects, in the *texture's* format (`xbox/image_views.rs`).
@@ -42,7 +42,7 @@ So nothing on screen depends on texture data yet; the streamed textures of the m
 
 ## Wrong
 
-- **Depth with UAV.** 312 of the title's depth textures ask for depth and unordered access together, which D3D12 refuses; the host drops UAV, so a UAV view of one fails. (Resource descriptions; noted for that work.)
+Nothing known.
 
 ## `BCPack` tables
 

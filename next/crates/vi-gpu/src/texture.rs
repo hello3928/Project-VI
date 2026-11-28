@@ -24,6 +24,7 @@
 //! holds zeros until the GPU writes it, logged once per texture. GPU
 //! writes are not copied back to title memory.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use vi_formats::{Layout, LinearPitch, Subresource, SurfaceDesc};
@@ -43,6 +44,9 @@ use crate::submit::reclaim::Lists;
 use crate::widen::Widening;
 
 mod on_gpu;
+pub mod twin;
+
+pub use twin::DepthTwin;
 
 /// The most subresources an upload covers.
 pub const MAX_SUBRESOURCES: usize = 256;
@@ -73,6 +77,10 @@ pub struct HostTexture {
     /// The pool lists whose recordings used it, as bits
     /// (`crate::submit::Lists`): a released texture waits for them.
     users: AtomicU64,
+    /// Its unordered access views write a twin ([`HostTexture::with_twin`]).
+    wants_twin: bool,
+    /// The twin, once the first such view is made.
+    twin: OnceLock<Option<DepthTwin>>,
 }
 
 // SAFETY: a free-threaded COM object, plain data and atomics.
@@ -131,7 +139,48 @@ impl HostTexture {
             checked: AtomicU64::new(0),
             refused: AtomicBool::new(false),
             users: AtomicU64::new(0),
+            wants_twin: false,
+            twin: OnceLock::new(),
         })
+    }
+
+    /// It, as a depth texture the title also writes through unordered
+    /// access views: they write its twin ([`DepthTwin`]), made at the
+    /// first. A format with no twin is left as it is.
+    #[must_use]
+    pub fn with_twin(mut self) -> Self {
+        let format = u32::try_from(self.desc.Format.0).unwrap_or(0);
+        self.wants_twin = twin::twin_format(format).is_some();
+        self
+    }
+
+    /// Whether unordered access views of it write a twin.
+    #[must_use]
+    pub fn wants_twin(&self) -> bool {
+        self.wants_twin
+    }
+
+    /// Its twin, made now if it is not yet; `None` when it takes none or
+    /// D3D12 refused it (logged once). The flag says whether it was made
+    /// by this call.
+    pub fn twin(&self, device: &ID3D12Device) -> (Option<&DepthTwin>, bool) {
+        if !self.wants_twin {
+            return (None, false);
+        }
+        let mut made = false;
+        let twin = self.twin.get_or_init(|| {
+            made = true;
+            DepthTwin::new(device, &self.desc)
+                .inspect_err(|error| tracing::warn!(%error, "a depth texture got no writable twin"))
+                .ok()
+        });
+        (twin.as_ref(), made && twin.is_some())
+    }
+
+    /// Its twin, if one was made.
+    #[must_use]
+    pub fn made_twin(&self) -> Option<&DepthTwin> {
+        self.twin.get().and_then(Option::as_ref)
     }
 
     /// A recording on one of `lists` uses it (`crate::submit::reclaim`).

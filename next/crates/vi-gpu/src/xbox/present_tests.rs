@@ -202,6 +202,12 @@ fn record(list: This, handle: u64, pipeline: This, draw: bool) {
 
 /// The host texture's pixels, read back through `queue`.
 fn read_back(queue: This, texture: &HostTexture) -> Vec<u8> {
+    read_resource(queue, texture.resource(), texture.desc())
+}
+
+/// The first subresource of `resource` (described by `desc`, in the
+/// common state), read back through `queue`.
+fn read_resource(queue: This, resource: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Vec<u8> {
     // SAFETY: a live queue of the test's.
     let body = unsafe { crate::xbox::queue::body(queue) };
     let gpu = body.device().gpu();
@@ -211,7 +217,7 @@ fn read_back(queue: This, texture: &HostTexture) -> Vec<u8> {
     // SAFETY: one footprint of a live texture's description.
     unsafe {
         gpu.device().GetCopyableFootprints(
-            texture.desc(),
+            desc,
             0,
             1,
             0,
@@ -225,7 +231,7 @@ fn read_back(queue: This, texture: &HostTexture) -> Vec<u8> {
     let mut recording = gpu.recording().unwrap();
     let list = recording.list().clone();
     let to_source = crate::xbox::textures::resource_transition(
-        texture.resource(),
+        resource,
         windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
     );
@@ -234,11 +240,11 @@ fn read_back(queue: This, texture: &HostTexture) -> Vec<u8> {
         crate::CommandKind::Copy,
         crate::ShaderHashes::default(),
         |l| {
-            copy(l, texture.resource(), &buffer, footprint);
+            copy(l, resource, &buffer, footprint);
         },
     );
     let back = crate::xbox::textures::resource_transition(
-        texture.resource(),
+        resource,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
     );
@@ -602,3 +608,6 @@ fn a_texture_the_host_holds_wider_is_detiled_into_its_wider_texels() {
     }
     release(device, 1);
 }
+
+#[path = "twin_tests.rs"]
+mod twin;
