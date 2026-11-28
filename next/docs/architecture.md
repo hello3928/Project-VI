@@ -117,6 +117,7 @@ Title threads are host threads, as now. Our own work runs on a fixed set of thre
 - Every pool has a ceiling and reports its size in one diagnostics line per second.
 - A warning that can repeat is counted and logged once per second with its count, never once per occurrence (the 374,000 heap warnings in 30 seconds are a lesson).
 - A crash, a panic or a GPU failure is written to `crashes.log` with the module and offset, and the last GPU commands.
+- `PVI_FRAME_TIMING=1` adds the frame breakdown to the ten-second lines, in every build: frame lengths (median, 90th percentile, longest), spans of our own work per frame (present, submission, binding, texture checks, hashes and uploads, pipeline builds, mapping lookups), the GPU's time on our lists from timestamps, every console export and D3D12.X method by time, and a sampling profiler's view of which threads use the CPU and in which module (`vi_core::timing`, `vi_gpu::timing`, `apps/vi-cli/src/profile.rs`). Unset, it costs one load per span.
 
 ## What carries over
 

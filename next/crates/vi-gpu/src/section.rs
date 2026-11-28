@@ -11,7 +11,12 @@
 //! sees, with no copy in or out.
 //!
 //! The mapping is found with `VirtualQuery` (`crate::os::mapping_of`),
-//! because `vi-memory`'s heap objects belong to its own device. A mapping
+//! because `vi-memory`'s heap objects belong to its own device. That walk
+//! costs about as much as the mapping is large (tens of milliseconds for
+//! a mapping of gigabytes), so memory that lies in a mapping open already
+//! is found in the open table instead, asking the system nothing: while
+//! a mapping is open its memory is not freed (below), so its extent
+//! stays what it was when it was opened. A mapping
 //! is opened once, while some title buffer in it lives: [`SectionHeaps`]
 //! counts the buffers that use each and forgets the heap when the last
 //! goes (lists in flight keep it through their own references), so memory
@@ -237,6 +242,9 @@ impl SectionHeaps {
     /// mapping of at most [`MAX_SECTION_HEAP_BYTES`]; [`GpuError::Full`]
     /// at [`MAX_SECTION_HEAPS`]; [`GpuError::Call`] when D3D12 refuses.
     pub fn open(&self, at: u64, len: u64) -> Result<(Arc<SectionBuffer>, bool)> {
+        if let Some(found) = self.use_holding(at, len) {
+            return Ok((found, false));
+        }
         let (base, bytes) = mapping(at, len)?;
         if let Some(found) = self.use_open(base, bytes) {
             return Ok((found, false));
@@ -311,12 +319,23 @@ impl SectionHeaps {
     }
 
     /// The mapping holding title memory `at..at + len` if it is open
-    /// already, counted once more; never opens one. Give it back with
-    /// [`SectionHeaps::release`].
+    /// already, counted once more; never opens one, and asks the system
+    /// nothing. Give it back with [`SectionHeaps::release`].
     #[must_use]
     pub fn use_existing(&self, at: u64, len: u64) -> Option<Arc<SectionBuffer>> {
-        let (base, bytes) = mapping(at, len).ok()?;
-        self.use_open(base, bytes)
+        self.use_holding(at, len)
+    }
+
+    /// The open mapping that holds all of `at..at + len`, counted once
+    /// more.
+    fn use_holding(&self, at: u64, len: u64) -> Option<Arc<SectionBuffer>> {
+        let mut open = self.lock();
+        let entry = open
+            .iter_mut()
+            .flatten()
+            .find(|o| o.buffer.offset_of(at, len).is_some())?;
+        entry.users += 1;
+        Some(Arc::clone(&entry.buffer))
     }
 
     /// The open mapping that holds all of title memory `at..at + len`, not
@@ -415,6 +434,7 @@ fn use_in(open: &mut [Option<Open>], base: u64, bytes: u64) -> Option<Arc<Sectio
 /// The committed mapping that holds all of `at..at + len`: its base and
 /// length.
 fn mapping(at: u64, len: u64) -> Result<(u64, u64)> {
+    let _timed = crate::timing::SECTION_QUERY.start();
     let refused = GpuError::OutOfRange {
         what: "title memory opened as a heap",
         value: at,
@@ -428,4 +448,63 @@ fn mapping(at: u64, len: u64) -> Result<(u64, u64)> {
         return Err(refused);
     }
     Ok((base, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    use super::*;
+    use crate::{AdapterChoice, HostDevice};
+
+    /// Committed memory of our own, released on drop.
+    struct Committed(usize);
+
+    impl Drop for Committed {
+        fn drop(&mut self) {
+            let at: *mut core::ffi::c_void = core::ptr::with_exposed_provenance_mut(self.0);
+            // SAFETY: memory this test reserved, released once.
+            unsafe { VirtualFree(at, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn memory_in_an_open_mapping_is_found_in_the_table() {
+        let Ok(host) = HostDevice::new(AdapterChoice::Hardware) else {
+            return;
+        };
+        let heaps = SectionHeaps::new(host.device()).expect("the table");
+        let bytes: usize = 4 << 20;
+        // SAFETY: a fresh allocation anywhere; no preconditions.
+        let at = unsafe {
+            VirtualAlloc(
+                core::ptr::null(),
+                bytes,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!at.is_null());
+        let memory = Committed(at.expose_provenance());
+        let base = memory.0 as u64;
+        let Ok((opened, fresh)) = heaps.open(base + 4096, 4096) else {
+            return;
+        };
+        assert!(fresh);
+        assert_eq!((opened.base(), opened.bytes()), (base, bytes as u64));
+        let found = heaps.use_existing(base + (1 << 20), 1 << 20).expect("open");
+        assert!(Arc::ptr_eq(&found, &opened));
+        let (again, fresh) = heaps.open(base + (2 << 20), 64).expect("open");
+        assert!(!fresh && Arc::ptr_eq(&again, &opened));
+        assert!(heaps.use_existing(base + bytes as u64 - 8, 16).is_none());
+        assert_eq!(heaps.counts().users, 3);
+        for buffer in [found, again, Arc::clone(&opened)] {
+            drop(heaps.release(&buffer));
+        }
+        assert_eq!(heaps.counts().heaps, 0, "the last release forgets it");
+        drop(opened);
+        drop(memory);
+    }
 }

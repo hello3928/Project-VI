@@ -6,7 +6,9 @@
 //! - [`queue`]: the queue, its fence, and the completion thread that
 //!   follows the fence and reports a device removal.
 //! - [`reclaim`]: when what lists may read is free to use again.
+//! - `gpu_clock`: the lists' timestamps, while timing is on.
 
+mod gpu_clock;
 pub mod pool;
 pub mod queue;
 pub mod reclaim;

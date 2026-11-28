@@ -161,6 +161,8 @@ pub(crate) extern "system" fn present(
     _parameters: *const u8,
 ) -> Hresult {
     guard(E_UNEXPECTED, || {
+        crate::timing::FRAMES.frame_ended();
+        let _timed = crate::timing::PRESENT.start();
         // SAFETY: the title calls the method on one of our live queues.
         let queue = unsafe { crate::xbox::queue::body(this) };
         let gpu = queue.device().gpu();
@@ -340,8 +342,10 @@ fn copy_and_present(
     // swap chain shows at most one frame per vertical blank either way.
     let sync = u32::from(crate::xbox::frame::pacing().vsync());
     tracing::trace!(index, sync, "present");
+    let timed = crate::timing::PRESENT_DXGI.start();
     // SAFETY: presents a live swap chain.
     let result = unsafe { presenter.swap.Present(sync, DXGI_PRESENT(0)) };
+    drop(timed);
     result
         .ok()
         .map_err(|e| GpuError::call("IDXGISwapChain::Present", &e))

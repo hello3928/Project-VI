@@ -57,6 +57,7 @@ pub mod window;
 pub mod xg;
 
 pub use binding::HleResolver;
+pub use boundary::{EXPORT_SLOTS, EXPORT_TIMES};
 pub use error::HleError;
 pub use files::drives::{Access, DriveError, DriveMap};
 pub use handles::{HandleError, HandleTable, MAX_TITLE_HANDLES, TitleHandle};

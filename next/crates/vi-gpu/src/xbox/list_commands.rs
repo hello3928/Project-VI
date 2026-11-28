@@ -283,8 +283,11 @@ pub(crate) fn run(
                 .pipeline
                 .as_ref()
                 .map_or(core::ptr::null_mut(), Held::this);
+            let requested = crate::timing::PIPELINE_REQUEST.start();
             // SAFETY: the list holds the pipeline it set.
-            let Ok(build) = (unsafe { pipeline::request(pipeline) }) else {
+            let build = unsafe { pipeline::request(pipeline) };
+            drop(requested);
+            let Ok(build) = build else {
                 return false;
             };
             let compute = kind == CommandKind::Dispatch;
@@ -294,7 +297,10 @@ pub(crate) fn run(
             else {
                 return false;
             };
-            if let Err(why) = bind::bind(gpu, recording, draw, &build, values) {
+            let bound = crate::timing::BIND.start();
+            let binding = bind::bind(gpu, recording, draw, &build, values);
+            drop(bound);
+            if let Err(why) = binding {
                 gpu.note_unbound(&why);
                 return false;
             }

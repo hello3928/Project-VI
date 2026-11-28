@@ -12,10 +12,14 @@
 //! the thread's last error, and reading NUL-terminated strings the title
 //! passes, bounded so a missing terminator is an error, not a scan of the
 //! whole address space.
+//!
+//! With `PVI_FRAME_TIMING` set (`vi_core::timing`), the guard also times
+//! every export by name into [`EXPORT_TIMES`], which the runner reports.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use vi_core::RateLimited;
+use vi_core::timing::{CallKey, Calls};
 use windows_sys::Win32::Foundation::{ERROR_INTERNAL_ERROR, GetLastError, SetLastError};
 use windows_sys::core::BOOL;
 
@@ -28,16 +32,25 @@ pub(crate) const FALSE: BOOL = 0;
 static PANICKED: RateLimited =
     RateLimited::new("an export panicked; the title got its failure value");
 
+/// Slots of [`EXPORT_TIMES`]: more than the exports that run through the
+/// guard.
+pub const EXPORT_SLOTS: usize = 1_024;
+
+/// Every guarded export's calls and time, by name, while timing is on.
+pub static EXPORT_TIMES: Calls<EXPORT_SLOTS> = Calls::new();
+
 /// Runs an export's `body`; a panic becomes `failure` with
 /// `ERROR_INTERNAL_ERROR` as the last error, and never unwinds into the
-/// caller.
+/// caller. Timed as `name` while timing is on.
 pub(crate) fn guard<R>(name: &'static str, failure: R, body: impl FnOnce() -> R) -> R {
-    catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|_| {
-        if let Some(count) = PANICKED.tick() {
-            tracing::error!(export = name, count, "{}", PANICKED.message());
-        }
-        set_last_error(ERROR_INTERNAL_ERROR);
-        failure
+    EXPORT_TIMES.time(CallKey { name, line: 0 }, || {
+        catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|_| {
+            if let Some(count) = PANICKED.tick() {
+                tracing::error!(export = name, count, "{}", PANICKED.message());
+            }
+            set_last_error(ERROR_INTERNAL_ERROR);
+            failure
+        })
     })
 }
 

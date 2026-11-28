@@ -103,6 +103,7 @@ impl HostTexture {
         surface: Option<SurfaceDesc>,
         widening: Option<Widening>,
     ) -> Result<Self> {
+        let _timed = crate::timing::TEXTURE_MAKE.start();
         let props = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -229,6 +230,7 @@ impl HostTexture {
     /// was not hashed in `frame` and `budget` (bytes left to hash in the
     /// frame, taken from) allows.
     pub fn check(&self, frame: u64, budget: &AtomicU64) -> bool {
+        let _timed = crate::timing::TEXTURE_CHECK.start();
         if self.gpu_written.load(Ordering::Acquire) {
             return false;
         }
@@ -250,6 +252,7 @@ impl HostTexture {
 
     /// The hash of its title bytes.
     fn title_hash(&self) -> u64 {
+        let _timed = crate::timing::TEXTURE_HASH.start();
         shader_hash(self.title_bytes())
     }
 
@@ -267,44 +270,67 @@ impl HostTexture {
     /// Records the upload of its title bytes into `list`, the host
     /// texture in the copy-destination state; the staging buffer, which
     /// must live until the list has run. `None` when there is nothing to
-    /// upload (a layout `vi-formats` cannot address, logged once).
+    /// upload: a layout `vi-formats` cannot address, or one whose
+    /// footprints the host texture's do not hold (past
+    /// [`MAX_UPLOAD_BYTES`] or [`MAX_SUBRESOURCES`], or a subresource that
+    /// does not detile into them). Such a texture is refused until its
+    /// title memory changes again, logged once: an upload that cannot be
+    /// made is not tried at every use.
     ///
     /// # Errors
-    /// [`GpuError::Call`] when D3D12 refuses the staging buffer;
-    /// [`GpuError::OutOfRange`] past [`MAX_UPLOAD_BYTES`] or
-    /// [`MAX_SUBRESOURCES`].
+    /// [`GpuError::Call`] when D3D12 refuses the staging buffer or its
+    /// mapping.
     pub fn upload(
         &self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
     ) -> Result<Option<ID3D12Resource>> {
+        let _timed = crate::timing::UPLOAD_CPU.start();
         let Some(layout) = self.layout.as_ref().filter(|l| l.is_addressable()) else {
-            if !self.refused.swap(true, Ordering::Relaxed) {
-                tracing::debug!(
-                    title = self.title,
-                    "a texture in a layout not detiled on the CPU"
-                );
-            }
-            self.changed.store(false, Ordering::Release);
+            self.refuse(&"a texture in a layout not detiled on the CPU");
             return Ok(None);
         };
         let mut footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); MAX_SUBRESOURCES];
-        let (count, total) = self.footprints(device, layout, &mut footprints)?;
+        let (count, total) = match self.footprints(device, layout, &mut footprints) {
+            Ok(found) => found,
+            Err(error) => {
+                self.refuse(&error);
+                return Ok(None);
+            }
+        };
         let staging = staging_buffer(device, total)?;
         let hash = self.title_hash();
-        fill(
+        let filled = fill(
             &staging,
             layout,
             self.title_bytes(),
             &footprints[..count],
             self.widening,
-        )?;
+        );
+        if let Err(error) = filled {
+            if let GpuError::Call { .. } = error {
+                return Err(error);
+            }
+            // Nothing was recorded: the staging buffer goes now.
+            self.hash.store(hash, Ordering::Release);
+            self.refuse(&error);
+            return Ok(None);
+        }
         for (index, footprint) in footprints[..count].iter().enumerate() {
             copy(list, &self.resource, &staging, index, footprint);
         }
         self.hash.store(hash, Ordering::Release);
         self.changed.store(false, Ordering::Release);
         Ok(Some(staging))
+    }
+
+    /// Uploads of it are refused, for `why`, until its title memory is
+    /// changed again ([`HostTexture::mark_changed`]); logged once.
+    fn refuse(&self, why: &dyn core::fmt::Display) {
+        if !self.refused.swap(true, Ordering::Relaxed) {
+            tracing::debug!(title = self.title, %why, "a texture is not uploaded");
+        }
+        self.changed.store(false, Ordering::Release);
     }
 
     /// D3D12's copyable footprints of every subresource; how many, and
@@ -349,8 +375,13 @@ impl HostTexture {
     }
 }
 
+#[cfg(test)]
+#[path = "texture_tests.rs"]
+mod tests;
+
 /// An upload buffer of `bytes`.
 fn staging_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource> {
+    let _timed = crate::timing::STAGING.start();
     let props = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_UPLOAD,
         ..Default::default()

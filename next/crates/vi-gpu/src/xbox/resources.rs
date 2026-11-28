@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use vi_core::RateLimited;
 
-use crate::buffer::BufferHome;
+use crate::buffer::{BufferHome, HostBuffer};
 use crate::descriptor::ResourceId;
 use crate::error::{GpuError, Result};
 use crate::submit::reclaim::{Holders, Lists, Stamp};
@@ -344,19 +344,14 @@ impl Resources {
         count
     }
 
-    /// Copies the title's bytes of live buffer `key` into its home, if it
-    /// is a copied one; the bytes copied.
-    pub(crate) fn copy_in(&self, key: ResourceKey) -> u64 {
-        let Some(Home::Buffer(home)) = self.live(key).and_then(|e| e.home.as_ref()) else {
-            return 0;
-        };
-        if home.is_zero_copy() {
-            return 0;
+    /// The copied home of live buffer `key`, for its bytes to be copied in
+    /// with this table's lock let go (`crate::xbox::gpu::Gpu::copy_in`);
+    /// `None` for a stale key, a texture or a section home.
+    pub(crate) fn copied_home(&self, key: ResourceKey) -> Option<Arc<HostBuffer>> {
+        match self.live(key)?.home.as_ref()? {
+            Home::Buffer(BufferHome::Copied(host)) => Some(Arc::clone(host)),
+            Home::Buffer(BufferHome::Section { .. }) | Home::Texture(_) => None,
         }
-        // SAFETY: the entry is live, so its resource (and the title memory
-        // it holds) is alive: a resource leaves the table before its
-        // memory is freed, under this table's lock, which the caller holds.
-        unsafe { home.copy_in() }
     }
 
     /// Live resources, released host objects kept for the GPU.
@@ -395,5 +390,28 @@ mod tests {
         table.remove(second);
         table.remove(second);
         assert_eq!(table.counts(), (0, 0));
+    }
+    #[test]
+    fn only_a_live_copied_buffer_has_a_copied_home() {
+        let Ok(host) = crate::HostDevice::new(crate::AdapterChoice::Hardware) else {
+            return;
+        };
+        let title = vec![3_u8; 4096];
+        let at = title.as_ptr().expose_provenance();
+        // SAFETY: `title` outlives the home, which copies nothing here.
+        let copied = unsafe { HostBuffer::new(host.device(), at, 4096) }.unwrap();
+        let copied = Home::Buffer(BufferHome::Copied(Arc::new(copied)));
+        let mut table = Resources::default();
+        let buffer = table
+            .add(at as u64, 4096, Shape::Buffer, Some(copied))
+            .unwrap();
+        let none = table.add(0x1000, 0x100, Shape::Buffer, None).unwrap();
+        let home = table.copied_home(buffer).expect("a copied home");
+        assert_eq!(home.title_address(), at as u64);
+        assert!(table.copied_home(none).is_none());
+        table.remove(buffer);
+        assert!(table.copied_home(buffer).is_none(), "a stale key");
+        drop(home);
+        drop(title);
     }
 }

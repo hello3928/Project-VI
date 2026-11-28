@@ -19,7 +19,12 @@ vi-gpu.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 tracing.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_Console"] }
+# The console's Ctrl+C; the profiler's thread and module queries.
+windows-sys = { workspace = true, features = [
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true
