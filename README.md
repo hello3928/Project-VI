@@ -87,7 +87,7 @@ Project VI is being rewritten from scratch in [`next/`](next/), designed around 
 | M1 | Load: map the title, bind every import | ✅ | All 924 imports of the title and its DLLs bind |
 | M2 | Memory: one copy shared by CPU and GPU | ✅ | Works at full PCIe speed (25.9 GB/s in, 23.7 GB/s out), no leak across process exit; remaps never leave a gap another thread can fault in |
 | M3 | Boot: the title runs to its first window | ✅ | The title runs its frame loop and presents steadily at about 29 fps (3,298 frames over 113 s, no device removal), crash-free over 12 runs in a row |
-| M4 | Shaders: translate the title's programs | 🟡 | Decode 100 %, structuring 96.5 %, HLSL 70.5 % (below) |
+| M4 | Shaders: translate the title's programs | 🟡 | Decode 100 %, structuring 96.5 %, HLSL that DXC validates 70.0 % (below) |
 | M5 | First frames: menus at 30 fps | 🟡 | The title's first graphics pipelines build and draw, 3 draws a frame, then 21 after its first scene load (at 2 to 3.5 minutes), at 30 fps; three 6-minute runs in a row end with no crash. The next compute program waits on M4 |
 | M6 | The world, measured against the current runtime | ❌ | |
 | M7 | Replace the current runtime | ❌ | |
@@ -99,9 +99,9 @@ Project VI is being rewritten from scratch in [`next/`](next/), designed around 
 | Imports bound (`pvi-next run`) | 924 / 924 | `████████████████████` 100 % |
 | Shader programs decoded | 26,698 / 26,698 | `████████████████████` 100 % |
 | Shader programs structured | 25,762 / 26,698 | `███████████████████░` 96.5 % |
-| Shader programs translated to HLSL | 17,983 / 25,516 | `██████████████░░░░░░` 70.5 % |
+| Shader programs translated to HLSL that DXC validates | 17,850 / 25,516 | `██████████████░░░░░░` 70.0 % |
 
-The shader counts come from the user's own shader pack, over every program in it. DXC compiles and validates 2,162 of a sample of 2,164 translated programs (600 per stage); a full DXC pass takes over 2 hours and is still to run. Mesh programs went from 0 to 7,246 of 8,291. The largest refusals left are divergent scalar joins (661), wave-wide tests across the two halves of a 64-lane wave (619) and `s_wqm_b64` (416).
+The shader counts come from the user's own shader pack, over every program in it, and the full DXC pass (every translated program compiled and validated; 2 hours on 8 threads). Per stage: compute 451 of 1,529 (wave32) and 655 of 1,151 (wave64), mesh 6,522 of 8,291, pixel 285 of 1,121 (wave32) and 8,073 of 10,916 (wave64), vertex 1,864 of 2,118; one pixel program fails validation (a loop DXC finds no exit from). 724 mesh programs are refused for outputs over the validator's 32 KiB: every parameter row up to the highest is declared so that the pixel program links, and 600 of them would fit with the rows they write alone. The largest refusals left are wave tests of masks that hold lanes outside EXEC (3,106), wave tests across the two halves of a 64-lane wave (802) and the mesh output size (724).
 
 ### Crates
 
@@ -186,7 +186,7 @@ The title caps itself at **30 fps**, so the target is **33.3 ms a frame**. Measu
 - [x] **PGO trained on game runs:** the profile is written before the title's process ends
 - [x] **Rewrite from scratch** in [`next/`](next/): architecture, coding standard, the workspace (M0); one memory shared by CPU and GPU, proven on the RTX 3060 (M2)
 - [x] **Rewrite: load and boot** (M1, M3): every import binds; the title boots crash-free and presents steadily
-- [ ] **Rewrite: shaders** (M4): structuring at 96.5 %, HLSL at 70.5 %, the full DXC pass and the remaining refusals next
+- [ ] **Rewrite: shaders** (M4): structuring at 96.5 %, HLSL that DXC validates at 70.0 %, the remaining refusals next
 
 ### Project VI: next
 
