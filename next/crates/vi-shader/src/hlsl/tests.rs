@@ -430,3 +430,21 @@ fn refusals_are_typed() {
     assert_eq!(r.map(|_| ()), Err(Refusal::Entry(crate::ir::Reg::vgpr(9))));
     let _ = NULL;
 }
+
+#[test]
+fn an_unset_vgpr_that_lanes_only_keep_reads_as_zero() {
+    // v_cmpx_eq_u32 0, v2; v_mov_b32 v9, v2; v_mov_b32 v5, v9: the lanes
+    // outside EXEC keep v9's entry value, which nothing then reads.
+    let p = compute(
+        lanes_program(&[
+            asm::vopc(op::V_CMPX_EQ_U32, int(0), 2),
+            asm::vop1(op::V_MOV_B32, 9, v(2)),
+            asm::vop1(op::V_MOV_B32, 5, v(9)),
+        ]),
+        WaveSize::Wave32,
+        32,
+        0,
+    );
+    let t = ok(&p, Options::default());
+    compile(&t);
+}

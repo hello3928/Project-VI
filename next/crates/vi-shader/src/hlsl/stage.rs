@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::emit::{Cx, OpOut};
+use super::emit::{Cx, OpOut, Reader};
 use super::interface::{HostConstant, MeshLimits, PixelOutput, Stage, UserSource, VertexInput};
 use super::text::hex;
 use super::{MAX_USER_DWORDS, Refusal, bools, valu};
@@ -279,6 +279,13 @@ fn vs_vgpr(cx: &mut Cx<'_>, inputs: &[crate::container::VsInput], n: u8) -> Opti
 }
 
 /// Assigns every value read on entry from its host source.
+///
+/// A VGPR with no host source that only reaches code as an old value
+/// (what a guarded write keeps in the lanes it skips, or a phi argument)
+/// is one the compiler merely carries along: in those lanes the register
+/// was never written, the console leaves it undefined, and it reads as 0.
+/// One an op reads as a source is a system value the stage would have to
+/// supply; it stays unassigned, and [`Refusal::Entry`] names it.
 pub(super) fn entry_values(cx: &mut Cx<'_>) -> Result<(), Refusal> {
     let inputs = cx.p.ir.inputs().to_vec();
     for u in inputs {
@@ -291,7 +298,11 @@ pub(super) fn entry_values(cx: &mut Cx<'_>) -> Result<(), Refusal> {
                 .reg
                 .sgpr_number()
                 .and_then(|n| sgpr_entry(cx, u16::from(n))),
-            RegFile::Vector => u.reg.vgpr_number().and_then(|n| vgpr_entry(cx, n)),
+            RegFile::Vector => u
+                .reg
+                .vgpr_number()
+                .and_then(|n| vgpr_entry(cx, n))
+                .or_else(|| (!read_as_source(cx, u.value)).then(|| "0u".to_owned())),
         };
         if let Some(e) = expr {
             let name = cx.name_def(u.value)?;
@@ -299,6 +310,19 @@ pub(super) fn entry_values(cx: &mut Cx<'_>) -> Result<(), Refusal> {
         }
     }
     Ok(())
+}
+
+/// Whether an op reads `v` as a source, or a branch decides on it (rather
+/// than only keeping it or merging it in a phi).
+fn read_as_source(cx: &Cx<'_>, v: ValueId) -> bool {
+    let ir = cx.p.ir;
+    cx.readers_of(v).iter().any(|r| match *r {
+        Reader::Op(at) => ir
+            .op(at)
+            .is_some_and(|op| ir.reads(op).iter().any(|u| u.value == v)),
+        Reader::Branch(_) => true,
+        Reader::Phi(_) => false,
+    })
 }
 
 /// The attribute row an interpolation attribute index reads.
