@@ -15,6 +15,7 @@ StructuredBuffer<uint> vi_sampler_slots : register(t1, space1);
 StructuredBuffer<uint2> vi_pages : register(t2, space1);
 StructuredBuffer<uint> vi_view_strides : register(t3, space1);
 StructuredBuffer<uint> vi_fixed_samplers : register(t4, space1);
+StructuredBuffer<uint> vi_written_slots : register(t5, space1);
 static uint vi_lane;
 uint vi_ud(uint d) { return vi_user[d >> 2][d & 3u]; }
 uint vi_hc(uint d) { return vi_host[d >> 2][d & 3u]; }
@@ -51,6 +52,18 @@ uint vi_clz64(uint64_t x) {
   return hi != 0u ? 31u - firstbithigh(hi) : (lo != 0u ? 63u - firstbithigh(lo) : 0xFFFFFFFFu);
 }
 int vi_i24(uint x) { return asint(x << 8) >> 8; }
+uint vi_wqm32(uint x) { uint t = x | (x >> 1); t |= t >> 2; return (t & 0x11111111u) * 15u; }
+uint vi_quadmask32(uint x) {
+  uint t = x | (x >> 1); t |= t >> 2; t &= 0x11111111u;
+  uint r = 0u;
+  [unroll] for (uint i = 0u; i < 8u; i++) r |= ((t >> (4u * i)) & 1u) << i;
+  return r;
+}
+bool vi_quad_any(bool b) {
+  uint4 m = WaveActiveBallot(b);
+  uint l = WaveGetLaneIndex();
+  return ((m[l >> 5] >> (l & 28u)) & 15u) != 0u;
+}
 uint vi_perm(uint a, uint b, uint sel) {
   uint64_t c = ((uint64_t)a << 32) | b;
   uint r = 0u;
@@ -124,6 +137,7 @@ float3 vi_cube_dir(float s, float t, float f) {
   return float3(-u, -v, -1.0f);
 }
 uint vi_view_slot(uint i) { return vi_view_slots[i]; }
+uint vi_written_slot(uint i) { return vi_written_slots[i]; }
 uint vi_sampler_slot(uint i) { return vi_sampler_slots[i]; }
 uint vi_view_stride(uint i) { return vi_view_strides[i]; }
 uint vi_atomic_raw(RWByteAddressBuffer b, uint op, uint a, uint v, uint c) {
@@ -149,7 +163,7 @@ void vi_store_raw(RWByteAddressBuffer b, uint a, uint v, uint mask) {
   b.InterlockedOr(a, v & mask);
 }
 uint vi_view_word(uint i, uint a) {
-  uint s = vi_view_slots[i];
+  uint s = vi_written_slots[i];
   if (s == 0xFFFFFFFFu) return 0u;
   RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)];
   return b.Load(a & ~3u);
@@ -160,13 +174,13 @@ uint vi_view_load(uint i, uint a) {
   return sh == 0u ? w : (w >> sh) | (vi_view_word(i, a + 4u) << (32u - sh));
 }
 void vi_view_store(uint i, uint a, uint v, uint mask) {
-  uint s = vi_view_slots[i];
+  uint s = vi_written_slots[i];
   if (s == 0xFFFFFFFFu) return;
   RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)];
   vi_store_raw(b, a & ~3u, v, mask);
 }
 uint vi_view_atomic(uint op, uint i, uint a, uint v, uint c) {
-  uint s = vi_view_slots[i];
+  uint s = vi_written_slots[i];
   if (s == 0xFFFFFFFFu) return 0u;
   RWByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(s)];
   return vi_atomic_raw(b, op, a & ~3u, v, c);
@@ -267,6 +281,15 @@ uint4 vi_swizzle(uint4 r, uint word3, uint fmt) {
   }
   return o;
 }
+uint vi_format_bytes(uint fmt) {
+  static const uint bytes[15] = { 1u, 2u, 2u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 8u, 8u, 12u, 16u, 0u };
+  uint num;
+  return bytes[vi_format_fam(fmt, num)];
+}
+uint vi_typed_element(uint index, uint stride, uint offset, uint word3) {
+  uint b = vi_format_bytes((word3 >> 12) & 0x7Fu);
+  return b == 0u ? 0xFFFFFFFFu : (index * stride + offset) / b;
+}
 ";
 
 /// The exchange of wave-wide values through group-shared memory, for a
@@ -297,20 +320,25 @@ fn wave_share(waves: u32) -> Vec<String> {
     ]
 }
 
-/// Typed buffer views: `Buffer<float4>`, or `RWBuffer<float4>` in a
-/// program that writes one (every typed view it reads is then an
-/// unordered access view too, as its `Interface` says).
+/// Typed buffer views: `Buffer<float4>` from the view slot table, or
+/// `RWBuffer<float4>` from the written-view slot table in a program that
+/// writes one (every typed view it reads is then an unordered access view
+/// too, as its `Interface` says).
 fn typed_views(written: bool) -> Vec<String> {
-    let ty = if written { "RWBuffer" } else { "Buffer" };
+    let (ty, table) = if written {
+        ("RWBuffer", "vi_written_slots")
+    } else {
+        ("Buffer", "vi_view_slots")
+    };
     vec![
         "float4 vi_typed_load(uint i, uint e) {".into(),
-        "  uint s = vi_view_slots[i];".into(),
+        format!("  uint s = {table}[i];"),
         "  if (s == 0xFFFFFFFFu) return 0.0f;".into(),
         format!("  {ty}<float4> b = ResourceDescriptorHeap[NonUniformResourceIndex(s)];"),
         "  return b.Load(e);".into(),
         "}".into(),
         "void vi_typed_store(uint i, uint e, float4 v) {".into(),
-        "  uint s = vi_view_slots[i];".into(),
+        "  uint s = vi_written_slots[i];".into(),
         "  if (s == 0xFFFFFFFFu) return;".into(),
         "  RWBuffer<float4> b = ResourceDescriptorHeap[NonUniformResourceIndex(s)];".into(),
         "  b[e] = v;".into(),

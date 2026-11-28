@@ -176,6 +176,27 @@ pub(super) fn wave_any(
     Ok(t)
 }
 
+/// Whether some lane of the current lane's quad (lanes `4k` to `4k + 3`)
+/// has `bits`, as `s_wqm` makes it: from a ballot of the host wave, which
+/// holds every quad of a split wave whole. Exact where every lane of the
+/// wave reaches the op whenever one does (the console's op turns on
+/// lanes of the quad that are elsewhere on the host otherwise), and where
+/// every lane with `bits` set runs it.
+pub(super) fn quad_any(cx: &mut Cx<'_>, bits: Bool) -> Result<String, Refusal> {
+    let too = |_| Refusal::Flow("a lane condition too large");
+    let reach = cx.reach();
+    let anywhere = cx.bools.exists_lane(reach).map_err(too)?;
+    if !cx.bools.implies(anywhere, reach).map_err(too)? {
+        return Err(Refusal::Form {
+            op: cx.cur_name(),
+            what: "where lanes of the wave are elsewhere",
+        });
+    }
+    all_running(cx, bits, "of lanes not running")?;
+    let e = bools::expr(cx, bits)?;
+    Ok(format!("vi_quad_any({e})"))
+}
+
 /// Whether some lane of the wave has `mask` set, for a wave-wide branch
 /// at the end of the current block: a wave intrinsic, or on a split wave
 /// the exchange (each half alone would decide for itself).

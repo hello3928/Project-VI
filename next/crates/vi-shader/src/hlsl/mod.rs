@@ -176,20 +176,35 @@ pub fn translate(
             vgprs: program.vgprs.max(1),
         },
     )?;
-    let mut structured = Structured::build(&decoded, &cfg, &ir)?;
-    // The emitter extends the diagrams; moving them saves copying them.
-    let bools = structured.take_bools();
     let resources = resource::trace(&decoded, &ir, program.stage, &program.user_data)?;
-    let parts = emit::Parts {
-        native: program,
-        code: &code,
-        program: &decoded,
-        cfg: &cfg,
-        ir: &ir,
-        structured: &structured,
-        resources: &resources,
-        signatures,
-        options: *options,
-    };
-    emit::emit(&parts, bools)
+    // Fixed samplers take free host constants first; where the program
+    // then needs one they hold (a heap address), it is written again with
+    // every fixed sampler in the fixed-sampler table.
+    for samplers_in_table in [false, true] {
+        let mut structured = Structured::build(&decoded, &cfg, &ir)?;
+        // The emitter extends the diagrams; moving them saves copying them.
+        let bools = structured.take_bools();
+        let parts = emit::Parts {
+            native: program,
+            code: &code,
+            program: &decoded,
+            cfg: &cfg,
+            ir: &ir,
+            structured: &structured,
+            resources: &resources,
+            signatures,
+            options: *options,
+            samplers_in_table,
+        };
+        match emit::emit(&parts, bools) {
+            Err(e) if e == HOST_CONSTANTS_FULL && !samplers_in_table => {}
+            r => return r,
+        }
+    }
+    Err(HOST_CONSTANTS_FULL)
 }
+
+/// The refusal of a program whose host constants do not fit in dwords
+/// 4-7.
+pub(crate) const HOST_CONSTANTS_FULL: Refusal =
+    Refusal::Descriptor("more host constants than eight");

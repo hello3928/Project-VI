@@ -121,7 +121,11 @@ fn a_program_reads_root_arguments_views_and_title_memory_by_the_contract() {
     assert_eq!(method::<Signal>(queue, 0x80)(queue, fence, 1), S_OK);
     wait_fence(fence, 1);
     let word = |at: u64| u32::from_le_bytes(title_bytes(at, 4).try_into().unwrap());
-    assert_eq!(word(viewed_at), 0x00C0_FFEE, "through the view slot table");
+    assert_eq!(
+        word(viewed_at),
+        0x00C0_FFEE,
+        "through the written-view slot table (t5)"
+    );
     assert_eq!(word(written_at + 16), 0x00C0_FFEF, "through the page table");
     assert_eq!(word(written_at), 0, "nothing else written");
     for object in [

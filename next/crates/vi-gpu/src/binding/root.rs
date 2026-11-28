@@ -5,9 +5,13 @@
 //!
 //! | Stage set | Parameters, in order |
 //! |---|---|
-//! | Compute | `b0` 32 root constants; `t0` to `t3` `space1` root SRVs; `b1 space1` 8 root constants; `t4 space1` |
-//! | Graphics | `b0` root CBV for each of vertex, pixel, geometry, hull, domain; the four root SRVs; `b1 space1` for vertex, then for pixel; `t4 space1` for vertex, then for pixel |
-//! | Mesh | `b0` root CBV for each of amplification, mesh, pixel; the four root SRVs; `b1 space1` for mesh, then for pixel; `t4 space1` for mesh, then for pixel |
+//! | Compute | `b0` 32 root constants; `t0` to `t3` `space1` root SRVs; `b1 space1` 8 root constants; `t4 space1`; `t5 space1` |
+//! | Graphics | `b0` root CBV for each of vertex, pixel, geometry, hull, domain; the four root SRVs; `b1 space1` for vertex, then for pixel; `t4 space1` for vertex, then for pixel; `t5 space1` |
+//! | Mesh | `b0` root CBV for each of amplification, mesh, pixel; the four root SRVs; `b1 space1` for mesh, then for pixel; `t4 space1` for mesh, then for pixel; `t5 space1` |
+//!
+//! The written-view slot table (`t5`) is seen by every stage, as the view
+//! slot table is; it comes last so the parameters before it keep their
+//! places.
 //!
 //! Host constants 4-7 and the fixed-sampler table (`t4`) are each
 //! program's own (fixed samplers, heap addresses), so `b1` and `t4` are a
@@ -67,6 +71,8 @@ pub struct Layout {
     pub page_table: u32,
     /// The view-stride table (`t3, space1`).
     pub view_strides: u32,
+    /// The written-view slot table (`t5, space1`).
+    pub written_view_slots: u32,
 }
 
 /// The stages whose user data a graphics set takes, in parameter order.
@@ -95,6 +101,9 @@ const TABLES: u32 = 4;
 /// The register of the fixed-sampler table (`t4, space1`).
 const FIXED_SAMPLER_REGISTER: u32 = 4;
 
+/// The register of the written-view slot table (`t5, space1`).
+const WRITTEN_VIEW_REGISTER: u32 = 5;
+
 impl StageSet {
     /// The stages with a user-data parameter of their own, in order (one,
     /// compute, for the compute set).
@@ -118,11 +127,13 @@ impl StageSet {
     #[must_use]
     pub fn layout(self) -> Layout {
         let first = u32::try_from(self.stages().len()).unwrap_or(0);
+        let constants = u32::try_from(self.constant_stages().len()).unwrap_or(0);
         Layout {
             view_slots: first,
             sampler_slots: first + 1,
             page_table: first + 2,
             view_strides: first + 3,
+            written_view_slots: first + TABLES + 2 * constants,
         }
     }
 
@@ -252,8 +263,9 @@ fn constants(register: u32, space: u32, count: usize) -> D3D12_ROOT_PARAMETER1 {
 }
 
 /// The most parameters a set has: graphics, with five user-data CBVs,
-/// four tables, and two stages' host constants and fixed-sampler tables.
-const MAX_PARAMETERS: usize = 13;
+/// four tables, two stages' host constants and fixed-sampler tables, and
+/// the written-view slot table.
+const MAX_PARAMETERS: usize = 14;
 
 /// The parameters of `set`, at most [`MAX_PARAMETERS`], and how many.
 fn parameters(set: StageSet) -> ([D3D12_ROOT_PARAMETER1; MAX_PARAMETERS], usize) {
@@ -302,6 +314,15 @@ fn parameters(set: StageSet) -> ([D3D12_ROOT_PARAMETER1; MAX_PARAMETERS], usize)
         );
         n += 1;
     }
+    // Written between draws while lists run, as the view slot table is.
+    out[n] = descriptor(
+        D3D12_ROOT_PARAMETER_TYPE_SRV,
+        WRITTEN_VIEW_REGISTER,
+        1,
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+        D3D12_SHADER_VISIBILITY_ALL,
+    );
+    n += 1;
     (out, n)
 }
 
@@ -366,7 +387,17 @@ mod tests {
                 .sum();
             assert!(dwords <= 64, "{set:?}: {dwords} dwords");
             let last = set.constant_stages().last().copied().unwrap();
-            assert_eq!(set.fixed_samplers(last).unwrap() as usize, n - 1);
+            assert_eq!(set.fixed_samplers(last).unwrap() as usize, n - 2);
+            let written = set.layout().written_view_slots as usize;
+            assert_eq!(written, n - 1);
+            // SAFETY: the union holds a descriptor for an SRV.
+            let register = unsafe { params[written].Anonymous.Descriptor.ShaderRegister };
+            assert_eq!(params[written].ParameterType, D3D12_ROOT_PARAMETER_TYPE_SRV);
+            assert_eq!(register, WRITTEN_VIEW_REGISTER);
+            assert_eq!(
+                params[written].ShaderVisibility,
+                D3D12_SHADER_VISIBILITY_ALL
+            );
             let first = set.constant_stages()[0];
             assert_eq!(
                 set.host_constants(last).unwrap() + 1,

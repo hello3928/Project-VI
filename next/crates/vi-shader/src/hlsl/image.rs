@@ -152,12 +152,16 @@ fn sampler_slot(cx: &mut Cx<'_>, at: OpRef) -> Result<String, Refusal> {
             Ok(format!("vi_sampler_slot({i})"))
         }
         // A fixed sampler takes a free host constant, else an entry of
-        // the fixed-sampler table.
+        // the fixed-sampler table (always, where the constants are needed
+        // for other values).
         Desc::Constant(words) => {
-            if let Some(k) = cx
-                .iface
-                .host_constant(HostConstant::ImmediateSampler(words))
-            {
+            let constant = if cx.p.samplers_in_table {
+                None
+            } else {
+                cx.iface
+                    .host_constant(HostConstant::ImmediateSampler(words))
+            };
+            if let Some(k) = constant {
                 return Ok(format!("vi_hc({k})"));
             }
             let k = cx.iface.fixed_sampler(words).ok_or(Refusal::Descriptor(
@@ -183,7 +187,11 @@ fn texture_slot(
         } => {
             let (i, fixed) = view_index(cx, &address, table, offset, false)?;
             cx.iface.add_view(table, fixed, kind, writes);
-            Ok(format!("vi_view_slot({i})"))
+            Ok(if writes {
+                format!("vi_written_slot({i})")
+            } else {
+                format!("vi_view_slot({i})")
+            })
         }
         _ => Err(Refusal::Descriptor("an image descriptor built in code")),
     }
@@ -772,6 +780,10 @@ fn typed_store(
     if chans != 4 {
         return refuse("a typed store of fewer channels than four");
     }
+    // The host view is of the descriptor's format, not the op's own.
+    if b.format.is_some() {
+        return refuse("a typed store in a format of its own");
+    }
     let Desc::Table {
         address,
         table,
@@ -795,13 +807,32 @@ fn typed_store(
     }
     let (i, fixed) = view_index(cx, address, *table, *fixed_at, false)?;
     cx.iface.add_view(*table, fixed, ViewKind::Typed, true);
-    cx.iface.view_strides = true;
+    let element = typed_element(cx, address, &i, (index, offset))?;
     let mut out = OpOut::default();
     out.effects.push(format!(
-        "vi_typed_store({i}, {index} + ({offset}) / max(vi_view_stride({i}), 1u), float4({}));",
+        "vi_typed_store({i}, {element}, float4({}));",
         values.join(", ")
     ));
     Ok(out)
+}
+
+/// The element of a typed view at record `index` and byte `offset`: the
+/// host views a typed buffer in elements of its descriptor's format, so
+/// the record's byte address (`index` times the descriptor's stride, plus
+/// `offset`) over the format's size, which the program reads from the
+/// descriptor's dword 3. A format of no known size is past the view's end:
+/// a load reads 0 and a store is dropped.
+fn typed_element(
+    cx: &mut Cx<'_>,
+    address: &str,
+    view: &str,
+    (index, offset): (&str, &str),
+) -> Result<String, Refusal> {
+    cx.iface.view_strides = true;
+    let word3 = super::memory::heap_word(cx, false, address, 3)?;
+    Ok(format!(
+        "vi_typed_element({index}, vi_view_stride({view}), {offset}, {word3})"
+    ))
 }
 
 pub(super) fn buffer_format(
@@ -833,11 +864,10 @@ pub(super) fn buffer_format(
         ) => {
             let (i, fixed) = view_index(cx, address, *table, *fixed_at, false)?;
             cx.iface.add_view(*table, fixed, ViewKind::Typed, false);
-            cx.iface.view_strides = true;
+            let element = typed_element(cx, address, &i, (index, offset))?;
             let r = cx.out.temp();
-            out.pure.push(format!(
-                "float4 {r} = vi_typed_load({i}, {index} + ({offset}) / max(vi_view_stride({i}), 1u));"
-            ));
+            out.pure
+                .push(format!("float4 {r} = vi_typed_load({i}, {element});"));
             write_typed(cx, op, b, &format!("asuint({r})"), chans, d16, &mut out)?;
             return Ok(out);
         }

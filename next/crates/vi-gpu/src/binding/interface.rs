@@ -39,6 +39,7 @@ pub fn empty(stage: ProgramStage, source_hash: u64) -> Interface {
         views: Vec::new(),
         samplers: Vec::new(),
         view_slots: false,
+        written_view_slots: false,
         sampler_slots: false,
         page_table: false,
         page_writes: false,

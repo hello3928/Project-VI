@@ -348,36 +348,40 @@ fn descriptor_load(
     let sampler = cx.iface.user_data.iter().any(|u| {
         u.dword == table && matches!(u.source, UserSource::TableBase { samplers: true, .. })
     });
-    let (lo, hi) = (
-        HostConstant::HeapAddress {
-            samplers: sampler,
-            high: false,
-        },
-        HostConstant::HeapAddress {
-            samplers: sampler,
-            high: true,
-        },
-    );
-    let klo = cx
-        .iface
-        .host_constant(lo)
-        .ok_or(Refusal::Descriptor("more host constants than eight"))?;
-    let khi = cx
-        .iface
-        .host_constant(hi)
-        .ok_or(Refusal::Descriptor("more host constants than eight"))?;
-    cx.iface.page_table = true;
     for k in 0..data.count() {
         if let Some(v) = cx.dst(op, data, k)? {
-            let (l, h) = offset_address(
-                &format!("vi_hc({klo})"),
-                &format!("vi_hc({khi})"),
-                &format!("(d{} + {}u)", first.0, 4 * u32::from(k)),
-            );
-            out.def(v, format!("vi_mem_load({l}, {h})"));
+            let word = heap_word(cx, sampler, &format!("d{}", first.0), u32::from(k))?;
+            out.def(v, word);
         }
     }
     Ok(out)
+}
+
+/// Dword `dword` of the descriptor at byte `address` of the title's view
+/// (or sampler) heap, read through the page table at the heap's address,
+/// which the host constants give the program.
+pub(super) fn heap_word(
+    cx: &mut Cx<'_>,
+    samplers: bool,
+    address: &str,
+    dword: u32,
+) -> Result<String, Refusal> {
+    let constant = |high| HostConstant::HeapAddress { samplers, high };
+    let klo = cx
+        .iface
+        .host_constant(constant(false))
+        .ok_or(super::HOST_CONSTANTS_FULL)?;
+    let khi = cx
+        .iface
+        .host_constant(constant(true))
+        .ok_or(super::HOST_CONSTANTS_FULL)?;
+    cx.iface.page_table = true;
+    let (l, h) = offset_address(
+        &format!("vi_hc({klo})"),
+        &format!("vi_hc({khi})"),
+        &format!("({address} + {}u)", 4 * dword),
+    );
+    Ok(format!("vi_mem_load({l}, {h})"))
 }
 
 /// `s_buffer_load_*`: a constant buffer read.

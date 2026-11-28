@@ -28,8 +28,10 @@
 //! [`StaleRead`]) only where a lane would read a value its wave does not
 //! hold. A loop's scalar that is the same in every iteration is exact; one
 //! computed in every iteration a lane leaves from is handed on as the copy
-//! of a lane that left last ([`LoopExit`]). Irreducible control flow is
-//! refused too.
+//! of a lane that left last ([`LoopExit`]). A scalar merged where lanes
+//! meet and read where a lane's copy differs becomes, in every lane, the
+//! wave's: the copy of a lane that came by the last path the wave ran
+//! ([`JoinCopy`]). Irreducible control flow is refused too.
 //!
 //! A pixel's discard (the live mask narrowed, then an exit when no lane is
 //! left) keeps its lanes running, to be discarded by the host at that
@@ -189,6 +191,20 @@ pub struct LoopExit {
     pub value: ValueId,
 }
 
+/// A scalar merged where lanes that took different paths meet, which a
+/// read sees differently from the wave in some lane: there every lane
+/// takes the wave's value, which is the copy of a lane that came by the
+/// last of the edges the wave ran (the latest in reverse post-order that
+/// some lane takes). Like [`LoopExit`], it depends on the wave's lanes:
+/// the lanes that meet at the block read it together, on entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinCopy {
+    /// The join.
+    pub block: BlockId,
+    /// The phi's value.
+    pub value: ValueId,
+}
+
 /// A pixel's discard: the lanes the op takes out of the live mask, which
 /// here run on (as helpers of their quad, on the host) and are discarded
 /// at this op.
@@ -216,6 +232,8 @@ pub enum StaleRead {
     /// Code after a loop, which reads the copy of a lane that left last:
     /// that copy can itself differ from the wave's.
     Exit,
+    /// A join that takes the wave's copy, which can itself differ.
+    Copy,
 }
 
 impl std::fmt::Display for StaleRead {
@@ -226,6 +244,7 @@ impl std::fmt::Display for StaleRead {
             StaleRead::Branch => "a branch decides on it where it differs",
             StaleRead::Effect => "an op with an effect reads it where it differs",
             StaleRead::Exit => "the copy code after the loop reads can differ",
+            StaleRead::Copy => "the wave's copy a join takes can differ",
         })
     }
 }
@@ -296,6 +315,7 @@ pub struct Structured {
     waterfalls: Vec<Waterfall>,
     discards: Vec<Discard>,
     loop_exits: Vec<LoopExit>,
+    join_copies: Vec<JoinCopy>,
     rounds: usize,
 }
 
@@ -370,6 +390,13 @@ impl Structured {
     #[must_use]
     pub fn loop_exits(&self) -> &[LoopExit] {
         &self.loop_exits
+    }
+
+    /// The scalars every lane takes from the wave where lanes meet, by
+    /// block and value.
+    #[must_use]
+    pub fn join_copies(&self) -> &[JoinCopy] {
+        &self.join_copies
     }
 
     /// Rounds the analysis took (one more for each loop mask that changes).
