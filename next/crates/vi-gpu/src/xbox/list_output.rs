@@ -96,17 +96,16 @@ fn host_address(
     address: u64,
     bytes: u64,
 ) -> Option<u64> {
-    let in_buffer = gpu
-        .resources()
-        .at_address(address)
-        .and_then(|(key, offset)| {
-            let home = gpu.use_buffer(key, recording.stamp().lists)?;
-            if offset.checked_add(bytes)? > home.bytes() {
-                return None;
-            }
-            draw.touch_copied(key, &home);
-            Some(home.gpu_address(offset))
-        });
+    // The table's lock is let go of before the buffer's home is taken.
+    let found = gpu.resources().at_address(address);
+    let in_buffer = found.and_then(|(key, offset)| {
+        let home = gpu.use_buffer(key, recording.stamp().lists)?;
+        if offset.checked_add(bytes)? > home.bytes() {
+            return None;
+        }
+        draw.touch_copied(key, &home);
+        Some(home.gpu_address(offset))
+    });
     in_buffer.or_else(|| mapped_address(gpu, recording, draw, address, bytes))
 }
 
@@ -356,4 +355,48 @@ pub(crate) const fn fill(table: &mut [*const (); TABLE_SLOTS]) {
     table[50] = render_targets as *const (); // 0x190
     table[51] = clear_depth as *const (); // 0x198
     table[52] = clear_target as *const (); // 0x1a0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xbox::layout::KIB_64;
+    use crate::xbox::object::S_OK;
+    use crate::xbox::resource::tests::{heap_of_two_pages, place};
+    use crate::xbox::testing::{device, method, release, serial};
+
+    type Address = extern "system" fn(This) -> u64;
+
+    /// A draw's input in a title buffer reaches its home; one beside it,
+    /// in memory no buffer holds, reaches the mapping the buffer opened,
+    /// at the same distance.
+    #[test]
+    fn inputs_in_and_beside_title_buffers_get_host_addresses() {
+        let _serial = serial();
+        let Some(device) = device() else {
+            return;
+        };
+        let heap = heap_of_two_pages(device);
+        let (made, buffer) = place(device, heap, 0);
+        assert_eq!(made, S_OK);
+        let first = method::<Address>(buffer, 0x58)(buffer);
+        let (queue, allocator, list, fence) = crate::xbox::queue::tests::objects(device);
+        let gpu = gpu_of(list);
+        let (inside, beside) = with_recording(list, |recording, draw| {
+            (
+                host_address(gpu, recording, draw, first + 16, 64),
+                host_address(gpu, recording, draw, first + KIB_64 + 16, 64),
+            )
+        })
+        .expect("an open list records");
+        let inside = inside.expect("in the buffer");
+        let beside = beside.expect("beside it");
+        assert_eq!(beside - inside, KIB_64, "the title's layout");
+        let past = with_recording(list, |r, d| host_address(gpu, r, d, first + 2 * KIB_64, 64));
+        assert_eq!(past, Some(None), "past the mapping");
+        for object in [list, allocator, queue, fence, buffer, heap] {
+            release(object, 1);
+        }
+        release(device, 1);
+    }
 }
