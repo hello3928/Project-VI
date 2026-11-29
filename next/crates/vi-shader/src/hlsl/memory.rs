@@ -1179,19 +1179,18 @@ fn lds_write(
     rest: &str,
 ) -> Result<(), Refusal> {
     let data = d.data[0].ok_or(Refusal::Inconsistent("ds_write data"))?;
-    if rest.contains("d16") {
-        return Err(Refusal::Form {
-            op: name,
-            what: "a 16-bit half",
-        });
-    }
-    let bytes = match rest {
-        "_b8" => Some(1u32),
-        "_b16" => Some(2),
-        _ => None,
+    // `_d16_hi`: the byte or short is the data's high half.
+    let (bytes, high) = match rest {
+        "_b8" => (Some(1u32), false),
+        "_b16" => (Some(2), false),
+        "_b8_d16_hi" => (Some(1), true),
+        "_b16_d16_hi" => (Some(2), true),
+        _ if rest.contains("d16") => return Err(Refusal::Opcode(name)),
+        _ => (None, false),
     };
     if let Some(bytes) = bytes {
         let v = cx.operand(op, data, 0)?;
+        let v = if high { format!("({v} >> 16)") } else { v };
         let mask = hex((1u32 << (bytes * 8)) - 1);
         let shift = format!("(({a} & 3u) * 8u)");
         out.effects.push(format!(

@@ -2288,3 +2288,44 @@ fn lds_reads_into_a_16_bit_half_match_the_console_on_the_gpu() {
         check_bits(name, &lds_half_read(code, unit), (&ins, &[]), model);
     }
 }
+
+/// Writes c to the lane's LDS dword, then the high half of a with the DS
+/// op `code` at the byte the low bits of b pick (`unit` bytes apart), and
+/// reads the dword back into v5.
+fn lds_high_half_write(code: u32, unit: u32) -> Vec<u32> {
+    let mut a = Asm::new();
+    a.i(&ds(DS_WRITE_B32, 0, 1, 4, 0))
+        .w(asm::vop2(0x1b, 6, int(if unit == 1 { 3 } else { 1 }), 3));
+    if unit == 2 {
+        a.w(asm::vop2(V_LSHLREV_B32, 6, int(1), 6));
+    }
+    a.w(asm::vop2(0x25, 6, v(6), 1))
+        .i(&ds(code, 0, 6, 2, 0))
+        .i(&ds(DS_READ_B32, 5, 1, 0, 0));
+    a.words()
+}
+
+#[test]
+fn lds_writes_of_a_high_half_match_the_console_on_the_gpu() {
+    let ins = [ints(94), ints(95), ints(96)];
+    let model8: Model = |a, b, c, _| {
+        let shift = 8 * (b & 3);
+        Some(c & !(0xFF << shift) | (a >> 16 & 0xFF) << shift)
+    };
+    let model16: Model = |a, b, c, _| {
+        let shift = 16 * (b & 1);
+        Some(c & !(0xFFFF << shift) | (a >> 16) << shift)
+    };
+    check_bits(
+        "ds_write_b8_d16_hi",
+        &lds_high_half_write(0xa0, 1),
+        (&ins, &[]),
+        model8,
+    );
+    check_bits(
+        "ds_write_b16_d16_hi",
+        &lds_high_half_write(0xa1, 2),
+        (&ins, &[]),
+        model16,
+    );
+}
