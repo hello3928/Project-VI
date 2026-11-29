@@ -1079,6 +1079,63 @@ fn sampler_by_path() -> Result<Translation, Refusal> {
     translate(&p, sigs, &Options::default())
 }
 
+/// [`sampler_by_path`]'s program with one entry, its sampler's first
+/// dword patched (`s_and_b32` with `mask`) before the sample.
+fn patched_sampler(mask: u32) -> Result<Translation, Refusal> {
+    const S_AND_B32: u32 = 0x0e;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 3, int(0)))
+        .w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 24, 0, 0x20))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 16, 2, 0x20))
+        .w(asm::sop2(S_AND_B32, 16, 16, asm::LITERAL))
+        .w(mask)
+        .i(&asm::mimg(op::IMAGE_SAMPLE, 4, 0, 24, 16))
+        .i(&asm::exp_mrt0(4))
+        .end();
+    let table = |slot: u8, user_data: u8| RootParam {
+        kind: RootKind::Table,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot,
+    };
+    let p = NativeProgram {
+        stage: HwStage::Ps,
+        wave: WaveSize::Wave32,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: vec![table(0, 0), table(1, 2)],
+        resources: Vec::new(),
+        io: StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 2,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+    };
+    let outputs = [signature("SV_Target", 0, 64, 3)];
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    translate(&p, sigs, &Options::default())
+}
+
+#[test]
+fn a_table_sampler_the_code_patches_is_refused_not_bound_unpatched() {
+    // The host sampler is the table entry's: the patch would be lost.
+    assert_eq!(
+        patched_sampler(0xFFFF_8FFF).map(|_| ()),
+        Err(Refusal::Descriptor(
+            "a sampler loaded from a table and patched by the code"
+        ))
+    );
+}
+
 #[test]
 fn a_sampler_a_path_loads_from_one_of_two_entries_is_the_tables_at_that_entry() {
     let t = sampler_by_path().expect("translates");
