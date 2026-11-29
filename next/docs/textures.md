@@ -57,7 +57,7 @@ Measured (300-second run, RTX 3060): 18 calls map 2,634 pages, none refused, at 
 
 ## Copied buffers
 
-A title buffer whose memory opens as no heap gets a copied home (`vi-gpu/src/buffer.rs`): a host buffer copied in whole before each submission that reads it. The copy-in line (`xbox/copy_in.rs`, every ten seconds) counts what is copied per frame. At the menus (RTX 3060, driver 616.92, Ryzen 5 5600, 3 runs of `PVI_FRAME_TIMING`):
+A title buffer whose memory opens as no heap gets a copied home (`vi-gpu/src/buffer.rs`): a host buffer copied in whole before each submission that reads it. Buffers in physical pages no longer do (below, "Paged homes"); what follows was measured before. The copy-in line (`xbox/copy_in.rs`, every ten seconds) counts what is copied per frame. At the menus (RTX 3060, driver 616.92, Ryzen 5 5600, 3 runs of `PVI_FRAME_TIMING`):
 
 - **One buffer is copied:** 182,452,224 bytes, once a frame. None of the frame's four list submissions copies it twice, and nothing else is copied. It costs the submitting thread 11.3 ms a frame (the `copy_in` span; main at `95441de`, medians of 3 runs taking turns with the copy-in line's build, which measured 11.6 ms, while another process's tests ran; 10.4 ms before that merge, on an idle machine). The same holds with the settings save in place, at 75 to 330 s: those runs did not reach the opening scene, and drew what the first-boot runs drew (2 draws and a dispatch a frame).
 - **It lies in physical pages**, one view per 64 KiB page (its first allocation is one 64 KiB mapping), from two sections. The pages under it did not change over 1,500 frames (a probe, not kept). Architecture's "every GPU buffer lies in committed memory" does not hold for this one.
@@ -75,7 +75,33 @@ What does not make it cheaper:
 
 `copy_in_cost`'s figures are medians of 7, 3 runs, with another process's tests running; the copy is memory-bound, so they move with the machine's load, by up to double.
 
-What would remove it: the GPU reading the title's pages where they are, as for committed memory. Programs reach a buffer's memory by address through the page table, which maps each 64 KiB page on its own; its entries could name views of the two sections the buffer's pages lie in (each opened as a heap from a view of the whole section) instead of the copy. Views, root constant buffers, vertex and index buffers and copies need one host resource over the buffer, which a heap gives only within one section; for those, the buffer would need its pages from one section, or the copy. Either way, remapping pages under a live buffer must then update what the GPU reads, which a copy follows for free. Write tracking with page protection is the other road: `vi-memory` would protect every view of a page (aliases included), hear of kernel writes before they happen (`ReadFile` and `DirectStorage` already announce theirs to the write observer), and handle a second kind of fault, which the architecture's "Threads and locks" rule does not allow yet.
+What removes it: the GPU reading the title's pages where they are, as for committed memory.
+
+### One host resource over the pages: refused
+
+A reserved buffer (`CreateReservedResource`) the buffer's size, its 64 KiB tiles mapped (`UpdateTileMappings`) onto heaps over the sections its pages lie in, would be one host resource over pages of several sections. The host refuses it: heaps over title memory are cross-adapter shared (flags `0x421`), opened from a file mapping (`vi-memory`'s `SPIKE.md`) or from a view's address alike, and mapping a tile onto one removes the device (`DXGI_ERROR_INVALID_CALL`; the debug layer: tile mappings do not work with cross-adapter shared heaps). Measured on the RTX 3060, tiled resources tier 4, with a probe that must see the section's tiles in the mapped order or a refusal (`vi-gpu/src/section_tiles_tests.rs`, ignored by default since it removes the process's one device).
+
+### Paged homes (what is done)
+
+Pages mapped in the order they were allocated show one section's pages in order, so a buffer in physical pages is a few **runs** of consecutive pages of one section (`ConsoleMemory::runs`). Each run gets a heap of its own, opened from a view of just that part of its section (`Section::view`, `OpenExistingHeapFromAddress`, the call that gives the commit back), with a buffer placed over it: the buffer's **paged home** (`vi-gpu/src/paged.rs`). On the RTX 3060 the GPU reads the CPU's bytes and the CPU reads the GPU's writes through such a heap, as through a whole section's (`paged_tests.rs`).
+
+- **What reads it.** Vertex and index data and root addresses (`list_output.rs`), buffer views (`view_maker.rs`) and buffer copies (`list_commands.rs`) ask the home for their range and get the run that holds it whole. The page table maps each run's pages to its run, so programs reading by address read the pages in place. A range across two runs, a view whose first byte is not a whole number of elements into its run, and every use that names the whole buffer (indirect arguments, copies to and from textures, queries) get the home's **copy** instead, which from then on is copied in before each submission that uses the buffer, as a copied home is.
+- **Remaps.** The runs hold while what the pages show does not change. Console memory counts the views it unmaps (`ViewChanges`, one load before each submission); when the count moved, every paged home's runs are looked up again, and a home whose runs changed is made stale: its copy takes its place in the page table, its views are made again on the copy, and it is copied in from then on (logged once a second). Commands recorded before the look still read the runs as they were.
+- **Limits.** At most 16 runs a buffer and 512 paged homes (`MAX_RUNS`, `MAX_PAGED_HOMES`); past them a buffer is a copied home. The copy is made with the home, so memory is as before.
+
+Measured at the first-boot screens with the save in place (2 draws and a dispatch a frame; RTX 3060, driver 616.92, Ryzen 5 5600, `PVI_FRAME_TIMING`, 150-second runs, medians of the ten-second lines after the first three, then the median of 3 runs each: three of main at `95fb5cc`, then three with paged homes):
+
+| | main | paged homes |
+|---|---|---|
+| copy in a frame (the `copy_in` span) | 12.07 ms (runs: 12.44, 12.07, 11.33) | under 0.01 ms (0.2 ms in 300 frames: the check of the count) |
+| bytes copied in a frame | 178,176 KiB | 0 |
+| frame, median / p90 | 33.3 / 33.6 ms | 33.3 / 33.6 ms |
+| waiting for the next frame (`frame_wait`) | 20.45 ms | 32.70 ms |
+| process commit at the end | 6,491 MiB | 6,487 MiB |
+
+The 174 MiB buffer is two runs; 85 buffers in all get paged homes in the first 150 seconds, most one run each; no copy is copied in, and no runs moved. The presented frames were not compared, and the menus and the opening scene, which these runs did not reach, were not run. The frame stays at the title's 30 fps: the 12 ms the copy took is now spent waiting for the next frame.
+
+Write tracking with page protection was the other road: `vi-memory` would protect every view of a page (aliases included), hear of kernel writes before they happen (`ReadFile` and `DirectStorage` already announce theirs to the write observer), and handle a second kind of fault, which the architecture's "Threads and locks" rule does not allow yet.
 
 ## Missing
 

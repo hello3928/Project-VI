@@ -271,13 +271,22 @@ fn hand_out(device: This, made: Made, iid: *const GUID, out: *mut This) -> Hresu
     let key = match added {
         Ok(key) => key,
         Err(error) => {
-            if let Some(Home::Buffer(BufferHome::Section { buffer, .. })) = &home {
-                gpu.release_section(buffer, gpu.pool().epoch());
+            match &home {
+                Some(Home::Buffer(BufferHome::Section { buffer, .. })) => {
+                    gpu.release_section(buffer, gpu.pool().epoch());
+                }
+                Some(Home::Buffer(BufferHome::Paged(paged))) => {
+                    gpu.release_paged(paged, gpu.pool().epoch());
+                }
+                _ => {}
             }
             tracing::warn!(%error, "no room for a resource");
             return E_OUTOFMEMORY;
         }
     };
+    if let Some(Home::Buffer(BufferHome::Paged(paged))) = &home {
+        paged.set_key(key);
+    }
     let body = ResourceBody {
         desc: made.desc,
         heap: made.heap,

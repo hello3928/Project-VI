@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use crate::console::MAX_SECTIONS;
+use crate::console::runs::ViewChanges;
 use crate::error::{MemoryError, Result};
 use crate::section::Section;
 use crate::units::{PAGE_SIZE, SectionId};
@@ -30,6 +31,7 @@ pub(crate) struct Sections {
     entries: Vec<Entry>,
     bytes: u64,
     views: Views,
+    changes: ViewChanges,
 }
 
 /// What a view is made for.
@@ -87,6 +89,7 @@ impl Sections {
                 refused: 0,
                 made: ViewsMade::default(),
             },
+            changes: ViewChanges::default(),
         }
     }
 
@@ -185,6 +188,12 @@ impl Sections {
     pub(crate) fn view_unmapped(&mut self) {
         debug_assert!(self.views.now > 0, "counted in");
         self.views.now = self.views.now.saturating_sub(1);
+        self.changes.note();
+    }
+
+    /// The count of views unmapped, shared.
+    pub(crate) fn changes(&self) -> &ViewChanges {
+        &self.changes
     }
 
     /// Counts `len` bytes of `id` no longer shown by a view (unmapped and

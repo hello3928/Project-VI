@@ -64,6 +64,7 @@ impl CounterLine {
             released_kept = held.kept_for_gpu,
             page_views = held.page_views.0,
             page_views_kept = held.page_views.1,
+            paged_homes = held.paged_homes,
             slot_tables_kept = held.dying_tables,
             staging = held.staging,
             textures_exact = held.textures.exact,

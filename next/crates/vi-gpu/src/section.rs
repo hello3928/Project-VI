@@ -508,3 +508,7 @@ mod tests {
         drop(memory);
     }
 }
+
+#[cfg(test)]
+#[path = "section_tiles_tests.rs"]
+mod tiles_tests;

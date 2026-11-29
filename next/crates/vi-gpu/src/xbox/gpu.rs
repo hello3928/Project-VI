@@ -54,6 +54,7 @@ use crate::xbox::pipeline_build::Builder;
 use crate::xbox::resources::{Home, MAX_RESOURCES, ResourceKey, Resources};
 use crate::xbox::targets::TargetHeaps;
 use crate::xbox::textures::{TextureCounts, TextureTally};
+use paged_homes::PagedHomes;
 
 /// Host view slots: well above what a frame references, and a sixteenth
 /// of NVIDIA's cap.
@@ -106,6 +107,8 @@ pub struct GpuDiagnostics {
     pub page_views: (usize, usize),
     /// Staging buffers kept for the GPU.
     pub staging: usize,
+    /// Title buffers in physical pages read in place (`crate::paged`).
+    pub paged_homes: usize,
     /// What became of title textures' host textures so far.
     pub textures: TextureTally,
     /// User-data ring blocks held by recordings, and the ring's blocks.
@@ -231,7 +234,8 @@ pub(crate) struct Gpu {
     detiler: OnceLock<Option<Detiler>>,
     /// Textures uploaded by it so far.
     detiles: AtomicU64,
-    /// Copies in: the lock they hold, and what they cost.
+    /// Copies in: the lock they hold, what they cost, and the paged homes
+    /// they look at.
     copies: Copies,
 }
 
@@ -245,6 +249,10 @@ struct Copies {
     gate: RwLock<()>,
     /// What copies in cost, for their line.
     counts: CopyInCounts,
+    /// Title buffers in physical pages read in place (`crate::paged`),
+    /// whose copies are copied in only once something reads them, and
+    /// whose runs are looked at again before a submission.
+    paged: PagedHomes,
 }
 
 /// What the binding of draws counts, each logged at most once a second.
@@ -590,6 +598,7 @@ impl Gpu {
         match &home {
             Home::Buffer(BufferHome::Section { buffer, .. }) => self.release_section(buffer, epoch),
             Home::Buffer(BufferHome::Copied(host)) => self.unmap_copy(host, epoch),
+            Home::Buffer(BufferHome::Paged(paged)) => self.release_paged(paged, epoch),
             Home::Texture(_) => {}
         }
         let lists = users | viewers | self.pool().in_flight();
@@ -823,13 +832,16 @@ impl Gpu {
         // SAFETY: the resource being made keeps its title memory alive
         // while its table entry is live, and copies in only then.
         let made = made.and_then(|at| unsafe { HostBuffer::new(self.pool.device(), at, bytes) });
-        match made {
+        match made.map(Arc::new) {
             Ok(host) => {
+                if let Some(paged) = self.make_paged(start, bytes, &host) {
+                    return Some(BufferHome::Paged(paged));
+                }
                 if starts_a_page(&host) {
                     self.pages
                         .map(self, host.resource(), host.title_address(), host.bytes());
                 }
-                Some(BufferHome::Copied(Arc::new(host)))
+                Some(BufferHome::Copied(host))
             }
             Err(error) => {
                 if let Some(count) = self.no_buffer.tick() {
@@ -858,6 +870,7 @@ impl Gpu {
             .gate
             .read()
             .unwrap_or_else(PoisonError::into_inner);
+        self.check_paged();
         for batch in keys.chunks(COPY_BATCH) {
             let mut homes: [Option<Arc<HostBuffer>>; COPY_BATCH] = [const { None }; COPY_BATCH];
             {
@@ -912,6 +925,7 @@ impl Gpu {
             dying_tables,
             page_views: self.pages.counts(),
             staging: self.kept_count(),
+            paged_homes: self.copies.paged.count(),
             textures: self.texture_counts.tally(),
             ring_blocks: self.ring.counts(self.pool()),
             lists: self.pool().counts(),
@@ -941,6 +955,9 @@ impl Gpu {
         &self.fences
     }
 }
+
+#[path = "paged_homes.rs"]
+pub(crate) mod paged_homes;
 
 #[cfg(test)]
 #[path = "reclaim_tests.rs"]

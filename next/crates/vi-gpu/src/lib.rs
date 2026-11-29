@@ -48,6 +48,7 @@ pub mod dred;
 mod error;
 pub mod hlsl_translator;
 mod os;
+pub mod paged;
 pub mod section;
 pub mod shader;
 pub mod submit;

@@ -2,9 +2,12 @@
 //! them, over console memory (WARP when there is no GPU; skipped when
 //! neither makes a device).
 
+use std::sync::Arc;
+
 use windows::Win32::Graphics::Direct3D12::{ID3D12Heap, ID3D12Resource};
 
 use super::*;
+use crate::buffer::HostBuffer;
 use crate::xbox::layout::TEXTURE_3D;
 use crate::xbox::live_objects;
 use crate::xbox::testing::{device, iid, method, release, serial};
@@ -309,6 +312,94 @@ fn a_copied_buffer_on_a_page_is_in_the_page_table_while_it_lives() {
     drop(home);
     gpu.retire();
     drop(memory);
+    drop(owner);
+    release(device, 1);
+}
+
+/// Console memory of the test's own with `order.len()` physical pages
+/// mapped at one reservation, page `k` showing allocated page `order[k]`.
+fn paged_memory(order: &[usize]) -> (vi_memory::console::ConsoleMemory, u64) {
+    use vi_memory::console::{ConsoleMemory, Limits, PageNumber, Placement};
+    let limits = Limits {
+        high_bytes: 64 << 20,
+        low_bytes: 64 << 20,
+        physical_pages: 8,
+        views: 16,
+    };
+    let mut memory = ConsoleMemory::new(limits).expect("console memory");
+    let mut numbers = vec![PageNumber::new(0); order.len()];
+    memory.allocate_pages(&mut numbers).expect("pages");
+    let len = order.len() as u64 * KIB_64;
+    let at = memory
+        .reserve(None, len, 0, Placement::Anywhere, 0)
+        .expect("a reservation");
+    let shown: Vec<PageNumber> = order.iter().map(|&k| numbers[k]).collect();
+    memory.map_pages(at, &shown).expect("mapped");
+    (memory, at.get())
+}
+
+/// The runs of `at..at + len` in `memory`, into `out`; how many.
+fn runs_in(
+    memory: &vi_memory::console::ConsoleMemory,
+    at: u64,
+    len: u64,
+    out: &mut [vi_memory::console::SectionRun; crate::paged::MAX_RUNS],
+) -> Option<usize> {
+    memory.runs(vi_memory::TitleAddress::new(at), len, out).ok()
+}
+
+/// A buffer in physical pages, on a page, has each run of its pages in the
+/// page table, pointing at the run; once its pages are remapped, a look
+/// again makes it its copy, in the page table too, and its release
+/// unmaps it.
+#[test]
+fn a_paged_buffer_is_in_the_page_table_by_its_runs_until_its_pages_move() {
+    let _serial = serial();
+    let Some(device) = device() else {
+        return;
+    };
+    let owner = DeviceRef::new(device);
+    let gpu = owner.gpu();
+    let (mut memory, start) = paged_memory(&[0, 2, 1]);
+    let len = 3 * KIB_64;
+    let mut found = [vi_memory::console::SectionRun {
+        at: vi_memory::TitleAddress::new(0),
+        len: 0,
+        section: vi_memory::SectionId::from_raw(1).expect("non-zero"),
+        offset: vi_memory::SectionOffset::new(0),
+    }; crate::paged::MAX_RUNS];
+    let n = runs_in(&memory, start, len, &mut found).expect("runs");
+    let runs: Vec<_> = found[..n]
+        .iter()
+        .map(|r| (*r, memory.section(r.section).expect("live")))
+        .collect();
+    let address = usize::try_from(start).expect("an address");
+    // SAFETY: the test keeps the title memory alive past the home.
+    let copy = unsafe { HostBuffer::new(gpu.device(), address, len) }.expect("a copy");
+    let paged = gpu
+        .paged_from(start, len, &runs, &Arc::new(copy))
+        .expect("a paged home");
+    assert_eq!(paged.runs().len(), 3, "0, 2, 1: no two in order");
+    let entry = |k: u64| gpu.page_table().entry(start + k * KIB_64);
+    let firsts: Vec<_> = (0..3).map(|k| entry(k).map(|e| e.1)).collect();
+    assert_eq!(firsts, [Some(0); 3], "each page the first of its run");
+    assert_ne!(entry(0).map(|e| e.0), entry(1).map(|e| e.0), "two views");
+    gpu.recheck_paged(&|at, len, out| runs_in(&memory, at, len, out));
+    assert!(!paged.is_stale(), "nothing moved");
+    let (first, second) = (
+        vi_memory::TitleAddress::new(start),
+        vi_memory::TitleAddress::new(start + KIB_64),
+    );
+    memory.map_shown(second, &[first]).expect("remapped");
+    gpu.recheck_paged(&|at, len, out| runs_in(&memory, at, len, out));
+    assert!(paged.is_stale() && paged.copy_is_used(), "its copy now");
+    let (slot, offset) = entry(1).expect("mapped");
+    assert_eq!(offset, u32::try_from(KIB_64).unwrap(), "into the copy");
+    assert_eq!(entry(0).map(|e| e.0), Some(slot), "one view of the copy");
+    gpu.release_paged(&paged, 0);
+    assert!(entry(0).is_none() && entry(2).is_none(), "unmapped");
+    drop(paged);
+    gpu.retire();
     drop(owner);
     release(device, 1);
 }

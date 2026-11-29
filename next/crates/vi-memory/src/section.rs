@@ -14,7 +14,7 @@ use windows_sys::Win32::Foundation::HANDLE;
 
 use crate::error::{MemoryError, Result};
 use crate::os;
-use crate::units::{SectionId, check_size};
+use crate::units::{SectionId, SectionOffset, check_aligned, check_size};
 
 /// The largest section this crate makes: the title's whole GPU memory fits
 /// several times over.
@@ -93,6 +93,70 @@ impl Section {
     /// here.
     pub(crate) fn handle(&self) -> HANDLE {
         self.handle
+    }
+
+    /// A view of its `len` bytes from `offset`, both multiples of 64 KiB,
+    /// mapped wherever the system finds room: what a D3D12 heap over that
+    /// part alone is opened from (`OpenExistingHeapFromAddress`, which
+    /// gives the commit back on release, `SPIKE.md`). It shows the same
+    /// memory as every other view of those pages.
+    ///
+    /// # Errors
+    /// [`MemoryError::Unaligned`], or [`MemoryError::OutOfRange`] past the
+    /// section's end; [`MemoryError::Os`] when the system refuses.
+    pub fn view(&self, offset: SectionOffset, len: u64) -> Result<SectionView> {
+        check_aligned(offset.get(), "section view offset")?;
+        check_aligned(len, "section view length")?;
+        let out_of_range = MemoryError::OutOfRange {
+            what: "section view",
+            start: offset.get(),
+            len,
+        };
+        let end = offset.get().checked_add(len).ok_or(out_of_range.clone())?;
+        if len == 0 || end > self.size {
+            return Err(out_of_range);
+        }
+        let bytes = usize::try_from(len).map_err(|_| out_of_range)?;
+        let at = os::map_view_anywhere(self.handle, offset.get(), bytes)?;
+        Ok(SectionView { at, len })
+    }
+}
+
+/// A view of part of a section that this value owns, mapped wherever the
+/// system found room ([`Section::view`]), unmapped on drop. The view keeps
+/// the memory it shows alive on its own, after the section's handle is
+/// closed.
+#[derive(Debug)]
+pub struct SectionView {
+    at: usize,
+    len: u64,
+}
+
+impl SectionView {
+    /// Its first byte's address.
+    #[must_use]
+    pub fn address(&self) -> usize {
+        self.at
+    }
+
+    /// Its length in bytes.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether it is empty (never: [`Section::view`] makes none).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Drop for SectionView {
+    fn drop(&mut self) {
+        if let Err(e) = os::unmap_view(self.at, false) {
+            tracing::warn!(error = %e, "a section view was not unmapped");
+        }
     }
 }
 
