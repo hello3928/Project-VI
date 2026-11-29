@@ -29,12 +29,13 @@ pub(crate) static PIPELINE_REQUEST: Span = Span::new("pipeline_request");
 pub(crate) static PIPELINE_BUILD: Span = Span::new("pipeline_build");
 /// A texture's change check, hashing included.
 pub(crate) static TEXTURE_CHECK: Span = Span::new("tex_check");
-/// Hashing a texture's title bytes.
+/// Hashing a texture's title bytes, on the hashing thread
+/// (`crate::texture::hasher`).
 pub(crate) static TEXTURE_HASH: Span = Span::new("tex_hash");
-/// A texture detiled on the CPU into a staging buffer, recorded.
+/// A texture detiled on the CPU into staging memory, recorded.
 pub(crate) static UPLOAD_CPU: Span = Span::new("upload_cpu");
-/// A staging buffer made for an upload.
-pub(crate) static STAGING: Span = Span::new("staging_alloc");
+/// Upload memory leased for an upload (`crate::texture::upload_pool`).
+pub(crate) static UPLOAD_LEASE: Span = Span::new("upload_lease");
 /// A texture's upload through the GPU detiling pass, recorded.
 pub(crate) static UPLOAD_GPU: Span = Span::new("upload_gpu");
 /// The extent of the mapping title memory lies in, asked of the system.
@@ -78,7 +79,7 @@ pub fn report() {
             &TEXTURE_CHECK,
             &TEXTURE_HASH,
             &UPLOAD_CPU,
-            &STAGING,
+            &UPLOAD_LEASE,
             &UPLOAD_GPU,
             &TEXTURE_MAKE,
             &SECTION_QUERY,

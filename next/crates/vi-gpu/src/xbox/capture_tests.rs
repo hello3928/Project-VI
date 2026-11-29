@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
 use super::*;
-use crate::texture::HostTexture;
+use crate::texture::{HostTexture, UploadPools};
 use crate::xbox::capture_png::tests::decode;
 use crate::xbox::textures::{record as barrier, resource_transition};
 use crate::{AdapterChoice, CommandPool, HostDevice, Queue};
@@ -99,11 +99,12 @@ fn a_presented_frame_is_read_back_and_written_with_its_pixels() {
     };
     let worker = Worker::new(settings).unwrap();
 
+    let uploads = UploadPools::new(host.device()).unwrap();
     let recording = pool.acquire().unwrap();
     let list = recording.list().clone();
     let to = |a, b| barrier(&list, resource_transition(frame.resource(), a, b));
     to(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    let staging = frame.upload(host.device(), &list).unwrap();
+    assert!(frame.upload(host.device(), &list, &uploads, recording.stamp()));
     to(
         D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -117,7 +118,7 @@ fn a_presented_frame_is_read_back_and_written_with_its_pixels() {
     worker.submitted(1, ticket.value(), 0);
     assert!(!worker.write_last(Duration::ZERO), "nothing is ready yet");
     queue.wait(ticket, Duration::from_secs(10)).unwrap();
-    drop(staging);
+    drop(uploads);
     // The next present sees the copy done; the capture is not due.
     worker.submitted(1, ticket.value() + 1, queue.completed());
     assert!(worker.write_last(EXIT_WAIT), "the exit capture is written");
