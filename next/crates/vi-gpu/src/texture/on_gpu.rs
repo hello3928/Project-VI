@@ -11,8 +11,8 @@
 
 use std::sync::atomic::Ordering;
 
+use vi_formats::LinearPitch;
 use vi_formats::detile::DetileConstants;
-use vi_formats::{Layout, LinearPitch, Subresource};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -28,16 +28,12 @@ use crate::error::{GpuError, Result};
 use crate::section::SectionBuffer;
 
 impl HostTexture {
-    /// Whether the GPU pass can detile it: an addressable layout under
+    /// Whether the GPU pass can detile it: addressable planes within
     /// 4 GiB, in the title's own texel format (the pass does not widen
     /// texels, `crate::widen`).
     #[must_use]
     pub fn detiles_on_gpu(&self) -> bool {
-        self.widening.is_none()
-            && self
-                .layout
-                .as_ref()
-                .is_some_and(|l| l.is_addressable() && u32::try_from(l.size()).is_ok())
+        self.widening.is_none() && self.is_addressable() && u32::try_from(self.bytes).is_ok()
     }
 
     /// Records its upload into `list` by the GPU pass `detiler`, reading
@@ -59,25 +55,25 @@ impl HostTexture {
         section: &SectionBuffer,
         restore: Option<&ID3D12RootSignature>,
     ) -> Result<Option<ID3D12Resource>> {
-        let Some(layout) = self.layout.as_ref().filter(|_| self.detiles_on_gpu()) else {
+        if !self.detiles_on_gpu() {
             return Ok(None);
-        };
+        }
         let Some(source) = section.gpu_address(self.title).filter(|a| a % 4 == 0) else {
             return Ok(None);
         };
         let mut footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); MAX_SUBRESOURCES];
-        let (count, total) = self.footprints(device, layout, &mut footprints)?;
+        let (count, total) = self.footprints(device, &mut footprints)?;
         let footprints = &footprints[..count];
         // Every subresource is checked before anything is recorded.
-        if (0..count).any(|i| constants(layout, footprints, i).is_none()) {
+        if (0..count).any(|i| self.constants(footprints, i).is_none()) {
             return Ok(None);
         }
         let rows = rows_buffer(device, total)?;
         let hash = self.title_hash();
         // SAFETY: a plain query of a live buffer.
         let destination = unsafe { rows.GetGPUVirtualAddress() };
-        for c in (0..count).filter_map(|i| constants(layout, footprints, i)) {
-            detiler.record(list, source, destination, &c, restore);
+        for (offset, c) in (0..count).filter_map(|i| self.constants(footprints, i)) {
+            detiler.record(list, source + offset, destination, &c, restore);
         }
         crate::xbox::textures::record(
             list,
@@ -96,27 +92,26 @@ impl HostTexture {
     }
 }
 
-/// The pass's constants for subresource `index` (D3D12 numbers them mip
-/// by mip within each slice) at `footprints[index]`; `None` when the pass
-/// cannot take it.
-fn constants(
-    layout: &Layout,
-    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
-    index: usize,
-) -> Option<DetileConstants> {
-    let f = footprints.get(index)?;
-    let index = u32::try_from(index).ok()?;
-    let mips = layout.desc().mips.max(1);
-    let sub = Subresource {
-        mip: index % mips,
-        slice: index / mips,
-    };
-    let row = u64::from(f.Footprint.RowPitch);
-    let pitch = LinearPitch {
-        row,
-        depth: row * u64::from(f.Footprint.Height),
-    };
-    layout.detile_constants(sub, f.Offset, pitch).ok()
+impl HostTexture {
+    /// The pass's constants for subresource `index` (D3D12's numbering,
+    /// [`HostTexture::subresource`]) at `footprints[index]`, and the
+    /// offset of its plane in the title texture, which the pass reads
+    /// from; `None` when the pass cannot take it.
+    fn constants(
+        &self,
+        footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+        index: usize,
+    ) -> Option<(u64, DetileConstants)> {
+        let f = footprints.get(index)?;
+        let (layout, offset, sub, _) = self.subresource(index)?;
+        let row = u64::from(f.Footprint.RowPitch);
+        let pitch = LinearPitch {
+            row,
+            depth: row * u64::from(f.Footprint.Height),
+        };
+        let c = layout.detile_constants(sub, f.Offset, pitch).ok()?;
+        offset.is_multiple_of(4).then_some((offset, c))
+    }
 }
 
 /// A buffer of `bytes` in video memory that the pass writes rows into.

@@ -10,7 +10,11 @@
 //! reads 1). The console's 10-bit float colour formats widen to
 //! `R16G16B16A16_FLOAT`, which holds each of their values exactly: red in
 //! bits 0 to 9, green 10 to 19, blue 20 to 29, a 2-bit `UNORM` alpha in 30
-//! and 31; each colour an unsigned float with no infinities.
+//! and 31; each colour an unsigned float with no infinities. The
+//! console's 16-bit depth (of its depth formats with stencil, 118 to 120)
+//! widens to 32-bit float depth, the depth plane of PC's
+//! `D32_FLOAT_S8X24`, each value `d / 65535` rounded to the nearest float
+//! (`crate::xbox::formats`); stencil planes are copied as they are.
 //!
 //! **Unknown.** The exponent biases of the console's float formats: 3 for
 //! the 3-bit exponent (the largest value 31.875) and 7 for the 4-bit one
@@ -32,6 +36,8 @@ pub enum Widening {
     /// The console's 10-bit floats of a 4-bit exponent, with 2-bit alpha,
     /// to `R16G16B16A16_FLOAT`.
     Float6e4,
+    /// 16-bit `UNORM` depth to 32-bit float depth.
+    Depth16,
 }
 
 /// Half-float bits of a 2-bit `UNORM` alpha: 0, 1/3, 2/3, 1.
@@ -42,7 +48,7 @@ impl Widening {
     #[must_use]
     pub const fn narrow_bytes(self) -> usize {
         match self {
-            Self::B5G6R5 | Self::B5G5R5A1 | Self::B4G4R4A4 => 2,
+            Self::B5G6R5 | Self::B5G5R5A1 | Self::B4G4R4A4 | Self::Depth16 => 2,
             Self::Float7e3 | Self::Float6e4 => 4,
         }
     }
@@ -103,8 +109,22 @@ impl Widening {
                 let alpha = u64::from(ALPHA_HALF[field(30, 2) as usize]);
                 half(0) | half(10) << 16 | half(20) << 32 | alpha << 48
             }
+            Self::Depth16 => u64::from(unorm16_to_float(texel).to_bits()),
         }
     }
+}
+
+/// The 32-bit float nearest the value of 16-bit `UNORM` `value` (its low
+/// 16 bits): `value / 65535`, 0 and 1 exactly.
+fn unorm16_to_float(value: u32) -> f32 {
+    let value = value & 0xffff;
+    // Both are exact in f64, and the quotient rounds once to f32.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the nearest f32 of a value in 0..=1 is what is wanted"
+    )]
+    let nearest = (f64::from(value) / 65535.0) as f32;
+    nearest
 }
 
 /// The half-float bits of an unsigned 10-bit float `value` with an
@@ -217,6 +237,25 @@ mod tests {
             assert_eq!(half_value(half(1)).to_bits(), 1.5f64.to_bits());
             assert_eq!(half(2), 0);
             assert_eq!(half(3), 0x3955, "alpha 2/3");
+        }
+    }
+
+    #[test]
+    fn sixteen_bit_depth_widens_to_its_value_as_a_float() {
+        let mut row = [0u8; 16];
+        for (at, value) in [0u16, 65535, 32768, 1].iter().enumerate() {
+            row[at * 2..at * 2 + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        Widening::Depth16.widen_row(&mut row, 4);
+        let float = |at: usize| f32::from_le_bytes(row[at * 4..at * 4 + 4].try_into().unwrap());
+        assert_eq!(float(0).to_bits(), 0f32.to_bits());
+        assert_eq!(float(1).to_bits(), 1f32.to_bits());
+        assert!((f64::from(float(2)) - 32768.0 / 65535.0).abs() < 1e-7);
+        assert!((f64::from(float(3)) - 1.0 / 65535.0).abs() < 1e-12);
+        for value in 0..=u16::MAX {
+            let f = unorm16_to_float(u32::from(value));
+            let back = (f64::from(f) * 65535.0).round();
+            assert_eq!(back.to_bits(), f64::from(value).to_bits(), "{value}");
         }
     }
 

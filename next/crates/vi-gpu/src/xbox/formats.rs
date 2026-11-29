@@ -5,8 +5,16 @@
 //! in two planes), 189 to 191 (as the old runtime found them,
 //! `crates/pvi-gpu/src/resource.rs`). The depth formats become PC's
 //! 32-bit float depth with stencil (20, 21, 22), which hold at least as
-//! much. The others pass unchanged, so D3D12 refuses what uses them, and
-//! that is logged where it happens, except as follows.
+//! much: their 16-bit depth plane widens to 32-bit floats
+//! ([`Widening::Depth16`]), their stencil plane is PC's. The others pass
+//! unchanged, so D3D12 refuses what uses them, and that is logged where
+//! it happens, except as follows.
+//!
+//! **Depth with stencil** is two planes on the console as on PC (depth
+//! 4 bytes an element, 2 for the console's 16-bit depth, then a one-byte
+//! stencil plane, `crate::xbox::layout`), so a host texture of PC's
+//! two-plane formats holds the title's planes one for one. PC's `X8X24`
+//! padding of 32-bit depth with stencil is never in title memory.
 //!
 //! **Wider formats.** The console renders to and writes every format; a
 //! PC may not (an RTX 3060 makes `B5G5R5A1` render targets but cannot
@@ -48,8 +56,9 @@ fn wider(format: u32, target: bool, textures: &TextureFormats) -> Option<(u32, W
 
 /// The format a host texture of console `format` is made in, on a host
 /// whose textures can be `textures`, and how its texels widen if wider: a
-/// depth texture is typeless ([`resource_format`]); a texture the GPU
-/// renders to or writes (`target`) is wider when [`target_format`] is.
+/// depth texture is typeless ([`resource_format`]); the console's 16-bit
+/// depth widens to 32-bit float depth; a texture the GPU renders to or
+/// writes (`target`) is wider when [`target_format`] is.
 #[must_use]
 pub(crate) fn texture_format(
     format: u32,
@@ -57,8 +66,14 @@ pub(crate) fn texture_format(
     target: bool,
     textures: &TextureFormats,
 ) -> (u32, Option<Widening>) {
+    let depth16 = CONSOLE_DEPTH16
+        .contains(&format)
+        .then_some(Widening::Depth16);
     if depth {
-        return (resource_format(format, true), None);
+        return (resource_format(format, true), depth16);
+    }
+    if depth16.is_some() {
+        return (host_format(format), depth16);
     }
     let host = host_format(format);
     wider(host, target, textures).map_or((host, None), |(wide, how)| (wide, Some(how)))
@@ -72,6 +87,9 @@ pub(crate) fn target_format(format: u32, textures: &TextureFormats) -> u32 {
     let host = host_format(format);
     wider(host, true, textures).map_or(host, |(wide, _)| wide)
 }
+
+/// The console's 16-bit depth formats with stencil.
+const CONSOLE_DEPTH16: [u32; 3] = [118, 119, 120];
 
 /// The host format number for the console's `format`.
 #[must_use]
@@ -202,9 +220,18 @@ mod tests {
         );
         assert_eq!(texture_format(28, false, true, &host), (28, None));
         assert_eq!(
-            texture_format(118, true, true, &host),
+            texture_format(20, true, true, &host),
             (19, None),
             "depth: typeless"
+        );
+        assert_eq!(
+            texture_format(118, true, true, &host),
+            (19, Some(Widening::Depth16)),
+            "16-bit depth: typeless 32-bit float depth"
+        );
+        assert_eq!(
+            texture_format(120, false, false, &host).1,
+            Some(Widening::Depth16)
         );
         let ideal = TextureFormats::ALL;
         assert_eq!(texture_format(86, false, true, &ideal), (86, None));

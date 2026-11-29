@@ -8,6 +8,13 @@
 //! A host texture in a wider format than the title's is detiled on the
 //! CPU, each detiled row widened in place ([`crate::widen`]).
 //!
+//! **Planes.** A depth texture with stencil is two planes in title memory
+//! as in the host texture (`crate::xbox::layout`): the stencil plane, of
+//! one-byte elements, starts at an offset of its own
+//! ([`HostTexture::with_stencil`]). D3D12 numbers the host texture's
+//! subresources plane by plane, each plane slice by slice and each slice
+//! mip by mip, and each is detiled from its own plane.
+//!
 //! **When it is detiled.** A texture is uploaded before a command uses it
 //! when its title memory may have changed since the last upload: it is
 //! made [`HostTexture::mark_changed`] (made so, by the write observer for
@@ -61,7 +68,11 @@ pub struct HostTexture {
     desc: D3D12_RESOURCE_DESC,
     title: u64,
     bytes: u64,
+    /// The layout of its first plane (a depth texture's depth plane).
     layout: Option<Layout>,
+    /// A depth texture's stencil plane: its offset in the title texture,
+    /// and its layout.
+    stencil: Option<(u64, Layout)>,
     /// How its texels widen from the title's, when its format is wider.
     widening: Option<Widening>,
     /// The title's memory may differ from the host texture.
@@ -139,6 +150,7 @@ impl HostTexture {
             title,
             bytes,
             layout,
+            stencil: None,
             widening,
             changed: AtomicBool::new(true),
             gpu_written: AtomicBool::new(false),
@@ -151,6 +163,20 @@ impl HostTexture {
             wants_twin: false,
             twin: OnceLock::new(),
         })
+    }
+
+    /// It, with a stencil plane laid out as `surface` at `offset` in its
+    /// title memory; left as it is when the plane has no layout or does
+    /// not lie within its title memory.
+    #[must_use]
+    pub fn with_stencil(mut self, offset: u64, surface: &SurfaceDesc) -> Self {
+        let plane = Layout::new(surface).ok().filter(|l| {
+            offset
+                .checked_add(l.size())
+                .is_some_and(|end| end <= self.bytes)
+        });
+        self.stencil = plane.map(|l| (offset, l));
+        self
     }
 
     /// It, as a depth texture the title also writes through unordered
@@ -329,12 +355,12 @@ impl HostTexture {
         list: &ID3D12GraphicsCommandList,
     ) -> Result<Option<ID3D12Resource>> {
         let _timed = crate::timing::UPLOAD_CPU.start();
-        let Some(layout) = self.layout.as_ref().filter(|l| l.is_addressable()) else {
+        if !self.is_addressable() {
             self.refuse(&"a texture in a layout not detiled on the CPU");
             return Ok(None);
-        };
+        }
         let mut footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); MAX_SUBRESOURCES];
-        let (count, total) = match self.footprints(device, layout, &mut footprints) {
+        let (count, total) = match self.footprints(device, &mut footprints) {
             Ok(found) => found,
             Err(error) => {
                 self.refuse(&error);
@@ -343,13 +369,7 @@ impl HostTexture {
         };
         let staging = staging_buffer(device, total)?;
         let hash = self.title_hash();
-        let filled = fill(
-            &staging,
-            layout,
-            self.title_bytes(),
-            &footprints[..count],
-            self.widening,
-        );
+        let filled = self.fill(&staging, &footprints[..count]);
         if let Err(error) = filled {
             if let GpuError::Call { .. } = error {
                 return Err(error);
@@ -367,6 +387,71 @@ impl HostTexture {
         Ok(Some(staging))
     }
 
+    /// Detiles its title bytes into `staging`, subresource by subresource
+    /// at `footprints`, widening the first plane's texels as its widening
+    /// says when the host's are wider.
+    fn fill(
+        &self,
+        staging: &ID3D12Resource,
+        footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+    ) -> Result<()> {
+        let total = footprints.last().map_or(0, |f| {
+            f.Offset
+                + u64::from(f.Footprint.RowPitch)
+                    * u64::from(f.Footprint.Height)
+                    * u64::from(f.Footprint.Depth)
+        });
+        let len = usize::try_from(total).unwrap_or(0);
+        let mut mapped = core::ptr::null_mut();
+        let nothing_read = D3D12_RANGE { Begin: 0, End: 0 };
+        // SAFETY: maps a live upload buffer of at least `len` bytes.
+        unsafe { staging.Map(0, Some(&raw const nothing_read), Some(&raw mut mapped)) }
+            .map_err(|e| GpuError::call("Resource::Map(staging)", &e))?;
+        // SAFETY: the mapping holds the buffer's bytes, at least `len`, and
+        // nothing else reads or writes them until it is unmapped below.
+        let linear = unsafe { core::slice::from_raw_parts_mut(mapped.cast::<u8>(), len) };
+        let result = self.detile_into(linear, footprints);
+        // SAFETY: unmaps the mapping made above; `linear` is not used after.
+        unsafe { staging.Unmap(0, None) };
+        result
+    }
+
+    /// Detiles every subresource at `footprints` into `linear`.
+    fn detile_into(
+        &self,
+        linear: &mut [u8],
+        footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+    ) -> Result<()> {
+        let tiled = self.title_bytes();
+        let len = linear.len();
+        for (index, f) in footprints.iter().enumerate() {
+            let fail = || GpuError::OutOfRange {
+                what: "texture subresource",
+                value: index as u64,
+                bound: footprints.len() as u64,
+            };
+            let (layout, offset, sub, first) = self.subresource(index).ok_or_else(fail)?;
+            let plane = usize::try_from(offset)
+                .ok()
+                .and_then(|o| tiled.get(o..))
+                .ok_or_else(fail)?;
+            let row = u64::from(f.Footprint.RowPitch);
+            let pitch = LinearPitch {
+                row,
+                depth: row * u64::from(f.Footprint.Height),
+            };
+            let start = usize::try_from(f.Offset).unwrap_or(usize::MAX).min(len);
+            if let Err(error) = layout.detile_subresource(plane, sub, &mut linear[start..], pitch) {
+                tracing::debug!(?error, ?sub, first, "a subresource was not detiled");
+                return Err(fail());
+            }
+            if let Some(widening) = self.widening.filter(|_| first) {
+                widen_rows(linear, f, widening);
+            }
+        }
+        Ok(())
+    }
+
     /// Uploads of it are refused, for `why`, until its title memory is
     /// changed again ([`HostTexture::mark_changed`]); logged once.
     fn refuse(&self, why: &dyn core::fmt::Display) {
@@ -376,15 +461,54 @@ impl HostTexture {
         self.changed.store(false, Ordering::Release);
     }
 
-    /// D3D12's copyable footprints of every subresource; how many, and
-    /// their bytes together.
+    /// Whether every plane's layout has addresses, so the CPU detiles it.
+    fn is_addressable(&self) -> bool {
+        self.layout.as_ref().is_some_and(Layout::is_addressable)
+            && self
+                .stencil
+                .as_ref()
+                .is_none_or(|(_, l)| l.is_addressable())
+    }
+
+    /// Subresources of each plane: its mips in each of its slices.
+    fn plane_subresources(&self) -> usize {
+        self.layout
+            .as_ref()
+            .map_or(0, |l| l.desc().mips as usize * l.copy_slices() as usize)
+    }
+
+    /// D3D12's subresource `index` (planes outermost, then array slices,
+    /// then mips) in title memory: its plane's layout and the plane's
+    /// offset in the title texture, the subresource in the plane, and
+    /// whether it is in the first plane.
+    fn subresource(&self, index: usize) -> Option<(&Layout, u64, Subresource, bool)> {
+        let per_plane = self.plane_subresources();
+        let layout = self.layout.as_ref()?;
+        let first = index < per_plane;
+        let (layout, offset, within) = if first {
+            (layout, 0, index)
+        } else {
+            let (offset, stencil) = self.stencil.as_ref()?;
+            (stencil, *offset, index - per_plane)
+        };
+        let within = u32::try_from(within).ok()?;
+        let mips = layout.desc().mips.max(1);
+        let sub = Subresource {
+            mip: within % mips,
+            slice: within / mips,
+        };
+        (sub.slice < layout.copy_slices()).then_some((layout, offset, sub, first))
+    }
+
+    /// D3D12's copyable footprints of every subresource of every plane;
+    /// how many, and their bytes together.
     fn footprints(
         &self,
         device: &ID3D12Device,
-        layout: &Layout,
         out: &mut [D3D12_PLACED_SUBRESOURCE_FOOTPRINT; MAX_SUBRESOURCES],
     ) -> Result<(usize, u64)> {
-        let count = layout.desc().mips as usize * layout.copy_slices() as usize;
+        let planes = 1 + usize::from(self.stencil.is_some());
+        let count = self.plane_subresources() * planes;
         if count == 0 || count > MAX_SUBRESOURCES {
             return Err(GpuError::OutOfRange {
                 what: "texture subresources",
@@ -485,63 +609,6 @@ fn widen_rows(
         };
         widening.widen_row(bytes, texels);
     }
-}
-
-/// Detiles `tiled` into `staging`, subresource by subresource at
-/// `footprints` (D3D12 numbers them mip by mip within each slice),
-/// widening the texels as `widening` says when the host's are wider.
-fn fill(
-    staging: &ID3D12Resource,
-    layout: &Layout,
-    tiled: &[u8],
-    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
-    widening: Option<Widening>,
-) -> Result<()> {
-    let total = footprints.last().map_or(0, |f| {
-        f.Offset
-            + u64::from(f.Footprint.RowPitch)
-                * u64::from(f.Footprint.Height)
-                * u64::from(f.Footprint.Depth)
-    });
-    let len = usize::try_from(total).unwrap_or(0);
-    let mut mapped = core::ptr::null_mut();
-    let nothing_read = D3D12_RANGE { Begin: 0, End: 0 };
-    // SAFETY: maps a live upload buffer of at least `len` bytes.
-    unsafe { staging.Map(0, Some(&raw const nothing_read), Some(&raw mut mapped)) }
-        .map_err(|e| GpuError::call("Resource::Map(staging)", &e))?;
-    // SAFETY: the mapping holds the buffer's bytes, at least `len`, and
-    // nothing else reads or writes them until it is unmapped below.
-    let linear = unsafe { core::slice::from_raw_parts_mut(mapped.cast::<u8>(), len) };
-    let mips = layout.desc().mips.max(1);
-    let mut result = Ok(());
-    for (index, f) in footprints.iter().enumerate() {
-        let index = u32::try_from(index).unwrap_or(0);
-        let sub = Subresource {
-            mip: index % mips,
-            slice: index / mips,
-        };
-        let row = u64::from(f.Footprint.RowPitch);
-        let pitch = LinearPitch {
-            row,
-            depth: row * u64::from(f.Footprint.Height),
-        };
-        let start = usize::try_from(f.Offset).unwrap_or(usize::MAX).min(len);
-        if let Err(error) = layout.detile_subresource(tiled, sub, &mut linear[start..], pitch) {
-            tracing::debug!(?error, ?sub, "a subresource was not detiled");
-            result = Err(GpuError::OutOfRange {
-                what: "texture subresource",
-                value: u64::from(index),
-                bound: footprints.len() as u64,
-            });
-            break;
-        }
-        if let Some(widening) = widening {
-            widen_rows(linear, f, widening);
-        }
-    }
-    // SAFETY: unmaps the mapping made above; `linear` is not used after.
-    unsafe { staging.Unmap(0, None) };
-    result
 }
 
 /// Records the copy of subresource `index` from `staging` at `footprint`.

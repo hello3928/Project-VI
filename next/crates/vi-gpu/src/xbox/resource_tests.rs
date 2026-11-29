@@ -103,8 +103,13 @@ fn a_committed_buffer_is_console_memory_its_cpu_and_gpu_address_alike() {
 
 /// A heap of two 64 KiB pages on `device`.
 pub(crate) fn heap_of_two_pages(device: This) -> This {
+    heap_of_pages(device, 2)
+}
+
+/// A heap of `pages` 64 KiB pages on `device`.
+pub(crate) fn heap_of_pages(device: This, pages: u64) -> This {
     let desc = HeapDesc {
-        size: 2 * KIB_64,
+        size: pages * KIB_64,
         ..HeapDesc::default()
     };
     let mut heap = core::ptr::null_mut();

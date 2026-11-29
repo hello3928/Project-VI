@@ -297,6 +297,10 @@ pub(crate) fn make_home(
             footprint.surface,
             plan.widening,
         );
+        let made = made.map(|t| match footprint.stencil {
+            Some(plane) => t.with_stencil(plane.offset, &plane.surface),
+            None => t,
+        });
         let made = made.map(|t| match plan.views {
             Some((read, write)) => t.with_view_formats(read, write),
             None => t,

@@ -611,3 +611,6 @@ fn a_texture_the_host_holds_wider_is_detiled_into_its_wider_texels() {
 
 #[path = "twin_tests.rs"]
 mod twin;
+
+#[path = "depth_planes_tests.rs"]
+mod depth_planes;

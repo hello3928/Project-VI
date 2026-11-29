@@ -13,8 +13,19 @@
 //! targets, `64KB_R_X` for render targets, `4KB_S` otherwise. The size is
 //! the layout's, aligned to the layout's alignment unless the description
 //! asks for more. A texture whose format or shape `vi-formats` does not
-//! lay out (three-byte depth and stencil, video formats) is packed: every
-//! mip of every slice and sample, 64 KiB aligned.
+//! lay out (video formats) is packed: every mip of every slice and
+//! sample, 64 KiB aligned.
+//!
+//! **Depth with stencil.** The console's GPU keeps depth and stencil
+//! apart, as every GFX10 part does: a depth format with stencil (32-bit
+//! float depth 19 to 22, 24-bit depth 44 to 47, the console's 16-bit
+//! depth 118 to 120) is two planes, its depth in elements of 4 bytes (2
+//! for 16-bit depth) and its stencil in a plane of one-byte elements in
+//! the same mode, which starts at the depth plane's end, aligned to its
+//! own alignment ([`texture_element`], [`Footprint::stencil`]). This is
+//! `vi-hle`'s XG rule too, so the sizes the title gets from either agree.
+//! The X8X24 padding of PC's `D32_FLOAT_S8X24` is a host packing, never
+//! the console's: those textures take 5 bytes a texel, not 8.
 //!
 //! **Unknown.** Whether the library picks differently for small or
 //! multisampled textures; the old runtime's pick was enough for the title
@@ -68,8 +79,22 @@ pub(crate) struct Footprint {
     pub(crate) size: u64,
     /// A power of two.
     pub(crate) alignment: u64,
-    /// The tiled layout of a texture `vi-formats` lays out.
+    /// The tiled layout of a texture `vi-formats` lays out: its first
+    /// plane (the depth plane of a depth format with stencil).
     pub(crate) surface: Option<SurfaceDesc>,
+    /// The stencil plane of a depth format with stencil.
+    pub(crate) stencil: Option<StencilPlane>,
+}
+
+/// The stencil plane of a texture: where it starts in the texture's
+/// memory, and its layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StencilPlane {
+    /// Bytes from the texture's start, a multiple of the plane's
+    /// alignment.
+    pub(crate) offset: u64,
+    /// One-byte elements, in the depth plane's shape and mode.
+    pub(crate) surface: SurfaceDesc,
 }
 
 /// Bytes per element and texels per element side of DXGI format
@@ -91,6 +116,18 @@ pub(crate) fn element(format: u32) -> Option<(u32, u32)> {
         73..=78 | 82..=84 | 94..=99 => (16, 4),
         _ => return None,
     })
+}
+
+/// Bytes and texels per element side of the first plane of a texture of
+/// DXGI format `format`, and whether a one-byte stencil plane follows it
+/// (module comment, "Depth with stencil"); `None` as for [`element`].
+#[must_use]
+pub(crate) fn texture_element(format: u32) -> Option<(u32, u32, bool)> {
+    match format {
+        19..=22 | 44..=47 => Some((4, 1, true)),
+        118..=120 => Some((2, 1, true)),
+        other => element(other).map(|(bytes, side)| (bytes, side, false)),
+    }
 }
 
 /// The swizzle mode a texture is laid out in, or `None` for a layout field
@@ -123,7 +160,8 @@ pub(crate) fn mip_count(desc: &ResourceDesc) -> u32 {
     64 - largest.leading_zeros()
 }
 
-/// The console surface of texture `desc`, if `vi-formats` lays it out.
+/// The console surface of texture `desc`, if `vi-formats` lays it out:
+/// its first plane (the depth plane of a depth format with stencil).
 #[must_use]
 pub(crate) fn surface(desc: &ResourceDesc) -> Option<SurfaceDesc> {
     let dimension = match desc.dimension {
@@ -132,7 +170,7 @@ pub(crate) fn surface(desc: &ResourceDesc) -> Option<SurfaceDesc> {
         TEXTURE_3D => Dimension::D3,
         _ => return None,
     };
-    let (bytes, side) = element(desc.format)?;
+    let (bytes, side, _) = texture_element(desc.format)?;
     let surface = SurfaceDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
@@ -160,14 +198,27 @@ pub(crate) fn footprint(desc: &ResourceDesc) -> Option<Footprint> {
         && let Some(surface) = surface(desc)
         && let Ok(layout) = Layout::new(&surface)
     {
-        let alignment = desc.alignment.max(layout.alignment());
+        let (_, _, has_stencil) = texture_element(desc.format)?;
+        let stencil = if has_stencil {
+            Some(stencil_plane(&surface, &layout)?)
+        } else {
+            None
+        };
+        let end = stencil.as_ref().map_or(Some(layout.size()), |(plane, l)| {
+            plane.offset.checked_add(l.size())
+        })?;
+        let planes = stencil
+            .as_ref()
+            .map_or(layout.alignment(), |(_, l)| l.alignment());
+        let alignment = desc.alignment.max(layout.alignment()).max(planes);
         if !alignment.is_power_of_two() {
             return None;
         }
         return Some(Footprint {
-            size: layout.size().checked_next_multiple_of(alignment)?,
+            size: end.checked_next_multiple_of(alignment)?,
             alignment,
             surface: Some(surface),
+            stencil: stencil.map(|(plane, _)| plane),
         });
     }
     let bytes = if desc.dimension == BUFFER {
@@ -184,7 +235,21 @@ pub(crate) fn footprint(desc: &ResourceDesc) -> Option<Footprint> {
         size: bytes.checked_next_multiple_of(KIB_64)?,
         alignment,
         surface: None,
+        stencil: None,
     })
+}
+
+/// The stencil plane of a texture whose depth plane is `depth`, laid out
+/// as `layout`, and the stencil plane's layout; `None` when it has none.
+fn stencil_plane(depth: &SurfaceDesc, layout: &Layout) -> Option<(StencilPlane, Layout)> {
+    let surface = SurfaceDesc {
+        element: ElementBytes::B1,
+        texels: ElementTexels::One,
+        ..*depth
+    };
+    let plane = Layout::new(&surface).ok()?;
+    let offset = layout.size().checked_next_multiple_of(plane.alignment())?;
+    Some((StencilPlane { offset, surface }, plane))
 }
 
 /// Every mip of every slice and sample of texture `desc`, packed.
@@ -275,11 +340,14 @@ mod tests {
     }
 
     #[test]
-    fn formats_without_a_layout_are_packed_and_mips_default_to_the_chain() {
-        // Two-plane 16-bit depth with stencil: 3 bytes a texel.
-        let desc = texture(64, 64, 118);
+    fn textures_without_a_layout_are_packed_and_mips_default_to_the_chain() {
+        // A layout field that names no mode.
+        let desc = ResourceDesc {
+            layout: 7,
+            ..texture(64, 64, 28)
+        };
         let f = footprint(&desc).unwrap();
-        assert_eq!((f.size, f.surface), (KIB_64, None));
+        assert_eq!((f.size, f.surface, f.stencil), (KIB_64, None, None));
         assert_eq!(
             mip_count(&ResourceDesc {
                 mip_levels: 0,
@@ -289,5 +357,76 @@ mod tests {
         );
         assert!(element(0).is_none() && element(130).is_none());
         assert_eq!(element(71), Some((8, 4)), "BC1");
+    }
+
+    fn depth_target(width: u64, height: u32, format: u32) -> ResourceDesc {
+        ResourceDesc {
+            flags: FLAG_DEPTH,
+            ..texture(width, height, format)
+        }
+    }
+
+    #[test]
+    fn a_depth_format_with_stencil_is_a_depth_plane_and_a_stencil_plane_after_it() {
+        // 32-bit float depth with stencil, the library's pick: 64KB_Z_X,
+        // 4-byte depth in 128x128 blocks, 1-byte stencil in 256x256.
+        let f = footprint(&depth_target(1920, 1080, 20)).unwrap();
+        let depth = f.surface.unwrap();
+        assert_eq!(depth.mode, SwizzleMode::Sw64kbZX);
+        assert_eq!(depth.element, ElementBytes::B4);
+        let stencil = f.stencil.unwrap();
+        assert_eq!(stencil.surface.element, ElementBytes::B1);
+        assert_eq!(stencil.offset, 1920 * 1152 * 4);
+        assert_eq!(f.size, stencil.offset + 2048 * 1280);
+        assert_eq!(f.alignment, KIB_64);
+        // A 3840x2160 target takes 4 + 1 bytes a texel, not PC's 8.
+        let f = footprint(&depth_target(3840, 2160, 20)).unwrap();
+        assert_eq!(f.stencil.unwrap().offset, 3840 * 2176 * 4);
+        assert_eq!(f.size, 3840 * 2176 * 4 + 3840 * 2304);
+        // The console's 16-bit depth: 2-byte depth, then stencil.
+        let f = footprint(&depth_target(1920, 1080, 118)).unwrap();
+        assert_eq!(f.surface.unwrap().element, ElementBytes::B2);
+        assert!(f.stencil.is_some());
+        assert!(
+            footprint(&depth_target(1920, 1080, 40))
+                .unwrap()
+                .stencil
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn depth_planes_agree_with_the_xg_library() {
+        for format in [19, 20, 21, 22, 40, 44, 45, 46, 47, 55, 118, 119, 120] {
+            for (width, height, mips) in [(1920, 1080, 1), (3840, 2160, 1), (512, 512, 10)] {
+                let desc = ResourceDesc {
+                    mip_levels: mips,
+                    ..depth_target(width, height, format)
+                };
+                let ours = footprint(&desc).unwrap();
+                let xg = vi_hle::xg::texture(&vi_hle::xg::ResourceDesc {
+                    dimension: desc.dimension,
+                    alignment: desc.alignment,
+                    width: desc.width,
+                    height: desc.height,
+                    depth_or_array: desc.depth_or_array_size,
+                    mips: desc.mip_levels,
+                    format: desc.format,
+                    samples: desc.sample_count,
+                    quality: desc.sample_quality,
+                    layout: desc.layout,
+                    flags: desc.flags,
+                })
+                .unwrap();
+                let what = format!("format {format}, {width}x{height}, {mips} mips");
+                let planes: Vec<u64> = xg.planes.iter().map(|p| p.offset).collect();
+                let ours_planes: Vec<u64> = core::iter::once(0)
+                    .chain(ours.stencil.map(|s| s.offset))
+                    .collect();
+                assert_eq!(ours_planes, planes, "{what}");
+                assert_eq!(ours.size, xg.size.next_multiple_of(xg.alignment), "{what}");
+                assert_eq!(ours.alignment, xg.alignment, "{what}");
+            }
+        }
     }
 }
