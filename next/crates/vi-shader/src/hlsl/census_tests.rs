@@ -387,8 +387,58 @@ fn the_users_shader_pack_translates_compiles_and_validates() {
         ..Options::default()
     };
     let data = std::fs::read(&path).expect("PVI_SHADER_PACK names a readable file");
+    let items = gather(&data, usize::MAX);
+    run_census(dxc, items, limit, options);
+}
+
+/// `PVI_CENSUS_RECORDS`: a folder outside the repository of raw program
+/// records, one per file (as the GPU side encodes them), translated,
+/// compiled and counted as the pack's programs are, with the same
+/// switches. Records that do not decode, or hold a program the intake did
+/// not take, are not counted.
+#[test]
+fn the_users_raw_records_translate_compile_and_validate() {
+    let Some(dir) = std::env::var_os("PVI_CENSUS_RECORDS") else {
+        return;
+    };
+    let dxc = match Dxc::shared() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("no DXC ({e}); skipped");
+            return;
+        }
+    };
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in std::fs::read_dir(dir).expect("a readable folder").flatten() {
+        let Some(item) = std::fs::read(entry.path()).ok().and_then(|b| raw_item(&b)) else {
+            continue;
+        };
+        let mut h = DefaultHasher::new();
+        let p = &item.program;
+        (&p.code, p.wave == WaveSize::Wave64, p.stage, p.vgprs).hash(&mut h);
+        if seen.insert(h.finish()) {
+            items.push(Item {
+                id: h.finish(),
+                ..item
+            });
+        }
+    }
+    let limit = std::env::var("PVI_CENSUS_LIMIT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(usize::MAX);
+    let options = Options {
+        approximate_halves: std::env::var("PVI_CENSUS_APPROX").is_ok_and(|v| v == "1"),
+        ..Options::default()
+    };
+    run_census(dxc, items, limit, options);
+}
+
+/// Translates, compiles and counts `items` (those of `PVI_CENSUS_STAGE`,
+/// at most `limit`) on the worker pool, and prints the report.
+fn run_census(dxc: &Dxc, mut items: Vec<Item>, limit: usize, options: Options) {
     let stage = std::env::var("PVI_CENSUS_STAGE").unwrap_or_default();
-    let mut items = gather(&data, usize::MAX);
     items.retain(|i| stage_key(&i.program).contains(&stage));
     items.truncate(limit);
     let workers = std::env::var("PVI_CENSUS_WORKERS")
@@ -553,12 +603,17 @@ fn container_hash(bytes: &[u8]) -> u64 {
 }
 
 /// The first program of the pack's container whose GPU-side hash is
-/// `want`.
+/// `want`: of a database record's unpacked bytes, or of a container stored
+/// as it is (in an executable), over the size its header gives.
 fn container_item(data: &[u8], want: &str) -> Option<Item> {
-    for at in find_all(data, MARKER) {
-        let Some(bytes) = record(data, at) else {
-            continue;
-        };
+    let records = find_all(data, MARKER)
+        .into_iter()
+        .filter_map(|at| record(data, at));
+    let stored = find_all(data, *b"DXBC").into_iter().filter_map(|at| {
+        let size = crate::container::Dxbc::parse(&data[at..]).ok()?.size;
+        Some(data[at..at + size].to_vec())
+    });
+    for bytes in records.chain(stored) {
         if format!("{:016x}", container_hash(&bytes)) != want {
             continue;
         }
@@ -636,10 +691,35 @@ fn time_one_program() {
     }
 }
 
-/// The program `want` names: in a container saved outside the
-/// repository (`PVI_CENSUS_CONTAINER`, as the title passed it; its compute
-/// program), by the GPU side's container hash, or by its code's hash.
+/// The raw program record saved outside the repository that
+/// `PVI_CENSUS_RECORD` names (as the GPU side encodes it), if any.
+fn record_item() -> Option<Item> {
+    raw_item(&std::fs::read(std::env::var_os("PVI_CENSUS_RECORD")?).ok()?)
+}
+
+/// The program of raw program record `bytes`, if it holds one.
+fn raw_item(bytes: &[u8]) -> Option<Item> {
+    let raw = crate::container::raw::Record::decode(bytes)
+        .ok()?
+        .into_program()
+        .ok()?;
+    Some(Item {
+        id: 0,
+        outputs: raw.outputs(),
+        program: raw.program,
+        inputs: Vec::new(),
+        prims: Vec::new(),
+    })
+}
+
+/// The program `want` names: a raw program record (`PVI_CENSUS_RECORD`),
+/// in a container saved outside the repository (`PVI_CENSUS_CONTAINER`,
+/// as the title passed it; its compute program), by the GPU side's
+/// container hash, or by its code's hash.
 fn find_item(data: &[u8], want: &str) -> Option<Item> {
+    if let Some(item) = record_item() {
+        return Some(item);
+    }
     let saved = std::env::var_os("PVI_CENSUS_CONTAINER")
         .and_then(|f| std::fs::read(f).ok())
         .and_then(|b| ShaderContainer::parse(&b).ok())
