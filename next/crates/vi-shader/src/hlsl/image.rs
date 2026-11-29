@@ -953,12 +953,13 @@ fn get_lod(
 }
 
 /// `buffer_*_format_*` and `tbuffer_*`: typed buffer accesses.
-/// `buffer_store_format_xyzw` (and `_d16_`) through a typed view of a
-/// table: the four channels as floats, which the view converts to its
-/// format (16-bit data as halves). Fewer channels would leave the
-/// format's others unchanged, which a typed view cannot write alone, and
-/// a typed store to memory would need the format's encoding: both are
-/// refused.
+/// `buffer_store_format_*` (and `_d16_`) through a typed view of a
+/// table: the channels as floats, which the view converts to its format
+/// (16-bit data as halves). Fewer than four leave the format's others as
+/// they are: the element is loaded and the others written back (a store
+/// of another wave to those channels of the same element in between is
+/// lost; the console writes only the channels' bytes). A typed store to
+/// memory would need the format's encoding, and is refused.
 fn typed_store(
     cx: &mut Cx<'_>,
     op: &Op,
@@ -968,8 +969,8 @@ fn typed_store(
     (index, offset): (&str, &str),
 ) -> Result<OpOut, Refusal> {
     let refuse = |what| Err(Refusal::Form { op: name, what });
-    if chans != 4 {
-        return refuse("a typed store of fewer channels than four");
+    if !(1..=4).contains(&chans) {
+        return refuse("a typed store of no channel");
     }
     // The host view is of the descriptor's format, not the op's own.
     if b.format.is_some() {
@@ -986,8 +987,21 @@ fn typed_store(
     let data = b
         .data
         .ok_or(Refusal::Inconsistent("a typed store without data"))?;
+    let (i, fixed) = view_index(cx, address, *table, *fixed_at, false)?;
+    cx.iface.add_view(*table, fixed, ViewKind::Typed, true);
+    let element = typed_element(cx, address, &i, (index, offset))?;
+    let mut out = OpOut::default();
+    let kept = cx.out.temp();
+    if chans < 4 {
+        out.effects
+            .push(format!("float4 {kept} = vi_typed_load({i}, {element});"));
+    }
     let mut values = Vec::new();
     for k in 0..4u8 {
+        if usize::from(k) >= chans {
+            values.push(format!("{kept}.{}", ["x", "y", "z", "w"][usize::from(k)]));
+            continue;
+        }
         let v = if d16 {
             let word = cx.operand(op, data, k / 2)?;
             format!("f16tof32({word} >> {}u)", 16 * (k % 2))
@@ -996,10 +1010,6 @@ fn typed_store(
         };
         values.push(v);
     }
-    let (i, fixed) = view_index(cx, address, *table, *fixed_at, false)?;
-    cx.iface.add_view(*table, fixed, ViewKind::Typed, true);
-    let element = typed_element(cx, address, &i, (index, offset))?;
-    let mut out = OpOut::default();
     out.effects.push(format!(
         "vi_typed_store({i}, {element}, float4({}));",
         values.join(", ")
