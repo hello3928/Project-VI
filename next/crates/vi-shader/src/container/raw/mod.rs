@@ -26,7 +26,7 @@
 //!   read.
 //!
 //! **User data.** A program's root parameters arrive in user SGPRs from
-//! dword [`GRAPHICS_USER_DATA`] (vertex and pixel programs) or
+//! dword [`GRAPHICS_USER_DATA`] (vertex, pixel and mesh programs) or
 //! [`COMPUTE_USER_DATA`] (compute), in root signature order, each taking
 //! its size (a table 1 dword, a root descriptor 2, root constants their
 //! count); after them the address of the view heap, where the root
@@ -38,24 +38,42 @@
 //! that reads them is refused by the translator, as any system value it
 //! does not supply.
 //!
-//! **Unknown.** Which bit, if any, makes a vertex program 32 lanes wide:
-//! none of the title's vertex programs uses an instruction that tells, so
-//! they are taken as 64-lane programs. Mesh programs (slot 2 of a graphics
-//! description) are not read yet ([`UNREAD_MESH`]).
+//! **Mesh programs** (slot 2 of a graphics description) are read as the
+//! container's are: their group from the subgroup registers
+//! ([`state::MeshGroup`]: a lane per vertex and per primitive, the larger
+//! count), their clip and cull distances from `PA_CL_VS_OUT_CNTL`, their
+//! LDS from `RSRC2_GS`, and their outputs, as a vertex program's, from the
+//! parameters their code exports, each in the row of its number. In every
+//! one of the title's 12,062 raw mesh pipelines the exports are
+//! parameters 0 up to `SPI_VS_OUT_CONFIG`'s count, none of them per
+//! primitive, so they link to the pixel program as a vertex program's do.
+//!
+//! **Pixel inputs of no known kind.** Some of the title's mesh pipelines'
+//! pixel programs have an input whose `SPI_PS_INPUT_CNTL` sets bits 12-14
+//! ([`SPECIAL_INPUT`]), always the last, reading parameter 6 whatever the
+//! mesh program exports. What it holds is not known: a program that reads
+//! it is refused ([`UNREAD_PIXEL_INPUT`]); one that does not is taken
+//! without it.
+//!
+//! **Unknown.** Which bit, if any, makes a vertex or mesh program 32 lanes
+//! wide: none of the title's vertex programs uses an instruction that
+//! tells, so they are taken as 64-lane programs; every one of its mesh
+//! programs counts its lanes as a 64-lane program does (`v_mbcnt_hi`, the
+//! wave index times 64), so they are too.
 
 pub mod record;
 pub mod state;
 
 use super::dxbc::{Dxbc, FourCc};
 use super::native::{
-    ComputeIo, HwStage, MAX_ROOT_ENTRIES, NativeProgram, PsInput, ResourceClass, RootKind,
+    ComputeIo, HwStage, MAX_ROOT_ENTRIES, MeshIo, NativeProgram, PsInput, ResourceClass, RootKind,
     RootParam, StageIo, Usage, UsedResource,
 };
 use super::{Bytes, ContainerError, code_words, limit};
-use crate::isa::WaveSize;
+use crate::isa::{Fields, Operand, Program, WaveSize};
 
 pub use record::{RawProgram, Record};
-pub use state::{Layout, LayoutElement, Registers, StateKind};
+pub use state::{Layout, LayoutElement, MeshGroup, Registers, StateKind};
 
 /// The first user-data dword of a vertex or pixel program's root
 /// parameters.
@@ -82,6 +100,13 @@ pub const VIEW_HEAP_INDEXED: u32 = 0x400;
 /// Root signature flag: programs index the sampler heap directly.
 pub const SAMPLER_HEAP_INDEXED: u32 = 0x800;
 
+/// The `SPI_PS_INPUT_CNTL` bits of a pixel input of no known kind.
+pub const SPECIAL_INPUT: u32 = 0x7000;
+/// The most lanes a host mesh program's group has.
+pub const MAX_MESH_LANES: u32 = 128;
+/// The most vertices or primitives a host mesh program outputs.
+pub const MAX_MESH_OUTPUTS: u32 = 256;
+
 /// Why a program was not taken.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RawError {
@@ -94,10 +119,11 @@ pub enum RawError {
     Unread(&'static str),
 }
 
-/// A mesh program's registers are not read yet.
-pub const UNREAD_MESH: &str = "a mesh program's registers are not read yet";
-/// A mesh pipeline's pixel inputs are not read yet.
-pub const UNREAD_MESH_PIXEL: &str = "a mesh pipeline's pixel inputs are not read yet";
+/// A mesh program whose group the host does not run.
+pub const UNREAD_MESH_GROUP: &str =
+    "a mesh program of no vertices or primitives, or more lanes than a host group has";
+/// A pixel program that reads an input of no known kind.
+pub const UNREAD_PIXEL_INPUT: &str = "a pixel program that reads an input of no known kind";
 /// A mesh pipeline's state has no vertex program.
 pub const UNREAD_NO_VERTEX: &str = "a mesh pipeline's state has no vertex program";
 /// A vertex pipeline's state has no mesh program.
@@ -107,8 +133,8 @@ pub const UNREAD_MALFORMED: &str = "a raw program whose blobs do not parse";
 /// Every reason [`RawError::Unread`] and [`Record::Unread`] carry, in
 /// their record numbers' order.
 pub const UNREAD: [&str; 5] = [
-    UNREAD_MESH,
-    UNREAD_MESH_PIXEL,
+    UNREAD_MESH_GROUP,
+    UNREAD_PIXEL_INPUT,
     UNREAD_NO_VERTEX,
     UNREAD_NO_MESH,
     UNREAD_MALFORMED,
@@ -330,17 +356,75 @@ pub fn vertex(registers: &Registers, parts: Parts<'_>) -> Result<NativeProgram, 
     Ok(program(HwStage::Vs, WaveSize::Wave64, rsrc1, parts, io)?)
 }
 
-/// The pixel program of a graphics pipeline whose registers are
-/// `registers`: input `k` reads the vertex parameter
-/// `SPI_PS_INPUT_CNTL_k` names, which is its row.
+/// The mesh program of a mesh pipeline whose registers are `registers`.
+/// Its outputs are the parameters its code exports, each in the row of
+/// its number, as a vertex program's.
 ///
 /// # Errors
-/// As [`vertex`].
+/// [`RawError::Malformed`] when a blob does not parse;
+/// [`RawError::Unread`] for a vertex pipeline's registers, or a group the
+/// host does not run ([`UNREAD_MESH_GROUP`]).
+pub fn mesh(registers: &Registers, parts: Parts<'_>) -> Result<NativeProgram, RawError> {
+    let [rsrc1, rsrc2] = registers.mesh_rsrc()?;
+    let group = registers.mesh_group()?;
+    let outputs = |n: u32| (1..=MAX_MESH_OUTPUTS).contains(&n);
+    if !outputs(group.vertices) || !outputs(group.primitives) || group.lanes() > MAX_MESH_LANES {
+        return Err(RawError::Unread(UNREAD_MESH_GROUP));
+    }
+    let io = StageIo::Ms(MeshIo {
+        outputs: Vec::new(),
+        clip_cntl: registers.vs_out_cntl()?,
+        threads: group.lanes(),
+        max_vertices: group.vertices,
+        max_primitives: group.primitives,
+        topology: u8::try_from(group.topology).unwrap_or(u8::MAX),
+    });
+    let mut program = program(HwStage::Ms, WaveSize::Wave64, rsrc1, parts, io)?;
+    program.lds_bytes = Some((rsrc2 >> 19 & 0xFF) * 512);
+    Ok(program)
+}
+
+/// Whether `code` reads interpolation attribute `attr` (`v_interp_*`);
+/// code that does not decode is taken to.
+fn reads_attribute(code: &[u32], wave: WaveSize, attr: u8) -> bool {
+    let Ok(program) = Program::decode(code, wave) else {
+        return true;
+    };
+    program.instructions().iter().any(|i| {
+        matches!(i.fields, Fields::Vintrp(v)
+            if matches!(v.attr, Operand::Attr { index, .. } if index == attr))
+    })
+}
+
+/// The pixel program of a graphics pipeline whose registers are
+/// `registers`: input `k` reads the vertex or mesh parameter
+/// `SPI_PS_INPUT_CNTL_k` names, which is its row. An input of no known
+/// kind ([`SPECIAL_INPUT`]) is left out where the code does not read it.
+///
+/// # Errors
+/// As [`vertex`]; [`RawError::Unread`] for a program that reads an input
+/// of no known kind ([`UNREAD_PIXEL_INPUT`]).
 pub fn pixel(registers: &Registers, parts: Parts<'_>) -> Result<NativeProgram, RawError> {
-    let inputs = registers
-        .ps_inputs()?
+    let wave = if registers.ps_in_control()? >> 15 & 1 != 0 {
+        WaveSize::Wave32
+    } else {
+        WaveSize::Wave64
+    };
+    let cntls = registers.ps_inputs()?;
+    let special = |cntl: u32| cntl & SPECIAL_INPUT != 0;
+    if cntls.iter().any(|&c| special(c)) {
+        let code = code_words(parts.code)?;
+        let read = (0u8..)
+            .zip(&cntls)
+            .any(|(attr, &c)| special(c) && reads_attribute(&code, wave, attr));
+        if read {
+            return Err(RawError::Unread(UNREAD_PIXEL_INPUT));
+        }
+    }
+    let inputs = cntls
         .iter()
         .zip(0u8..)
+        .filter(|&(&cntl, _)| !special(cntl))
         .map(|(&cntl, attr)| PsInput {
             usage: Usage::Generic,
             row: u8::try_from(cntl & 0x3F).unwrap_or(0),
@@ -352,11 +436,6 @@ pub fn pixel(registers: &Registers, parts: Parts<'_>) -> Result<NativeProgram, R
             row2: u8::try_from(cntl & 0x3F).unwrap_or(0),
         })
         .collect();
-    let wave = if registers.ps_in_control()? >> 15 & 1 != 0 {
-        WaveSize::Wave32
-    } else {
-        WaveSize::Wave64
-    };
     let io = StageIo::Ps {
         inputs,
         // One register says both which system values arrive and where.

@@ -22,9 +22,30 @@
 //! ```
 //!
 //! In the mesh layout the pixel program's `RSRC1`/`RSRC2` are at 0x04c and
-//! the mesh program's at 0x060. Each was matched to its register by its
-//! values over the title's pipelines (the fields' meanings in the
-//! hardware's register reference); the blob's other dwords are not read.
+//! the mesh program's at 0x060, and the mesh program's subgroup registers
+//! sit between them and `SPI_PS_INPUT_ENA`:
+//!
+//! ```text
+//! 0x060 SPI_SHADER_PGM_RSRC1_GS, RSRC2_GS (bits 19-26: LDS, 512-byte
+//!       granules)
+//! 0x070 VGT_GS_ONCHIP_CNTL: ES_VERTS_PER_SUBGRP (bits 0-10),
+//!       GS_PRIMS_PER_SUBGRP (11-21), GS_INST_PRIMS_IN_SUBGRP (22-31)
+//! 0x088 VGT_GS_OUT_PRIM_TYPE: 1 lines, 2 triangles
+//! ```
+//!
+//! The pixel inputs (`SPI_PS_INPUT_CNTL_0` on, from 0x1c8) are as many as
+//! `NUM_INTERP` there too, padded to an even count; dword 3 of the blob
+//! holds that padded count in both layouts (in its low byte, with 0x40
+//! added in the vertex layout).
+//!
+//! Each was matched to its register by its values over the title's
+//! pipelines (the fields' meanings in the hardware's register reference):
+//! `VGT_GS_ONCHIP_CNTL` by its three fields, each 128 in every one of the
+//! title's 12,062 raw mesh pipelines, as every container mesh program of
+//! the title has 128 lanes, vertices and primitives; the primitive type
+//! by its value, 2 in every one (triangles, as every container mesh
+//! program's). The blob's other dwords are not read; between those named
+//! here, the mesh layout's every pipeline holds the same values.
 //!
 //! **Layout** (offsets in bytes): 0x10 the eight render target formats, a
 //! byte each; 0x1c the sample mask; 0x24 the depth format, the render
@@ -35,7 +56,7 @@
 //! step rate, packed with no padding.
 
 use super::super::{Bytes, ContainerError, limit};
-use super::{RawError, UNREAD_MESH_PIXEL, UNREAD_NO_MESH, UNREAD_NO_VERTEX};
+use super::{RawError, UNREAD_NO_MESH, UNREAD_NO_VERTEX};
 
 /// The most input elements read.
 pub const MAX_ELEMENTS: u32 = 32;
@@ -53,11 +74,14 @@ const PS_RSRC1: usize = 0x038;
 const VS_RSRC1: usize = 0x04c;
 const MESH_PS_RSRC1: usize = 0x04c;
 const MESH_GS_RSRC1: usize = 0x060;
+const MESH_ONCHIP_CNTL: usize = 0x070;
+const MESH_PRIM_TYPE: usize = 0x088;
 const PS_INPUT_ENA: usize = 0x058;
 const PS_IN_CONTROL: usize = 0x05c;
 const DB_SHADER_CONTROL: usize = 0x068;
 const COL_FORMAT: usize = 0x070;
 const CB_SHADER_MASK: usize = 0x078;
+const VS_OUT_CNTL: usize = 0x098;
 const CLIP_CNTL: usize = 0x09c;
 const SC_MODE_CNTL: usize = 0x0a0;
 const POLY_OFFSET: usize = 0x0ac;
@@ -75,6 +99,27 @@ pub enum StateKind {
     Vertex,
     /// A mesh and a pixel program.
     Mesh,
+}
+
+/// What a mesh program's subgroup registers say: the most vertices and
+/// primitives one group outputs, and their type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshGroup {
+    /// `ES_VERTS_PER_SUBGRP`.
+    pub vertices: u32,
+    /// `GS_PRIMS_PER_SUBGRP`.
+    pub primitives: u32,
+    /// `VGT_GS_OUT_PRIM_TYPE`: 0 points, 1 lines, 2 triangles.
+    pub topology: u32,
+}
+
+impl MeshGroup {
+    /// The lanes of one group: one per vertex and one per primitive, so
+    /// the larger count.
+    #[must_use]
+    pub fn lanes(&self) -> u32 {
+        self.vertices.max(self.primitives)
+    }
 }
 
 /// A graphics state blob, checked to hold its fixed registers.
@@ -170,6 +215,22 @@ impl<'a> Registers<'a> {
         }
     }
 
+    /// The mesh program's subgroup registers.
+    ///
+    /// # Errors
+    /// [`RawError::Unread`] in the vertex layout.
+    pub fn mesh_group(&self) -> Result<MeshGroup, RawError> {
+        if self.kind != StateKind::Mesh {
+            return Err(RawError::Unread(UNREAD_NO_MESH));
+        }
+        let onchip = self.data.u32(MESH_ONCHIP_CNTL)?;
+        Ok(MeshGroup {
+            vertices: onchip & 0x7FF,
+            primitives: onchip >> 11 & 0x7FF,
+            topology: self.data.u32(MESH_PRIM_TYPE)?,
+        })
+    }
+
     /// `SPI_PS_INPUT_ENA`.
     ///
     /// # Errors
@@ -189,16 +250,12 @@ impl<'a> Registers<'a> {
     /// `SPI_PS_INPUT_CNTL_0` and on, one per interpolated input.
     ///
     /// # Errors
-    /// [`RawError::Unread`] in the mesh layout, whose count is not known;
     /// [`RawError::Malformed`] past the blob's end.
     pub fn ps_inputs(&self) -> Result<Vec<u32>, RawError> {
-        if self.kind == StateKind::Mesh {
-            return Err(RawError::Unread(UNREAD_MESH_PIXEL));
-        }
         let count = self.ps_in_control()? & 0x3F;
         limit("pixel inputs", u64::from(count), u64::from(MAX_PS_INPUTS))?;
         (0..usize::try_from(count).unwrap_or(0))
-            .map(|k| Ok(self.data.u32(PS_INPUT_CNTL + 4 * k)?))
+            .map(|k| Ok(self.at(PS_INPUT_CNTL + 4 * k)?))
             .collect()
     }
 
@@ -224,6 +281,15 @@ impl<'a> Registers<'a> {
     /// As [`Registers::ps_rsrc1`].
     pub fn cb_shader_mask(&self) -> Result<u32, ContainerError> {
         self.at(CB_SHADER_MASK)
+    }
+
+    /// `PA_CL_VS_OUT_CNTL`: which clip and cull distances the vertex or
+    /// mesh program exports.
+    ///
+    /// # Errors
+    /// As [`Registers::ps_rsrc1`].
+    pub fn vs_out_cntl(&self) -> Result<u32, ContainerError> {
+        self.at(VS_OUT_CNTL)
     }
 
     /// `PA_CL_CLIP_CNTL`.

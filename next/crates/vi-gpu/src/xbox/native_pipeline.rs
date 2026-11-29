@@ -25,10 +25,11 @@
 //! translation; a graphics pipeline's registers become its fixed-function
 //! state (`crate::xbox::native_state`). The host pipeline is then made as
 //! for any other ([`pipeline::hand_out`]): at its first draw, on the
-//! builder's threads. A program the intake does not take (mesh programs,
-//! for now) is a record of why, so its pipeline is made and its draws are
-//! skipped and counted, as for a container the translator refuses
-//! (`crate::xbox::native_census`).
+//! builder's threads, a mesh pipeline as a pipeline state stream
+//! (`crate::xbox::pipeline_mesh`). A program the intake does not take
+//! (`raw::UNREAD`) is a record of why, so its pipeline is made and its
+//! draws are skipped and counted, as for a container the translator
+//! refuses (`crate::xbox::native_census`).
 //!
 //! **Unknown.** Whether the graphics description has stage pairs past the
 //! third: none of the title's had a fourth, and it is not read.
@@ -36,7 +37,7 @@
 use std::time::Instant;
 use vi_shader::container::raw::{
     self, Layout, Parts, RawError, RawProgram, Record, Registers, StateKind, UNREAD_MALFORMED,
-    UNREAD_MESH, record::component_type,
+    record::component_type,
 };
 
 use vi_shader::container::HwStage;
@@ -252,7 +253,7 @@ fn graphics_record(
             HwStage::Vs,
             raw::vertex(registers, parts).map(program),
         ),
-        _ => record_of(stage, HwStage::Ms, Err(RawError::Unread(UNREAD_MESH))),
+        _ => record_of(stage, HwStage::Ms, raw::mesh(registers, parts).map(program)),
     })
 }
 

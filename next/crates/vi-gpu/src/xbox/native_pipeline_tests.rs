@@ -59,6 +59,23 @@ const VERTEX: [u32; 10] = [
     0xBF81_0000,
 ];
 
+/// [`VERTEX`] with `exp prim v1 done` before its end: each lane's
+/// position, parameter 1 and primitive.
+const MESH: [u32; 12] = [
+    0x7E02_0280,
+    0x7E04_0281,
+    0x7E06_0280,
+    0x7E08_0281,
+    0x7E0A_0281,
+    0xF800_08CF,
+    0x0403_0201,
+    0xF800_021F,
+    0x0504_0302,
+    0xF800_0941,
+    0x0000_0001,
+    0xBF81_0000,
+];
+
 /// `v_interp_p1/p2_f32` of attribute 0's x into v2 and y into v3,
 /// `v_mov_b32 v4, v2; v_mov_b32 v5, v3`, then `exp mrt0 v2-v5 done vm;
 /// s_endpgm`.
@@ -174,6 +191,25 @@ fn vertex_state() -> Vec<u8> {
     bytes(&words)
 }
 
+/// A graphics state blob of the mesh layout, as [`vertex_state`] says
+/// for the pixel program, with groups of 128 vertices and 128 triangles
+/// of a 32-VGPR mesh program.
+fn mesh_state() -> Vec<u8> {
+    let mut words = vec![0u32; 0x1d8 / 4];
+    words[1] = 6;
+    words[0x04c / 4] = 7;
+    words[0x050 / 4] = 9 << 1;
+    words[0x060 / 4] = 7;
+    words[0x064 / 4] = 9 << 1 | 1 << 19;
+    words[0x070 / 4] = 128 | 128 << 11 | 128 << 22;
+    words[0x088 / 4] = 2;
+    words[0x0ac / 4] = 2;
+    words[0x0b0 / 4] = 1;
+    words[0x120 / 4] = 0xF;
+    words[0x1c8 / 4] = 1;
+    bytes(&words)
+}
+
 /// A layout blob: one `R8G8B8A8_UNORM` target, triangles, one sample.
 fn layout_blob() -> Vec<u8> {
     let mut b = vec![0u8; 0x50];
@@ -250,9 +286,15 @@ const NONE: ProgramBlobs = ProgramBlobs {
 };
 
 /// Makes a raw graphics pipeline of `stages` (pixel, vertex, mesh code)
-/// with the test's state and layout blobs and root signature `root`.
+/// with the test's state blob of the layout `stages` has, layout blob and
+/// root signature `root`.
 fn graphics(device: This, root: This, stages: [Option<&[u32]>; 3]) -> (Hresult, This) {
-    let (state, layout) = (vertex_state(), layout_blob());
+    let state = if stages[2].is_some() && stages[1].is_none() {
+        mesh_state()
+    } else {
+        vertex_state()
+    };
+    let layout = layout_blob();
     let resources = resource_blob(2, 4, 8);
     let codes = stages.map(|s| s.map(bytes));
     let blobs = codes.each_ref().map(|code| {
@@ -309,8 +351,55 @@ fn a_raw_graphics_pipeline_is_made_of_its_vertex_and_pixel_programs() {
     }
     drop(build);
     release(out, 1);
-    let (refused, _) = graphics(device, root, [None, None, Some(&VERTEX)]);
+    let (refused, _) = graphics(device, root, [None, Some(&VERTEX), Some(&VERTEX)]);
     assert_eq!(refused, E_INVALIDARG, "a mesh program in a vertex layout");
+    release(root, 1);
+    release(device, 1);
+    assert_eq!(live_objects(), before);
+}
+
+#[test]
+fn a_raw_mesh_pipeline_is_made_of_its_mesh_and_pixel_programs() {
+    let _serial = serial();
+    let before = live_objects();
+    let Some(device) = device() else {
+        return;
+    };
+    let dxc = crate::xbox::test_programs::installed();
+    let root = root_signature(device);
+    let (made, out) = graphics(device, root, [Some(&PIXEL), None, Some(&MESH)]);
+    assert_eq!(made, S_OK);
+    // SAFETY: the pipeline just made.
+    let build = unsafe { pipeline::build_of(out) };
+    assert_eq!(build.stage_set(), StageSet::Mesh);
+    let stages: Vec<Stage> = build.shaders.iter().map(|s| s.stage()).collect();
+    assert_eq!(stages, [Stage::Mesh, Stage::Pixel], "mesh first");
+    let meshes = crate::xbox::device::DeviceRef::new(device)
+        .gpu()
+        .caps()
+        .mesh_shaders;
+    if dxc {
+        let status = built(out);
+        let refusals: Vec<_> = build
+            .shaders
+            .iter()
+            .filter_map(|s| s.translated()?.err().cloned())
+            .collect();
+        let expected = if meshes {
+            Status::Ready
+        } else {
+            Status::Failed
+        };
+        assert_eq!(
+            status, expected,
+            "both programs translated and linked where the host has mesh shaders: {refusals:?}"
+        );
+    }
+    drop(build);
+    release(out, 1);
+    let (alone, out) = graphics(device, root, [None, None, Some(&MESH)]);
+    assert_eq!(alone, S_OK, "a mesh program alone");
+    release(out, 1);
     release(root, 1);
     release(device, 1);
     assert_eq!(live_objects(), before);
