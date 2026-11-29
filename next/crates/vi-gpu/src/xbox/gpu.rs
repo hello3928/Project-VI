@@ -127,6 +127,9 @@ const MESH_SKIPPED: usize = 3;
 #[derive(Debug)]
 struct Recorded {
     counts: [AtomicU64; RECORDED_KINDS],
+    /// Draws, dispatches and mesh dispatches per frame at the last line,
+    /// for the performance panel.
+    per_frame: [AtomicU64; 3],
     line: RateLimited,
 }
 
@@ -134,6 +137,7 @@ impl Default for Recorded {
     fn default() -> Self {
         Self {
             counts: [const { AtomicU64::new(0) }; RECORDED_KINDS],
+            per_frame: [const { AtomicU64::new(0) }; 3],
             line: RateLimited::new("draws and dispatches recorded"),
         }
     }
@@ -159,6 +163,9 @@ impl Recorded {
         let [draws, dispatches, mesh, mesh_skipped] =
             [0, 1, 2, MESH_SKIPPED].map(|k| self.counts[k].swap(0, Ordering::Relaxed));
         let per_frame = |n: u64| n / frames.max(1);
+        for (slot, n) in self.per_frame.iter().zip([draws, dispatches, mesh]) {
+            slot.store(per_frame(n), Ordering::Relaxed);
+        }
         tracing::info!(
             frames,
             draws,
@@ -445,6 +452,15 @@ impl Gpu {
         self.hash_budget.store(HASH_BUDGET, Ordering::Release);
         self.recorded.presented();
         self.copies.counts.presented();
+    }
+
+    /// Draws, dispatches and mesh dispatches per frame, as of the last
+    /// frame line (once a second).
+    pub(crate) fn recorded_per_frame(&self) -> [u64; 3] {
+        self.recorded
+            .per_frame
+            .each_ref()
+            .map(|n| n.load(Ordering::Relaxed))
     }
 
     /// Counts a draw, dispatch or mesh dispatch (`kind`) recorded with

@@ -339,11 +339,12 @@ fn copy_and_present(
     let capture = gpu.capture();
     let completed = queue.host().completed();
     let shape = (presenter.size, presenter.format);
+    let moment = (Instant::now(), completed, gpu.recorded_per_frame());
     let overlay = presenter.overlay.as_mut();
     recording.command(CommandKind::Copy, ShaderHashes::default(), |l| {
         copy_frame(l, &back, texture.resource(), |l, back| {
             if let Some(overlay) = overlay {
-                overlay.record(l, back, shape, Instant::now(), completed);
+                overlay.record(l, back, shape, moment);
             }
         });
         if let Some(capture) = capture {

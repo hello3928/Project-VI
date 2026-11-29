@@ -1,5 +1,6 @@
-//! The frame-rate overlay: its reading, its font, where it goes, and the
-//! copy into a back buffer on the real GPU (WARP when there is none).
+//! The performance panel: its colours in each swap chain format, where
+//! it goes, its scaling, and the copy into a back buffer on the real GPU
+//! (WARP when there is none).
 
 use std::time::{Duration, Instant};
 
@@ -10,121 +11,99 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::*;
+use crate::xbox::overlay_panel::Colour;
 use crate::xbox::textures::{record as barrier, resource_transition};
 use crate::{AdapterChoice, CommandPool, HostDevice, Queue};
 
-fn line(text: &str) -> Line {
-    use core::fmt::Write as _;
-    let mut l = Line::new();
-    l.write_str(text).unwrap();
-    l
-}
-
 #[test]
 fn a_line_keeps_what_fits_and_drops_the_rest() {
-    let l = line("0123456789012345678901234");
-    assert_eq!(l.as_bytes(), b"01234567890123456789");
+    use core::fmt::Write as _;
+    let mut l = Line::new();
+    l.write_str("0123456789012345678901234567890123456789")
+        .unwrap();
+    assert_eq!(l.as_bytes().len(), MAX_CHARS);
 }
 
 #[test]
-fn a_meter_reads_thirty_presents_a_second_as_30_fps_and_33_ms() {
-    let mut meter = FrameMeter::new();
-    let start = Instant::now();
-    let step = Duration::from_micros(33_333);
-    let mut shown = Line::new();
-    for i in 0..61 {
-        shown = meter.tick(start + step * i);
-    }
-    assert_eq!(shown.as_bytes(), b"30 FPS 33.3 MS");
+fn each_format_holds_white_and_the_background_opaque() {
+    let white = Colour::White as usize;
+    let back = Colour::Back as usize;
+    let Some(Palette::Four(rgba)) = Palette::of(DXGI_FORMAT_R8G8B8A8_UNORM) else {
+        panic!("RGBA8 has a palette")
+    };
+    assert_eq!(rgba[white], 0xfff2_f2f2);
+    assert_eq!(rgba[back] >> 24, 0xff);
+    let Some(Palette::Four(bgra)) = Palette::of(DXGI_FORMAT_B8G8R8A8_UNORM) else {
+        panic!("BGRA8 has a palette")
+    };
+    let gpu = Colour::Gpu as usize;
+    assert_eq!(bgra[gpu] & 0xff, u32::from(RGB[gpu][2]), "blue first");
+    let Some(Palette::Four(ten)) = Palette::of(DXGI_FORMAT_R10G10B10A2_UNORM) else {
+        panic!("10-bit has a palette")
+    };
+    assert_eq!(ten[white] >> 30, 3);
+    let Some(Palette::Eight(half_words)) = Palette::of(DXGI_FORMAT_R16G16B16A16_FLOAT) else {
+        panic!("16-bit float has a palette")
+    };
+    assert_eq!(half_words[white] >> 48, 0x3c00, "alpha 1.0");
+    assert!(Palette::of(DXGI_FORMAT_UNKNOWN).is_none());
 }
 
 #[test]
-fn a_meter_with_one_present_shows_no_rate() {
-    let mut meter = FrameMeter::new();
-    assert_eq!(meter.tick(Instant::now()).as_bytes(), b"-- FPS");
+fn half_floats_of_the_unit_range() {
+    assert_eq!(half(1.0), 0x3c00);
+    assert_eq!(half(0.5), 0x3800);
+    assert_eq!(half(0.0), 0);
+    assert_eq!(half(2.0), 0x3c00, "clamped to 1");
 }
 
 #[test]
-fn a_meter_changes_its_reading_at_most_twice_a_second() {
-    let mut meter = FrameMeter::new();
-    let start = Instant::now();
-    let _ = meter.tick(start);
-    let first = meter.tick(start + Duration::from_millis(10));
-    assert_eq!(first.as_bytes(), b"-- FPS", "the first reading holds");
-    let later = meter.tick(start + Duration::from_millis(600));
-    assert_ne!(later.as_bytes(), b"-- FPS");
-}
-
-#[test]
-fn a_meter_forgets_presents_older_than_a_second() {
-    let mut meter = FrameMeter::new();
-    let start = Instant::now();
-    for i in 0..10 {
-        let _ = meter.tick(start + Duration::from_millis(10 * i));
-    }
-    // Ten presents 10 ms apart, then two a second later and 500 ms apart.
-    let _ = meter.tick(start + Duration::from_millis(1_600));
-    let shown = meter.tick(start + Duration::from_millis(2_100));
-    assert_eq!(shown.as_bytes(), b"2 FPS 500.0 MS");
-}
-
-#[test]
-fn the_font_lights_a_one_with_a_margin_around_it() {
-    // `1`: its stem is font column 2 of the glyph, box column 3.
-    let text = b"1";
-    assert!(!lit(text, 0, 1), "the left margin is dark");
-    assert!(!lit(text, 3, 0), "the top margin is dark");
-    for y in 1..=7 {
-        assert!(lit(text, 3, y), "row {y} of the stem");
-    }
-    assert!(!lit(text, 3, 8), "the bottom margin is dark");
-    assert!(!lit(text, 6, 4), "the column after the glyph is dark");
-}
-
-#[test]
-fn the_overlay_scales_with_the_frame_and_is_cut_to_fit() {
-    let ink = Ink::of(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
-    let big = Placement::new(14, (3840, 2160), ink).unwrap();
-    assert_eq!((big.scale, big.at), (8, 16));
-    assert_eq!((big.width, big.height), ((1 + 14 * 6) * 8, 9 * 8));
+fn the_panel_scales_with_the_frame_and_is_cut_to_fit() {
+    let palette = Palette::of(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+    let big = Placement::new((3840, 2160), palette).unwrap();
+    assert_eq!((big.scale, big.at), (4, 16));
+    assert_eq!((big.width, big.height), (WIDTH_U32 * 4, HEIGHT_U32 * 4));
     assert_eq!(big.pitch % 256, 0);
-    let small = Placement::new(14, (64, 32), ink).unwrap();
-    assert_eq!((small.width, small.height), (62, 9));
-    assert!(Placement::new(14, (2, 2), ink).is_none());
+    let hd = Placement::new((1920, 1080), palette).unwrap();
+    assert_eq!(hd.scale, 2);
+    let small = Placement::new((64, 32), palette).unwrap();
+    assert_eq!((small.width, small.height), (60, 28));
+    assert!(Placement::new((2, 2), palette).is_none());
 }
 
 #[test]
 fn every_placement_fits_a_slot() {
     for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
-        let ink = Ink::of(format).unwrap();
-        let p = Placement::new(MAX_CHARS, (7680, 4320), ink).unwrap();
+        let palette = Palette::of(format).unwrap();
+        let p = Placement::new((7680, 4320), palette).unwrap();
         assert!(u64::from(p.pitch) * u64::from(p.height) <= SLOT_BYTES);
     }
 }
 
 #[test]
-fn only_the_swap_chain_formats_have_ink() {
-    assert!(Ink::of(DXGI_FORMAT_B8G8R8A8_UNORM).is_some());
-    assert!(Ink::of(DXGI_FORMAT_R10G10B10A2_UNORM).is_some());
-    assert!(Ink::of(DXGI_FORMAT_UNKNOWN).is_none());
-}
-
-#[test]
-fn rasterizing_writes_white_on_black_texels() {
-    let ink = Ink::of(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
-    let place = Placement::new(1, (640, 360), ink).unwrap();
+fn rasterizing_scales_each_font_pixel_to_a_square() {
+    let palette = Palette::of(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+    let Palette::Four(words) = palette else {
+        unreachable!()
+    };
+    let place = Placement::new((1920, 1080), palette).unwrap();
+    let mut canvas = Canvas::new();
+    canvas.text(0, 1, b"1", Colour::White);
     let mut out = vec![0_u8; usize::try_from(SLOT_BYTES).unwrap()];
-    rasterize(b"1", place, ink, &mut out);
+    rasterize(&canvas, place, palette, &mut out);
     let texel = |x: u32, y: u32| {
         let at = usize::try_from(y * place.pitch + x * 4).unwrap();
         u32::from_le_bytes(out[at..at + 4].try_into().unwrap())
     };
-    assert_eq!(texel(0, 0), 0xff00_0000, "the margin is black");
-    assert_eq!(
-        texel(3 * place.scale, place.scale),
-        u32::MAX,
-        "the stem is white"
-    );
+    let white = words[Colour::White as usize];
+    let back = words[Colour::Back as usize];
+    // Font pixel (3, 1) is the top of the stem; at scale 2 it covers
+    // texels 6..8 by 2..4.
+    for (x, y) in [(6, 2), (7, 2), (6, 3), (7, 3)] {
+        assert_eq!(texel(x, y), white, "({x}, {y})");
+    }
+    assert_eq!(texel(5, 2), back);
+    assert_eq!(texel(0, 0), back);
 }
 
 fn device() -> Option<HostDevice> {
@@ -246,12 +225,12 @@ fn copy_out(
 }
 
 #[test]
-fn the_overlay_lands_in_the_back_buffer_corner_as_rasterized() {
+fn the_panel_lands_in_the_back_buffer_corner_as_rasterized() {
     let Some(host) = device() else {
         eprintln!("skipped: no device");
         return;
     };
-    let size = (640, 360);
+    let size = (1920, 1080);
     let device = host.device();
     let back = back_buffer(device, size);
     let pitch = (size.0 * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
@@ -262,7 +241,12 @@ fn the_overlay_lands_in_the_back_buffer_corner_as_rasterized() {
     let recording = pool.acquire().unwrap();
     let list = recording.list().clone();
     let shape = (size, DXGI_FORMAT_R8G8B8A8_UNORM);
-    overlay.record(&list, &back, shape, Instant::now(), queue.completed());
+    overlay.record(
+        &list,
+        &back,
+        shape,
+        (Instant::now(), queue.completed(), [1, 2, 3]),
+    );
     barrier(
         &list,
         resource_transition(
@@ -276,10 +260,10 @@ fn the_overlay_lands_in_the_back_buffer_corner_as_rasterized() {
     overlay.submitted(ticket.value());
     queue.wait(ticket, Duration::from_secs(10)).unwrap();
 
-    let ink = Ink::of(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
-    let place = Placement::new(b"-- FPS".len(), size, ink).unwrap();
+    let palette = Palette::of(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+    let place = Placement::new(size, palette).unwrap();
     let mut expected = vec![0_u8; usize::try_from(SLOT_BYTES).unwrap()];
-    rasterize(b"-- FPS", place, ink, &mut expected);
+    rasterize(&overlay.canvas, place, palette, &mut expected);
     let bytes = usize::try_from(u64::from(pitch) * u64::from(size.1)).unwrap();
     let mut mapped: *mut core::ffi::c_void = core::ptr::null_mut();
     // SAFETY: maps a live readback buffer whose copy has completed.
@@ -297,26 +281,41 @@ fn the_overlay_lands_in_the_back_buffer_corner_as_rasterized() {
 }
 
 #[test]
-fn a_slot_the_gpu_still_reads_is_not_written_or_copied() {
+fn slots_are_reused_written_only_when_free_and_shared_when_unchanged() {
     let Some(host) = device() else {
         eprintln!("skipped: no device");
         return;
     };
     let device = host.device();
     let mut overlay = Overlay::new(device).unwrap();
-    let back = back_buffer(device, (64, 32));
-    let pool = CommandPool::new(&host, 2).unwrap();
-    let recording = pool.acquire().unwrap();
-    let list = recording.list().clone();
-    let shape = ((64, 32), DXGI_FORMAT_R8G8B8A8_UNORM);
-    for (i, slot) in overlay.slots.iter_mut().enumerate() {
-        slot.read_by = 10 + u64::try_from(i).unwrap();
+    let palette = Palette::of(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+    let place = Placement::new((640, 360), palette).unwrap();
+    let first = overlay.slot_for((1, place, palette), 0);
+    assert_eq!(first, Some(0));
+    overlay.pending = first;
+    overlay.submitted(5);
+    assert_eq!(
+        overlay.slot_for((1, place, palette), 0),
+        Some(0),
+        "unchanged: no write"
+    );
+    for slot in &mut overlay.slots {
+        slot.read_by = 9;
     }
-    overlay.record(&list, &back, shape, Instant::now(), 5);
-    assert!(overlay.pending.is_none(), "no slot is free at fence 5");
-    overlay.record(&list, &back, shape, Instant::now(), 10);
-    assert_eq!(overlay.pending, Some(0), "slot 0 is free at fence 10");
-    // SAFETY: closes the open list; nothing is submitted.
-    unsafe { list.Close() }.unwrap();
-    drop(recording);
+    assert_eq!(
+        overlay.slot_for((2, place, palette), 3),
+        Some(0),
+        "nothing free: the newest picture is copied again"
+    );
+    assert_eq!(
+        overlay.slots[0].held.map(|h| h.0),
+        Some(1),
+        "and not written"
+    );
+    assert_eq!(
+        overlay.slot_for((2, place, palette), 9),
+        Some(1),
+        "free at fence 9"
+    );
+    assert_eq!(overlay.slots[1].held.map(|h| h.0), Some(2));
 }

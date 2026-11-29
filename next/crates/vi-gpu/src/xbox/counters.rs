@@ -83,7 +83,7 @@ impl CounterLine {
 }
 
 /// The DXGI adapter `device` was made on.
-fn adapter_of(device: &ID3D12Device) -> Option<IDXGIAdapter3> {
+pub(crate) fn adapter_of(device: &ID3D12Device) -> Option<IDXGIAdapter3> {
     // SAFETY: a plain query of a live device.
     let luid = unsafe { device.GetAdapterLuid() };
     // SAFETY: creates a DXGI factory; no preconditions.
@@ -103,7 +103,7 @@ fn local_video_bytes(adapter: &IDXGIAdapter3) -> u64 {
 }
 
 /// The process's private bytes (its commit).
-fn private_bytes() -> u64 {
+pub(crate) fn private_bytes() -> u64 {
     let mut counters = PROCESS_MEMORY_COUNTERS_EX {
         cb: u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX>()).unwrap_or(0),
         ..Default::default()
