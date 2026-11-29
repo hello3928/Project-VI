@@ -417,6 +417,28 @@ fn copied(ir: &Ir, s: &Structured) -> Vec<(u32, crate::ir::Reg)> {
 }
 
 #[test]
+fn forty_scalars_joined_from_divergent_paths_are_all_taken_from_the_wave() {
+    // Each scalar a lane reads after the `if` is refused on its own walk
+    // and copied; forty take forty walks.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_LT_F32, v(0), 1))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 0, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end");
+    for k in 0..40 {
+        a.w(asm::sop1(op::S_MOV_B32, 8 + k, int(7)));
+    }
+    a.label("end").w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 0));
+    for k in 0..40 {
+        a.w(asm::vop1(op::V_MOV_B32, 1, 8 + k));
+    }
+    a.end();
+    let (ir, s) = ok(&a, WaveSize::Wave64);
+    let copied = copied(&ir, &s);
+    assert_eq!(copied.len(), 40, "{copied:?}");
+    assert!(copied.iter().all(|&(b, _)| b == 2));
+}
+
+#[test]
 fn a_scalar_joined_from_divergent_paths_is_taken_from_the_wave() {
     let mut a = Asm::new();
     a.w(asm::vopc(op::V_CMP_LT_F32, v(0), 1))

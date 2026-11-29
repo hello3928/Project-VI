@@ -40,7 +40,7 @@ use crate::ir::{BranchOn, Ir, OpClass, OpRef, Reg, RegFile, Terminator, ValueId}
 /// Growths of one value's stale lanes before they become every lane.
 const MAX_WIDEN: u32 = 8;
 /// Scalar joins one program may take from the wave.
-const MAX_JOIN_COPIES: usize = 32;
+const MAX_JOIN_COPIES: usize = 256;
 
 /// Edges into a join the wave's order of which is not known.
 #[derive(Debug, Clone, Copy)]
