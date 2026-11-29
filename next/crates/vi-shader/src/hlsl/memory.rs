@@ -146,7 +146,7 @@ pub(super) fn check_descriptor_values(cx: &mut Cx<'_>) -> Result<(), Refusal> {
                         Vec::new()
                     }
                     Reader::Op(r) => {
-                        let next = descriptor_reader(cx, r)?;
+                        let next = descriptor_reader(cx, r, v)?;
                         data |= next.is_none();
                         next.unwrap_or_default()
                     }
@@ -162,13 +162,23 @@ pub(super) fn check_descriptor_values(cx: &mut Cx<'_>) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// What a reader of descriptor dwords passes them on to; `None` when it
-/// reads them as data.
-fn descriptor_reader(cx: &Cx<'_>, at: OpRef) -> Result<Option<Vec<ValueId>>, Refusal> {
+/// What a reader of descriptor dword `v` passes it on to; `None` when it
+/// reads it as data. A memory op reads it as a descriptor, except where
+/// `v` is a word of a buffer descriptor the code builds of words of other
+/// origins ([`Desc::Words`]), which reads its words as data.
+fn descriptor_reader(cx: &Cx<'_>, at: OpRef, v: ValueId) -> Result<Option<Vec<ValueId>>, Refusal> {
     let ir = cx.p.ir;
     let op = cx.op_at(at)?;
     match op.class {
-        OpClass::VectorMemory | OpClass::ScalarMemory => Ok(Some(Vec::new())),
+        OpClass::VectorMemory | OpClass::ScalarMemory => {
+            let built = cx.p.resources.uses().iter().any(|u| {
+                u.at == at
+                    && matches!(u.role, Role::Buffer | Role::ScalarBuffer)
+                    && !matches!(u.source, Source::Loaded { .. } | Source::Constant)
+                    && register_words(cx, at, u.role).is_ok_and(|w| w.contains(&v))
+            });
+            Ok((!built).then(Vec::new))
+        }
         OpClass::Scalar => {
             let mut next = Vec::new();
             for w in ir.writes(op) {
