@@ -19,13 +19,14 @@
 //!
 //! With `PVI_CAPTURE` set, the frame is also copied into a readback
 //! buffer on the same list, and written as a PNG now and then
-//! (`crate::xbox::capture`).
+//! (`crate::xbox::capture`). The frame-rate overlay is copied over the
+//! back buffer after the frame (`crate::xbox::overlay`).
 //!
 //! **Not done yet.** Overlay planes (the UI plane over a scene plane) are
 //! not composited: the first plane alone is shown.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vi_core::RateLimited;
 use windows::Win32::Foundation::HWND;
@@ -52,6 +53,7 @@ use crate::texture::HostTexture;
 use crate::window::{self, OwnWindow, Window};
 use crate::xbox::gpu::Gpu;
 use crate::xbox::object::{E_UNEXPECTED, Hresult, S_OK, This, guard};
+use crate::xbox::overlay::{self, Overlay};
 use crate::xbox::queue::QueueBody;
 use crate::xbox::resource;
 use crate::xbox::textures::TextureStates;
@@ -92,6 +94,9 @@ pub(crate) struct Presenter {
     window: Window,
     /// Our window, when the title has none: kept while it is presented to.
     _own: Option<OwnWindow>,
+    /// The frame-rate overlay, unless it is turned off or could not be
+    /// made.
+    overlay: Option<Overlay>,
 }
 
 /// A queue's presenter, taken out while a present runs so that no lock is
@@ -224,7 +229,18 @@ fn make(queue: &QueueBody, size: (u32, u32), format: DXGI_FORMAT) -> Result<Pres
         states: TextureStates::new(),
         window,
         _own: own,
+        overlay: overlay(queue),
     })
+}
+
+/// The frame-rate overlay for a presenter on `queue`, when it is on.
+fn overlay(queue: &QueueBody) -> Option<Overlay> {
+    if !overlay::enabled() {
+        return None;
+    }
+    Overlay::new(queue.device().gpu().device())
+        .inspect_err(|error| tracing::warn!(%error, "the frame-rate overlay is not drawn"))
+        .ok()
 }
 
 /// A flip-model swap chain of `size` and `format` on `window`.
@@ -321,8 +337,15 @@ fn copy_and_present(
         D3D12_RESOURCE_STATE_COPY_SOURCE,
     )?;
     let capture = gpu.capture();
+    let completed = queue.host().completed();
+    let shape = (presenter.size, presenter.format);
+    let overlay = presenter.overlay.as_mut();
     recording.command(CommandKind::Copy, ShaderHashes::default(), |l| {
-        copy_frame(l, &back, texture.resource());
+        copy_frame(l, &back, texture.resource(), |l, back| {
+            if let Some(overlay) = overlay {
+                overlay.record(l, back, shape, Instant::now(), completed);
+            }
+        });
         if let Some(capture) = capture {
             capture.record(gpu.device(), l, texture.resource(), texture.desc());
         }
@@ -334,6 +357,9 @@ fn copy_and_present(
         let ticket = host.submit([recording])?;
         (ticket, host.completed())
     };
+    if let Some(overlay) = presenter.overlay.as_mut() {
+        overlay.submitted(ticket.value());
+    }
     if let Some(capture) = capture {
         let id = core::ptr::from_ref(queue).addr() as u64;
         capture.submitted(id, ticket.value(), completed);
@@ -352,8 +378,14 @@ fn copy_and_present(
 }
 
 /// Records the copy of `frame`'s first subresource into back buffer
-/// `back`, with its transitions.
-fn copy_frame(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, frame: &ID3D12Resource) {
+/// `back`, then what `over` records over it, with the transitions around
+/// both.
+fn copy_frame(
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    frame: &ID3D12Resource,
+    over: impl FnOnce(&ID3D12GraphicsCommandList, &ID3D12Resource),
+) {
     let barrier = |before, after| crate::xbox::textures::resource_transition(back, before, after);
     let location = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
         pResource: core::mem::ManuallyDrop::new(Some(resource.clone())),
@@ -372,6 +404,7 @@ fn copy_frame(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, frame: &I
     unsafe { list.CopyTextureRegion(&raw const to, 0, 0, 0, &raw const from, None) };
     drop(core::mem::ManuallyDrop::into_inner(to.pResource));
     drop(core::mem::ManuallyDrop::into_inner(from.pResource));
+    over(list, back);
     crate::xbox::textures::record(
         list,
         barrier(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),

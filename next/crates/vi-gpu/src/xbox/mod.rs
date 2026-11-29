@@ -78,6 +78,7 @@ pub(crate) mod native_census;
 pub(crate) mod native_pipeline;
 pub(crate) mod native_state;
 pub(crate) mod object;
+pub(crate) mod overlay;
 pub(crate) mod page_mapping;
 pub(crate) mod page_pool;
 pub(crate) mod page_views;

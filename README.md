@@ -77,7 +77,7 @@ The title's own x86-64 code runs unchanged inside our process. Project VI suppli
 
 Project VI is being rewritten from scratch in [`next/`](next/), designed around what the current runtime taught us. The central change: the CPU and the GPU share **one copy** of the game's memory, so the shadow copies, change tracking and copy-back that cost the current runtime most of its frame time and gigabytes of memory are gone. Every line follows a strict [coding standard](next/docs/coding-standard.md) in the spirit of NASA/JPL's *Power of Ten*: no recursion, bounded loops, no allocation on hot paths, no leaks. See [next/docs/architecture.md](next/docs/architecture.md).
 
-*As of 2026-11-29, on an RTX 3060 (driver 616.92) and title 1.0.2.1. About 107,000 lines of Rust and 936 tests, all passing under `clippy -D warnings` with pedantic lints.*
+*As of 2026-11-29, on an RTX 3060 (driver 616.92) and title 1.0.2.1. About 107,000 lines of Rust and 948 tests, all passing under `clippy -D warnings` with pedantic lints.*
 
 ### Milestones
 
@@ -331,6 +331,7 @@ The on/off switches (`...=1`) are off when unset or set to `0`.
 | `PVI_POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
 | `PVI_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
 | `PVI_INPUT_SCRIPT=<file>` | `pvi-next`: pad 0 is a virtual pad, connected from the start, that plays the file: one `<seconds> <control> [<hold ms>]` per line, `#` comments. Seconds count from the title's first `GameInputCreate`; the hold is 150 ms unless given. Controls: `A B X Y MENU VIEW UP DOWN LEFT RIGHT LB RB L3 R3 LT RT`, and sticks pushed fully, `LUP LDOWN LLEFT LRIGHT RUP RDOWN RLEFT RRIGHT`. Each step is logged as it starts. Nothing reaches the desktop. The file must lie outside the repository |
+| `PVI_FPS_OVERLAY=0` | `pvi-next`: turns off the frame-rate overlay, which is on by default: `30 FPS 33.3 MS` in the top-left corner of every presented frame, the title's presents in the last second and the mean time between them, changing twice a second. Frame captures (`PVI_CAPTURE`) are taken before it is drawn |
 | `PVI_CRASH_BREAKPOINTS=1` | appends first-chance breakpoints to `crashes.log`, including ones a handler may recover from |
 | `PVI_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `PVI_CAPTURE=<dir>` | saves presented frames (powers of two, or `PVI_CAPTURE_FRAMES=<list>`) |
