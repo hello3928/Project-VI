@@ -90,6 +90,8 @@ Reading what the GPU wrote costs nothing extra: the first read after a GPU write
 
 To get one GPU-contiguous range across several sections, the spike placed a reserved buffer (`CreateReservedResource`, created fine with or without `ALLOW_CROSS_ADAPTER`) and mapped its tiles to section-heap pages with `UpdateTileMappings`. The device was removed (`DXGI_ERROR_INVALID_CALL`, 0x887A0001). The debug layer gives the reason: *"UpdateTileMappings does not work with cross-adapter shared heaps."* Heaps opened from file mappings are always cross-adapter shared (flags 0x421), so this path is closed. The probe was taken out of the crate.
 
+Heaps opened from a view's address are cross-adapter shared too (flags 0x421), and refused the same way (tiled resources tier 4, driver 616.92; `vi-gpu`'s `section_tiles_tests.rs`, ignored by default because it removes the device). A heap opened from a view of only part of a section works like one over all of it, so `vi-gpu` reaches title memory spread over sections through one heap per run of consecutive pages (`vi-gpu/src/paged.rs`).
+
 ## Leak
 
 A heap opened from a pagefile-backed committed section and then released leaves the section's commit charged, on this driver, even after the process exits:
