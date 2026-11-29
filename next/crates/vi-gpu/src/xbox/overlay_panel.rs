@@ -1,88 +1,89 @@
-//! The performance panel's picture: a fixed canvas of font pixels, each a
-//! colour index, laid out as rows of coloured labels and white values
-//! and a frame-time graph, drawn with a 5 x 7 font of our own.
+//! The performance panel's picture, drawn by GDI into a 32-bit bitmap of
+//! our own: rows of coloured labels and white values in Segoe UI with
+//! grayscale anti-aliasing, a frame-time graph, and two lines of smaller
+//! figures under it. The font is the system's; nothing of it is ours to
+//! ship.
 //!
-//! **Layout.** Five rows: the adapter, its video memory, CPU use (this
-//! process and the whole system), memory (this process's commit, and the
-//! system's in use of its total), frames a second and the frame time.
-//! Then a graph of the latest frame times, one font pixel a frame, scaled
-//! to the slowest of them (at least [`GRAPH_FLOOR_MS`]), then the fastest
-//! and slowest frame shown, and the draws, dispatches and mesh dispatches
-//! recorded per frame.
+//! **Layout** (at 1080 lines; it scales with the frame, in quarter
+//! steps): five rows (the adapter, its video memory, CPU use of this
+//! process and of the system, memory of this process and of the system,
+//! frames a second and the frame time), a graph of the latest frame times
+//! scaled to the slowest of them (at least [`GRAPH_FLOOR_MS`]), the
+//! fastest and slowest frame shown, and the draws, dispatches and mesh
+//! dispatches recorded per frame.
 //!
-//! Drawing writes only into the canvas: no allocation, every loop bounded
-//! by the canvas's size.
+//! The bitmap, its device context and the two fonts are made once per
+//! scale and freed on drop. Drawing fills rectangles with `ExtTextOutW`'s
+//! opaque mode, so it makes no brushes; text is encoded into a buffer on
+//! the stack. Nothing is allocated per drawing.
 
 use core::fmt::Write as _;
 
+use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Graphics::Gdi::{
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, ETO_OPAQUE, ExtTextOutW, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, GdiFlush, HBITMAP,
+    HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    TRANSPARENT,
+};
+
+use crate::error::{GpuError, Result};
 use crate::xbox::overlay::Line;
 
-/// Characters a row holds.
-pub(crate) const COLS: usize = 26;
-/// The canvas's width and height, in font pixels.
-pub(crate) const WIDTH: usize = 1 + COLS * CELL_W;
-pub(crate) const HEIGHT: usize = GRAPH_TOP + GRAPH_H + 2 + 2 * ROW_H;
-/// Frames the graph shows.
-pub(crate) const GRAPH_BARS: usize = WIDTH - 2;
+/// Frames the graph can show.
+pub(crate) const GRAPH_BARS: usize = 300;
 /// The graph's least height, in milliseconds.
 pub(crate) const GRAPH_FLOOR_MS: f32 = 40.0;
+/// The smallest and largest scale, in quarters.
+pub(crate) const MIN_QUARTERS: u32 = 3;
+pub(crate) const MAX_QUARTERS: u32 = 8;
 
-/// A glyph's size, and a character cell's width.
-const GLYPH_W: usize = 5;
-const GLYPH_H: usize = 7;
-const CELL_W: usize = GLYPH_W + 1;
-/// A row's height: the glyph and two rows of space.
-const ROW_H: usize = GLYPH_H + 2;
-/// Rows above the graph.
-const TOP_ROWS: usize = 5;
-/// Where the graph starts, and its height.
-const GRAPH_TOP: usize = 1 + TOP_ROWS * ROW_H;
-const GRAPH_H: usize = 24;
-/// The tallest bar, above the graph's floor row.
-const GRAPH_TOP_BAR: f32 = 23.0;
-const _: () = assert!(GRAPH_H - 1 == 23);
-/// The column values start at.
-const VALUE_COL: usize = 5;
+/// The layout at scale 1, in pixels.
+const WIDTH: u32 = 300;
+const PAD: u32 = 10;
+const ROW: u32 = 24;
+const FONT: u32 = 19;
+const SMALL_FONT: u32 = 15;
+const SMALL_ROW: u32 = 19;
+const VALUE_X: u32 = 72;
+const SECOND_X: u32 = 166;
+const GRAPH_H: u32 = 50;
+const GAP: u32 = 6;
+const TOP_ROWS: u32 = 5;
+const HEIGHT: u32 = PAD + TOP_ROWS * ROW + GAP + GRAPH_H + GAP + 2 * SMALL_ROW + PAD;
 
-/// A canvas pixel's colour.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum Colour {
-    /// The panel's background.
-    Back = 0,
-    /// Values.
-    White,
-    /// The adapter row's label.
-    Gpu,
-    /// The CPU row's label.
-    Cpu,
-    /// The video memory row's label.
-    Vram,
-    /// The memory row's label.
-    Ram,
-    /// The frame row's label.
-    Fps,
-    /// The graph's bars.
-    Graph,
-    /// Secondary text and the graph's floor.
-    Dim,
+/// The panel's size at `quarters` quarters of scale 1.
+pub(crate) const fn panel_size(quarters: u32) -> (u32, u32) {
+    (WIDTH * quarters / 4, HEIGHT * quarters / 4)
 }
 
-/// Colours there are.
-pub(crate) const COLOURS: usize = 9;
+/// The longest run of text drawn at once, in UTF-16 units.
+const MAX_TEXT: usize = 64;
 
-/// Each colour's sRGB value, by index.
-pub(crate) const RGB: [[u8; 3]; COLOURS] = [
-    [0x14, 0x14, 0x18],
-    [0xf2, 0xf2, 0xf2],
-    [0x5c, 0xd6, 0x7a],
-    [0x4f, 0xa8, 0xf0],
-    [0xc0, 0x7a, 0xf0],
-    [0xf0, 0x86, 0xb4],
-    [0xf5, 0xc5, 0x42],
-    [0xf5, 0x9a, 0x42],
-    [0x80, 0x80, 0x8a],
-];
+/// A colour, as `0x00RRGGBB`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rgb(pub(crate) u32);
+
+impl Rgb {
+    /// GDI's form: `0x00BBGGRR`.
+    const fn colorref(self) -> u32 {
+        (self.0 & 0xff) << 16 | (self.0 & 0xff00) | (self.0 >> 16 & 0xff)
+    }
+}
+
+/// The panel's colours.
+pub(crate) const BACK: Rgb = Rgb(0x0012_1216);
+pub(crate) const WHITE: Rgb = Rgb(0x00f2_f2f2);
+pub(crate) const DIM: Rgb = Rgb(0x008a_8a96);
+pub(crate) const GPU: Rgb = Rgb(0x005c_d67a);
+pub(crate) const VRAM: Rgb = Rgb(0x00c0_7af0);
+pub(crate) const CPU: Rgb = Rgb(0x004f_a8f0);
+pub(crate) const RAM: Rgb = Rgb(0x00f0_86b4);
+pub(crate) const FPS: Rgb = Rgb(0x00f5_c542);
+pub(crate) const GRAPH: Rgb = Rgb(0x00f5_9a42);
+pub(crate) const GRAPH_FLOOR: Rgb = Rgb(0x0022_2228);
+pub(crate) const GRAPH_FILL: Rgb = Rgb(0x0058_3a1e);
 
 /// What the panel shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -103,195 +104,359 @@ pub(crate) struct Reading {
     pub(crate) recorded: [u64; 3],
 }
 
-/// The panel's pixels.
-#[derive(Clone, Debug)]
-pub(crate) struct Canvas {
-    pixels: [u8; WIDTH * HEIGHT],
+/// Bytes as gibibytes.
+fn gib(bytes: u64) -> f64 {
+    f64::from(u32::try_from(bytes >> 20).unwrap_or(u32::MAX)) / 1024.0
 }
 
-impl Canvas {
-    /// A blank canvas.
-    pub(crate) const fn new() -> Self {
-        Self {
-            pixels: [0; WIDTH * HEIGHT],
+/// The panel's bitmap and what GDI draws it with.
+#[derive(Debug)]
+pub(crate) struct Panel {
+    dc: HDC,
+    bitmap: HBITMAP,
+    /// The bitmap the device context held before ours.
+    old: HGDIOBJ,
+    fonts: [HFONT; 2],
+    /// The bitmap's pixels, `0x00RRGGBB`, rows top to bottom.
+    bits: *const u32,
+    quarters: u32,
+}
+
+// SAFETY: the panel's GDI objects are used by one thread at a time (the
+// presenter that owns it, `crate::xbox::present::PresentSlot`), and GDI
+// lets a memory device context be used from any thread.
+unsafe impl Send for Panel {}
+
+impl Panel {
+    /// A panel at `quarters` quarters of scale 1 (clamped to
+    /// [`MIN_QUARTERS`]..=[`MAX_QUARTERS`]).
+    pub(crate) fn new(quarters: u32) -> Result<Self> {
+        let quarters = quarters.clamp(MIN_QUARTERS, MAX_QUARTERS);
+        // SAFETY: a memory device context compatible with the screen.
+        let dc = unsafe { CreateCompatibleDC(core::ptr::null_mut()) };
+        if dc.is_null() {
+            return Err(GpuError::Call {
+                call: "CreateCompatibleDC",
+                hresult: 0,
+            });
         }
+        let mut panel = Self {
+            dc,
+            bitmap: core::ptr::null_mut(),
+            old: core::ptr::null_mut(),
+            fonts: [core::ptr::null_mut(); 2],
+            bits: core::ptr::null(),
+            quarters,
+        };
+        panel.make_bitmap()?;
+        let px = |units: u32| i32::try_from(units * quarters / 4).unwrap_or(16);
+        panel.fonts = [font(px(FONT))?, font(px(SMALL_FONT))?];
+        // SAFETY: a live device context of ours.
+        unsafe { SetBkMode(panel.dc, TRANSPARENT.cast_signed()) };
+        Ok(panel)
     }
 
-    /// The colour index of font pixel (`x`, `y`).
-    #[cfg(test)]
-    pub(crate) fn at(&self, x: usize, y: usize) -> u8 {
-        debug_assert!(x < WIDTH && y < HEIGHT);
-        self.pixels[y * WIDTH + x]
+    /// Makes the bitmap and selects it into the device context.
+    fn make_bitmap(&mut self) -> Result<()> {
+        let (w, h) = self.size();
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
+                biWidth: i32::try_from(w).unwrap_or(0),
+                biHeight: -i32::try_from(h).unwrap_or(0),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
+        // SAFETY: a top-down 32-bit bitmap the description fully gives;
+        // GDI writes its pixels' address into `bits`.
+        let bitmap = unsafe {
+            CreateDIBSection(
+                self.dc,
+                &raw const info,
+                DIB_RGB_COLORS,
+                &raw mut bits,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if bitmap.is_null() || bits.is_null() {
+            return Err(GpuError::Call {
+                call: "CreateDIBSection",
+                hresult: 0,
+            });
+        }
+        self.bitmap = bitmap;
+        self.bits = bits.cast();
+        // SAFETY: selects our bitmap into our device context; the one it
+        // held is kept to put back on drop.
+        self.old = unsafe { SelectObject(self.dc, bitmap) };
+        Ok(())
     }
 
-    /// Row `y` of the canvas.
-    pub(crate) fn row(&self, y: usize) -> &[u8] {
-        &self.pixels[y * WIDTH..(y + 1) * WIDTH]
+    /// The scale, in quarters.
+    pub(crate) fn quarters(&self) -> u32 {
+        self.quarters
+    }
+
+    /// The panel's size in pixels.
+    pub(crate) fn size(&self) -> (u32, u32) {
+        panel_size(self.quarters)
+    }
+
+    /// The pixels, `0x00RRGGBB`, rows top to bottom, once drawing is done.
+    pub(crate) fn pixels(&self) -> &[u32] {
+        let (w, h) = self.size();
+        let count = usize::try_from(w * h).unwrap_or(0);
+        // SAFETY: finishes GDI's drawing into the bitmap before it is read.
+        unsafe { GdiFlush() };
+        // SAFETY: the bitmap holds `w * h` pixels while the panel lives.
+        unsafe { core::slice::from_raw_parts(self.bits, count) }
+    }
+
+    /// `units` at scale 1 in pixels at this panel's scale.
+    fn px(&self, units: u32) -> i32 {
+        i32::try_from(units * self.quarters / 4).unwrap_or(0)
     }
 
     /// Draws `reading` and the frame times `bars` (milliseconds, oldest
     /// first).
     pub(crate) fn draw(&mut self, reading: &Reading, bars: &[f32]) {
-        self.pixels.fill(Colour::Back as u8);
-        self.draw_rows(reading);
+        let (w, h) = self.size();
+        self.fill(0, 0, w, h, BACK);
+        self.rows(reading);
         let (fastest, slowest) = self.graph(bars);
-        let y = GRAPH_TOP + GRAPH_H + 2;
+        let y = PAD + TOP_ROWS * ROW + GAP + GRAPH_H + GAP;
         let mut l = Line::new();
-        let _ = write!(l, "MIN {fastest:.1}  MAX {slowest:.1} MS");
-        self.text(0, y, l.as_bytes(), Colour::Dim);
+        let _ = write!(l, "min {fastest:.1} ms   max {slowest:.1} ms");
+        self.text(PAD, y, l.as_bytes(), DIM, 1);
         let [draws, dispatches, mesh] = reading.recorded;
         let mut l = Line::new();
-        let _ = write!(l, "DRAW {draws} DISP {dispatches} MESH {mesh}");
-        self.text(0, y + ROW_H, l.as_bytes(), Colour::Dim);
+        let _ = write!(l, "draws {draws}   dispatches {dispatches}   mesh {mesh}");
+        self.text(PAD, y + SMALL_ROW, l.as_bytes(), DIM, 1);
     }
 
     /// The five labelled rows.
-    fn draw_rows(&mut self, r: &Reading) {
-        let gib = |bytes: u64| f64::from(u32::try_from(bytes >> 20).unwrap_or(u32::MAX)) / 1024.0;
-        let rows: [(&[u8], Colour); TOP_ROWS] = [
-            (b"GPU", Colour::Gpu),
-            (b"VRAM", Colour::Vram),
-            (b"CPU", Colour::Cpu),
-            (b"RAM", Colour::Ram),
-            (b"FPS", Colour::Fps),
+    fn rows(&mut self, r: &Reading) {
+        let labels: [(&[u8], Rgb); 5] = [
+            (b"GPU", GPU),
+            (b"VRAM", VRAM),
+            (b"CPU", CPU),
+            (b"RAM", RAM),
+            (b"FPS", FPS),
         ];
-        for (i, (label, colour)) in rows.into_iter().enumerate() {
-            self.text(0, 1 + i * ROW_H, label, colour);
+        for (i, (label, colour)) in (0_u32..).zip(labels) {
+            self.text(PAD, PAD + i * ROW, label, colour, 0);
         }
-        let value = |i: usize| 1 + i * ROW_H;
-        self.text(VALUE_COL, value(0), r.adapter.as_bytes(), Colour::White);
+        let row = |i: u32| PAD + i * ROW;
+        self.text(VALUE_X, row(0), r.adapter.as_bytes(), WHITE, 0);
         let mut l = Line::new();
-        let _ = write!(l, "{:.2} / {:.2} GB", gib(r.vram.0), gib(r.vram.1));
-        self.text(VALUE_COL, value(1), l.as_bytes(), Colour::White);
-        self.pair(value(2), (r.cpu.0, "%"), (r.cpu.1, "%"));
+        let _ = write!(l, "{:.2} / {:.1} GB", gib(r.vram.0), gib(r.vram.1));
+        self.text(VALUE_X, row(1), l.as_bytes(), WHITE, 0);
+        let mut l = Line::new();
+        let _ = write!(l, "{:.0}%", r.cpu.0);
+        self.text(VALUE_X, row(2), l.as_bytes(), WHITE, 0);
+        let mut l = Line::new();
+        let _ = write!(l, "{:.0}%", r.cpu.1);
+        self.second(row(2), l.as_bytes());
         let mut l = Line::new();
         let _ = write!(l, "{:.1} GB", gib(r.ram.0));
-        self.text(VALUE_COL, value(3), l.as_bytes(), Colour::White);
+        self.text(VALUE_X, row(3), l.as_bytes(), WHITE, 0);
         let mut l = Line::new();
-        let _ = write!(l, "{:.0}/{:.0} GB", gib(r.ram.1), gib(r.ram.2));
-        self.text(VALUE_COL + 9, value(3), b"SYS", Colour::Dim);
-        self.text(VALUE_COL + 13, value(3), l.as_bytes(), Colour::White);
+        let _ = write!(l, "{:.0} / {:.0} GB", gib(r.ram.1), gib(r.ram.2));
+        self.second(row(3), l.as_bytes());
         let mut l = Line::new();
         if r.fps > 0.0 {
             let _ = write!(l, "{:.0}", r.fps);
         } else {
             let _ = l.write_str("--");
         }
-        self.text(VALUE_COL, value(4), l.as_bytes(), Colour::White);
+        self.text(VALUE_X, row(4), l.as_bytes(), WHITE, 0);
         let mut l = Line::new();
-        let _ = write!(l, "{:.1} MS", r.frame_ms);
-        self.text(VALUE_COL + 6, value(4), l.as_bytes(), Colour::White);
+        let _ = write!(l, "{:.1} ms", r.frame_ms);
+        self.text(SECOND_X, row(4), l.as_bytes(), WHITE, 0);
     }
 
-    /// Row `y`'s two percentages: this process's, then the system's.
-    fn pair(&mut self, y: usize, own: (f32, &str), system: (f32, &str)) {
-        let mut l = Line::new();
-        let _ = write!(l, "{:.0}{}", own.0, own.1);
-        self.text(VALUE_COL, y, l.as_bytes(), Colour::White);
-        self.text(VALUE_COL + 9, y, b"SYS", Colour::Dim);
-        let mut l = Line::new();
-        let _ = write!(l, "{:.0}{}", system.0, system.1);
-        self.text(VALUE_COL + 13, y, l.as_bytes(), Colour::White);
+    /// A system-wide figure in row `y`'s second column.
+    fn second(&mut self, y: u32, value: &[u8]) {
+        self.text(SECOND_X - 2, y + 3, b"SYS", DIM, 1);
+        self.text(SECOND_X + 34, y, value, WHITE, 0);
     }
 
     /// Draws the graph of `bars`, the newest at the right; the fastest
-    /// and slowest of them (0 when there are none).
+    /// and slowest of the frames it shows (0 when there are none).
     fn graph(&mut self, bars: &[f32]) -> (f32, f32) {
-        let bars = &bars[bars.len().saturating_sub(GRAPH_BARS)..];
+        let top = self.px(PAD + TOP_ROWS * ROW + GAP);
+        let height = self.px(GRAPH_H);
+        let left = self.px(PAD);
+        let width = self.px(WIDTH - 2 * PAD);
+        let pixel = (self.quarters / 4).max(1);
+        let shown =
+            usize::try_from(width.max(0)).unwrap_or(0) / usize::try_from(pixel).unwrap_or(1);
+        let bars = &bars[bars.len().saturating_sub(shown.min(GRAPH_BARS))..];
+        self.fill_px(left, top, width, height, GRAPH_FLOOR);
         let slowest = bars.iter().copied().fold(0.0_f32, f32::max);
         let fastest = bars.iter().copied().reduce(f32::min).unwrap_or(0.0);
-        let ceiling = ((slowest / 10.0).ceil() * 10.0).max(GRAPH_FLOOR_MS);
-        let bottom = GRAPH_TOP + GRAPH_H - 1;
-        for x in 1..=GRAPH_BARS {
-            self.pixels[bottom * WIDTH + x] = Colour::Dim as u8;
-        }
-        let first = 1 + GRAPH_BARS - bars.len();
-        for (i, &ms) in bars.iter().enumerate() {
-            let height = bar_height(ms, ceiling);
-            for dy in 0..height {
-                self.pixels[(bottom - dy) * WIDTH + first + i] = Colour::Graph as u8;
-            }
+        let ceiling = ((slowest * 1.25 / 10.0).ceil() * 10.0).max(GRAPH_FLOOR_MS);
+        let step = i32::try_from(pixel).unwrap_or(1);
+        let right = left + width;
+        let line = self.px(2).max(1);
+        let count = i32::try_from(bars.len()).unwrap_or(0);
+        for (i, &ms) in (0_i32..).zip(bars) {
+            let bar = bar_height(ms, ceiling, height);
+            let x = right - (count - i) * step;
+            self.fill_px(x, top + height - bar, step, bar, GRAPH_FILL);
+            self.fill_px(x, top + height - bar, step, line.min(bar), GRAPH);
         }
         (fastest, slowest)
     }
 
-    /// Writes `text` from column `col` with its top at `y`, as far as the
-    /// row holds; lower case is drawn as upper case.
-    pub(crate) fn text(&mut self, col: usize, y: usize, text: &[u8], colour: Colour) {
-        for (i, &c) in text.iter().take(COLS.saturating_sub(col)).enumerate() {
-            let left = 1 + (col + i) * CELL_W;
-            let rows = glyph(c.to_ascii_uppercase());
-            for (dy, bits) in rows.into_iter().enumerate() {
-                for dx in 0..GLYPH_W {
-                    if bits >> (GLYPH_W - 1 - dx) & 1 != 0 {
-                        self.pixels[(y + dy) * WIDTH + left + dx] = colour as u8;
-                    }
-                }
-            }
+    /// Fills a rectangle given at scale 1.
+    fn fill(&mut self, left: u32, top: u32, width: u32, height: u32, colour: Rgb) {
+        let to_i32 = |v: u32| i32::try_from(v).unwrap_or(0);
+        self.fill_px(
+            to_i32(left),
+            to_i32(top),
+            to_i32(width),
+            to_i32(height),
+            colour,
+        );
+    }
+
+    /// Fills a rectangle given in pixels.
+    fn fill_px(&mut self, left: i32, top: i32, width: i32, height: i32, colour: Rgb) {
+        let rect = RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        // SAFETY: sets our device context's fill colour.
+        unsafe { SetBkColor(self.dc, colour.colorref()) };
+        // SAFETY: an opaque fill of a rectangle of our bitmap through our
+        // device context, with no text.
+        unsafe {
+            ExtTextOutW(
+                self.dc,
+                0,
+                0,
+                ETO_OPAQUE,
+                &raw const rect,
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+            );
+        }
+    }
+
+    /// Writes `text` with its top left at (`x`, `y`) at scale 1, in
+    /// `colour`, with font `font` (0 the rows', 1 the small one).
+    fn text(&mut self, x: u32, y: u32, text: &[u8], colour: Rgb, font: usize) {
+        let mut wide = [0_u16; MAX_TEXT];
+        let mut len = 0_u32;
+        for (slot, &b) in wide.iter_mut().zip(text) {
+            *slot = u16::from(b);
+            len += 1;
+        }
+        let (x, y) = (self.px(x), self.px(y));
+        // SAFETY: selects one of our fonts into our device context.
+        unsafe { SelectObject(self.dc, self.fonts[font]) };
+        // SAFETY: sets our device context's text colour.
+        unsafe { SetTextColor(self.dc, colour.colorref()) };
+        // SAFETY: our device context and `len` UTF-16 units of a buffer on
+        // the stack.
+        unsafe {
+            ExtTextOutW(
+                self.dc,
+                x,
+                y,
+                0,
+                core::ptr::null(),
+                wide.as_ptr(),
+                len,
+                core::ptr::null(),
+            );
         }
     }
 }
 
-/// A bar's height for `ms` under `ceiling`, at least 1 for any frame.
-fn bar_height(ms: f32, ceiling: f32) -> usize {
-    let scaled = (ms / ceiling).clamp(0.0, 1.0) * GRAPH_TOP_BAR;
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a value from 0 to `GRAPH_H - 1`, in range of `usize`"
-    )]
-    let height = scaled.round() as usize;
-    height.clamp(1, GRAPH_H - 1)
+impl Drop for Panel {
+    fn drop(&mut self) {
+        if !self.old.is_null() {
+            // SAFETY: puts back the bitmap the device context held first,
+            // so ours is free to delete.
+            unsafe { SelectObject(self.dc, self.old) };
+        }
+        for object in self.fonts.into_iter().chain([self.bitmap]) {
+            if !object.is_null() {
+                // SAFETY: a font or bitmap of ours that no device context
+                // holds selected any more and nothing else uses.
+                unsafe { DeleteObject(object) };
+            }
+        }
+        // SAFETY: our device context, used by nothing after this.
+        unsafe { DeleteDC(self.dc) };
+    }
 }
 
-/// The 5 x 7 glyph of `c`, one row a byte, its leftmost pixel in bit 4;
-/// blank for a character the font lacks.
-#[rustfmt::skip]
-fn glyph(c: u8) -> [u8; GLYPH_H] {
-    match c {
-        b'0' => [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
-        b'1' => [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
-        b'2' => [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
-        b'3' => [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e],
-        b'4' => [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
-        b'5' => [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
-        b'6' => [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
-        b'7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        b'8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
-        b'9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
-        b'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
-        b'B' => [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
-        b'C' => [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
-        b'D' => [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
-        b'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
-        b'F' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
-        b'G' => [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
-        b'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
-        b'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
-        b'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c],
-        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
-        b'M' => [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
-        b'N' => [0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11],
-        b'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-        b'P' => [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
-        b'Q' => [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
-        b'R' => [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
-        b'S' => [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
-        b'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-        b'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
-        b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0a],
-        b'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
-        b'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
-        b'Z' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
-        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
-        b'-' => [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
-        b'%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
-        b'/' => [0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x00],
-        b':' => [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00],
-        _ => [0; GLYPH_H],
+/// Segoe UI, `height` pixels, grayscale anti-aliased.
+fn font(height: i32) -> Result<HFONT> {
+    let face: [u16; 9] = [
+        u16::from(b'S'),
+        u16::from(b'e'),
+        u16::from(b'g'),
+        u16::from(b'o'),
+        u16::from(b'e'),
+        u16::from(b' '),
+        u16::from(b'U'),
+        u16::from(b'I'),
+        0,
+    ];
+    let weight = if height >= 14 { FW_SEMIBOLD } else { FW_NORMAL };
+    // SAFETY: a font description; the face name is NUL-terminated and
+    // outlives the call.
+    let f = unsafe {
+        CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            weight.cast_signed(),
+            0,
+            0,
+            0,
+            u32::from(DEFAULT_CHARSET),
+            u32::from(OUT_TT_PRECIS),
+            u32::from(CLIP_DEFAULT_PRECIS),
+            u32::from(ANTIALIASED_QUALITY),
+            u32::from(FF_SWISS),
+            face.as_ptr(),
+        )
+    };
+    if f.is_null() {
+        return Err(GpuError::Call {
+            call: "CreateFontW",
+            hresult: 0,
+        });
     }
+    Ok(f)
+}
+
+/// A bar's height in pixels for `ms` under `ceiling` in a graph `height`
+/// pixels tall: at least 1 for any frame.
+fn bar_height(ms: f32, ceiling: f32, height: i32) -> i32 {
+    let tallest = height.max(1);
+    let scaled = (ms / ceiling).clamp(0.0, 1.0) * f32::from(i16::try_from(tallest).unwrap_or(1));
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "a value from 0 to the graph's height, which fits in `i32`"
+    )]
+    let bar = scaled.round() as i32;
+    bar.clamp(1, tallest)
 }
 
 #[cfg(test)]

@@ -6,17 +6,19 @@
 //! frame time, a graph of the latest frame times, and the draws recorded
 //! per frame. Frames are the title's presents (`crate::xbox::present`), so
 //! the rate is the one the player sees. The counters are read twice a
-//! second (`crate::xbox::overlay_stats`); the graph moves ten times a
-//! second.
+//! second (`crate::xbox::overlay_stats`); the picture is drawn again ten
+//! times a second.
 //!
-//! **How it is drawn.** The panel is a canvas of colour indices at the
-//! font's resolution. It is scaled with the frame's height into one of
-//! [`SLOTS`] upload buffers made once with the presenter, and copied into
-//! the back buffer after the frame (`CopyTextureRegion`). A slot that
-//! already holds the current picture is copied again with no write (the
-//! GPU only reads it); otherwise a slot is written only when the GPU has
-//! finished every submission that read it. When none is free, the newest
-//! picture written is copied. Nothing is allocated per frame.
+//! **How it is drawn.** GDI draws the panel, with an anti-aliased system
+//! font, into a bitmap the size it shows at (it scales with the frame's
+//! height). Its pixels are converted to the back buffer's format into one
+//! of [`SLOTS`] upload buffers made once with the presenter, and copied
+//! into the back buffer after the frame (`CopyTextureRegion`). A slot
+//! that already holds the current picture is copied again with no write
+//! (the GPU only reads it); otherwise a slot is written only when the GPU
+//! has finished every submission that read it. When none is free, the
+//! newest picture written is copied. Nothing is allocated per frame; the
+//! bitmap is made again only when the frame's size changes its scale.
 //!
 //! **What it does not do.** Captures (`PVI_CAPTURE`) are of the title's
 //! frame, before the panel. Formats other than the swap chain's four
@@ -27,6 +29,7 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use vi_core::RateLimited;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BOX, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD,
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -42,7 +45,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 
 use crate::error::{GpuError, Result};
-use crate::xbox::overlay_panel::{COLOURS, Canvas, GRAPH_BARS, HEIGHT, RGB, Reading, WIDTH};
+use crate::xbox::overlay_panel::{GRAPH_BARS, MAX_QUARTERS, Panel, Reading, panel_size};
 use crate::xbox::overlay_stats::{FrameMeter, Sampler};
 
 /// The variable that turns the panel off (`0`, `off` or `false`).
@@ -51,21 +54,18 @@ pub const ENV_FPS_OVERLAY: &str = "PVI_FPS_OVERLAY";
 /// Upload buffers the panel rotates through.
 pub(crate) const SLOTS: usize = 4;
 /// The longest line of text, in characters.
-const MAX_CHARS: usize = 32;
-/// The largest scale (screen pixels per font pixel).
-const MAX_SCALE: u32 = 4;
-/// Frame height per unit of scale: 1080 lines draw at 2.
-const LINES_PER_SCALE: u32 = 540;
+const MAX_CHARS: usize = 48;
+/// Frame lines per quarter of scale: 1080 lines draw at scale 1.
+const LINES_PER_QUARTER: u32 = 270;
 /// The largest texel, in bytes.
 const MAX_TEXEL: u32 = 8;
 /// How often the counters are read.
 const SAMPLE_EVERY: Duration = Duration::from_millis(500);
 /// How often the picture is drawn again.
 const DRAW_EVERY: Duration = Duration::from_millis(100);
-/// The canvas's size as the copy counts it.
-const WIDTH_U32: u32 = 157;
-const HEIGHT_U32: u32 = 90;
-const _: () = assert!(WIDTH_U32 as usize == WIDTH && HEIGHT_U32 as usize == HEIGHT);
+
+/// The panel could not be drawn.
+static NOT_DRAWN: RateLimited = RateLimited::new("the performance panel is not drawn");
 
 /// Whether the panel is drawn in this process, read once.
 pub(crate) fn enabled() -> bool {
@@ -121,44 +121,29 @@ impl core::fmt::Write for Line {
     }
 }
 
-/// The scale for a frame `height` lines high.
-pub(crate) fn scale(height: u32) -> u32 {
-    (height / LINES_PER_SCALE).clamp(1, MAX_SCALE)
+/// The scale for a frame `height` lines high, in quarters.
+pub(crate) fn quarters(height: u32) -> u32 {
+    (height / LINES_PER_QUARTER).clamp(crate::xbox::overlay_panel::MIN_QUARTERS, MAX_QUARTERS)
 }
 
-/// Each colour as a back buffer format holds it (opaque).
+/// How a back buffer format holds the panel's pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Palette {
-    /// 4-byte texels.
-    Four([u32; COLOURS]),
-    /// 8-byte texels.
-    Eight([u64; COLOURS]),
+pub(crate) enum Texels {
+    Rgba8,
+    Bgra8,
+    Rgb10,
+    Half,
 }
 
-impl Palette {
-    /// The palette of `format`, or `None` when the panel does not draw
-    /// in it.
+impl Texels {
+    /// The texels of `format`, or `None` when the panel does not draw in
+    /// it.
     pub(crate) fn of(format: DXGI_FORMAT) -> Option<Self> {
-        let byte = |rgb: [u8; 3], i: usize| u32::from(rgb[i]);
         match format {
-            DXGI_FORMAT_R8G8B8A8_UNORM => {
-                Some(Self::Four(RGB.map(|c| {
-                    byte(c, 0) | byte(c, 1) << 8 | byte(c, 2) << 16 | 0xff << 24
-                })))
-            }
-            DXGI_FORMAT_B8G8R8A8_UNORM => {
-                Some(Self::Four(RGB.map(|c| {
-                    byte(c, 2) | byte(c, 1) << 8 | byte(c, 0) << 16 | 0xff << 24
-                })))
-            }
-            DXGI_FORMAT_R10G10B10A2_UNORM => Some(Self::Four(RGB.map(|c| {
-                let ten = |i: usize| byte(c, i) * 1023 / 255;
-                ten(0) | ten(1) << 10 | ten(2) << 20 | 3 << 30
-            }))),
-            DXGI_FORMAT_R16G16B16A16_FLOAT => Some(Self::Eight(RGB.map(|c| {
-                let h = |i: usize| u64::from(half(linear(c[i])));
-                h(0) | h(1) << 16 | h(2) << 32 | u64::from(half(1.0)) << 48
-            }))),
+            DXGI_FORMAT_R8G8B8A8_UNORM => Some(Self::Rgba8),
+            DXGI_FORMAT_B8G8R8A8_UNORM => Some(Self::Bgra8),
+            DXGI_FORMAT_R10G10B10A2_UNORM => Some(Self::Rgb10),
+            DXGI_FORMAT_R16G16B16A16_FLOAT => Some(Self::Half),
             _ => None,
         }
     }
@@ -166,15 +151,19 @@ impl Palette {
     /// Bytes a texel.
     const fn bytes(self) -> u32 {
         match self {
-            Self::Four(_) => 4,
-            Self::Eight(_) => 8,
+            Self::Half => 8,
+            _ => 4,
         }
     }
 }
 
-/// An sRGB byte as a linear value.
-fn linear(c: u8) -> f32 {
-    (f32::from(c) / 255.0).powf(2.2)
+/// Each sRGB byte as a linear 16-bit float.
+fn half_table() -> [u16; 256] {
+    let mut table = [0; 256];
+    for (c, slot) in (0_u8..=255).zip(table.iter_mut()) {
+        *slot = half((f32::from(c) / 255.0).powf(2.2));
+    }
+    table
 }
 
 /// `v` (0 to 1) as a 16-bit float; values too small for a normal one
@@ -192,75 +181,79 @@ pub(crate) fn half(v: f32) -> u16 {
     u16::try_from(exponent << 10 | (bits >> 13 & 0x3ff)).unwrap_or(0)
 }
 
-/// Where the panel goes in a back buffer: its size in screen pixels, its
-/// row pitch in its upload buffer, its corner and its scale.
+/// Where the panel goes in a back buffer: its size in pixels, its row
+/// pitch in its upload buffer, and its corner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Placement {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) pitch: u32,
     pub(crate) at: u32,
-    pub(crate) scale: u32,
 }
 
 impl Placement {
-    /// The panel in a back buffer of `size`, cut to fit it; `None` when
-    /// nothing of it fits.
-    pub(crate) fn new(size: (u32, u32), palette: Palette) -> Option<Self> {
-        let scale = scale(size.1);
-        let at = 4 * scale;
-        let width = (WIDTH_U32 * scale).min(size.0.checked_sub(at)?);
-        let height = (HEIGHT_U32 * scale).min(size.1.checked_sub(at)?);
+    /// A panel of `panel` pixels in a back buffer of `size`, cut to fit
+    /// it; `None` when nothing of it fits.
+    pub(crate) fn new(panel: (u32, u32), size: (u32, u32), texels: Texels) -> Option<Self> {
+        let at = 3 * quarters(size.1);
+        let width = panel.0.min(size.0.checked_sub(at)?);
+        let height = panel.1.min(size.1.checked_sub(at)?);
         if width == 0 || height == 0 {
             return None;
         }
-        let pitch = (width * palette.bytes()).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        let pitch = (width * texels.bytes()).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
         Some(Self {
             width,
             height,
             pitch,
             at,
-            scale,
         })
     }
 }
 
 /// Bytes an upload slot holds: the panel at the largest scale and texel.
 pub(crate) const SLOT_BYTES: u64 = {
-    let row =
-        (WIDTH_U32 * MAX_SCALE * MAX_TEXEL).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-    row as u64 * (HEIGHT_U32 * MAX_SCALE) as u64
+    let (w, h) = panel_size(MAX_QUARTERS);
+    let row = (w * MAX_TEXEL).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    row as u64 * h as u64
 };
 
-/// Writes `canvas` at `place` in `palette` into `out`, rows `place.pitch`
-/// apart: each font pixel `place.scale` texels square.
-pub(crate) fn rasterize(canvas: &Canvas, place: Placement, palette: Palette, out: &mut [u8]) {
-    let texel = usize::try_from(palette.bytes()).unwrap_or(4);
+/// Writes `pixels` (`0x00RRGGBB`, rows `panel_width` long) at `place` as
+/// `texels` into `out`, rows `place.pitch` apart; `halves` turns sRGB
+/// bytes into 16-bit floats.
+pub(crate) fn convert(
+    pixels: &[u32],
+    panel_width: u32,
+    (place, texels): (Placement, Texels),
+    halves: &[u16; 256],
+    out: &mut [u8],
+) {
     let pitch = usize::try_from(place.pitch).unwrap_or(0);
     let (width, height) = (to_usize(place.width), to_usize(place.height));
-    let scale = to_usize(place.scale).max(1);
-    assert!(pitch * height <= out.len() && width * texel <= pitch);
-    let mut y = 0;
-    while y < height {
-        let row = y * pitch;
-        let colours = canvas.row(y / scale);
-        for x in 0..width {
-            let colour = usize::from(colours[x / scale]);
-            let at = row + x * texel;
-            match palette {
-                Palette::Four(words) => {
-                    out[at..at + 4].copy_from_slice(&words[colour].to_le_bytes());
+    let stride = to_usize(panel_width);
+    let texel = to_usize(texels.bytes());
+    assert!(pitch * height <= out.len() && width * texel <= pitch && width <= stride);
+    assert!(stride * height <= pixels.len());
+    for y in 0..height {
+        let from = &pixels[y * stride..y * stride + width];
+        let to = &mut out[y * pitch..y * pitch + width * texel];
+        for (p, t) in from.iter().zip(to.chunks_exact_mut(texel)) {
+            let [b, g, r, _] = p.to_le_bytes();
+            match texels {
+                Texels::Rgba8 => t.copy_from_slice(&[r, g, b, 0xff]),
+                Texels::Bgra8 => t.copy_from_slice(&[b, g, r, 0xff]),
+                Texels::Rgb10 => {
+                    let ten = |c: u8| u32::from(c) << 2 | u32::from(c) >> 6;
+                    let word = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
+                    t.copy_from_slice(&word.to_le_bytes());
                 }
-                Palette::Eight(words) => {
-                    out[at..at + 8].copy_from_slice(&words[colour].to_le_bytes());
+                Texels::Half => {
+                    let h = |c: u8| u64::from(halves[usize::from(c)]);
+                    let word = h(r) | h(g) << 16 | h(b) << 32 | u64::from(half(1.0)) << 48;
+                    t.copy_from_slice(&word.to_le_bytes());
                 }
             }
         }
-        let repeats = (scale - y % scale - 1).min(height - y - 1);
-        for k in 1..=repeats {
-            out.copy_within(row..row + width * texel, row + k * pitch);
-        }
-        y += repeats + 1;
     }
 }
 
@@ -275,7 +268,7 @@ fn to_usize(v: u32) -> usize {
 struct Slot {
     buffer: ID3D12Resource,
     mapped: *mut u8,
-    held: Option<(u64, Placement, Palette)>,
+    held: Option<(u64, Placement, Texels)>,
     read_by: u64,
 }
 
@@ -289,9 +282,10 @@ pub(crate) struct Overlay {
     meter: FrameMeter,
     sampler: Sampler,
     reading: Reading,
-    canvas: Box<Canvas>,
+    panel: Option<Panel>,
     bars: [f32; GRAPH_BARS],
-    /// Which drawing of the canvas it holds.
+    halves: [u16; 256],
+    /// Which drawing of the panel it holds.
     generation: u64,
     sampled: Option<Instant>,
     drawn: Option<Instant>,
@@ -325,8 +319,9 @@ impl Overlay {
             meter: FrameMeter::new(),
             sampler: Sampler::new(crate::xbox::counters::adapter_of(device)),
             reading: Reading::default(),
-            canvas: Box::new(Canvas::new()),
+            panel: None,
             bars: [0.0; GRAPH_BARS],
+            halves: half_table(),
             generation: 0,
             sampled: None,
             drawn: None,
@@ -337,9 +332,30 @@ impl Overlay {
         })
     }
 
+    /// The panel for a frame `height` lines high, made again when its
+    /// scale changes; `None` when it cannot be made.
+    fn panel_for(&mut self, height: u32) -> Option<&mut Panel> {
+        let want = quarters(height);
+        if self.panel.as_ref().is_none_or(|p| p.quarters() != want) {
+            self.panel = None;
+            match Panel::new(want) {
+                Ok(p) => {
+                    self.panel = Some(p);
+                    self.drawn = None;
+                }
+                Err(error) => {
+                    if let Some(count) = NOT_DRAWN.tick() {
+                        tracing::warn!(%error, count, "{}", NOT_DRAWN.message());
+                    }
+                }
+            }
+        }
+        self.panel.as_mut()
+    }
+
     /// Counts a present at `now`, with `recorded` (draws, dispatches and
     /// mesh dispatches per frame), and draws the picture again when due.
-    fn update(&mut self, now: Instant, recorded: [u64; 3]) {
+    fn update(&mut self, now: Instant, recorded: [u64; 3], height: u32) {
         self.meter.tick(now);
         let due = |last: Option<Instant>, every| {
             last.is_none_or(|t| now.saturating_duration_since(t) >= every)
@@ -350,9 +366,12 @@ impl Overlay {
             self.reading.recorded = recorded;
             self.sampled = Some(now);
         }
-        if due(self.drawn, DRAW_EVERY) {
-            let count = self.meter.bars(&mut self.bars);
-            self.canvas.draw(&self.reading, &self.bars[..count]);
+        if self.panel_for(height).is_none() || !due(self.drawn, DRAW_EVERY) {
+            return;
+        }
+        let count = self.meter.bars(&mut self.bars);
+        if let Some(panel) = self.panel.as_mut() {
+            panel.draw(&self.reading, &self.bars[..count]);
             self.generation += 1;
             self.drawn = Some(now);
         }
@@ -369,15 +388,18 @@ impl Overlay {
         (size, format): ((u32, u32), DXGI_FORMAT),
         (now, completed, recorded): (Instant, u64, [u64; 3]),
     ) {
-        self.update(now, recorded);
+        self.update(now, recorded, size.1);
         self.pending = None;
-        let Some(palette) = Palette::of(format) else {
+        let Some(texels) = Texels::of(format) else {
             return;
         };
-        let Some(place) = Placement::new(size, palette) else {
+        let Some(panel) = self.panel.as_ref() else {
             return;
         };
-        let Some(index) = self.slot_for((self.generation, place, palette), completed) else {
+        let Some(place) = Placement::new(panel.size(), size, texels) else {
+            return;
+        };
+        let Some(index) = self.slot_for((self.generation, place, texels), completed) else {
             return;
         };
         copy(list, back, &self.slots[index].buffer, place, format);
@@ -387,7 +409,7 @@ impl Overlay {
     /// The slot to copy `picture` from: one that holds it, else a free
     /// one written with it, else the newest written with the same
     /// placement.
-    fn slot_for(&mut self, picture: (u64, Placement, Palette), completed: u64) -> Option<usize> {
+    fn slot_for(&mut self, picture: (u64, Placement, Texels), completed: u64) -> Option<usize> {
         if let Some(i) = self.slots.iter().position(|s| s.held == Some(picture)) {
             return Some(i);
         }
@@ -399,12 +421,14 @@ impl Overlay {
             let held = self.slots[newest].held?;
             return (held.1 == picture.1 && held.2 == picture.2).then_some(newest);
         };
+        let panel = self.panel.as_ref()?;
         let slot = &mut self.slots[index];
         let bytes = usize::try_from(SLOT_BYTES).unwrap_or(0);
         // SAFETY: the slot's mapping is `SLOT_BYTES` long and no GPU work
         // reads it (every submission that read it has completed).
         let out = unsafe { core::slice::from_raw_parts_mut(slot.mapped, bytes) };
-        rasterize(&self.canvas, picture.1, picture.2, out);
+        let where_ = (picture.1, picture.2);
+        convert(panel.pixels(), panel.size().0, where_, &self.halves, out);
         slot.held = Some(picture);
         self.newest = Some(index);
         self.next = (index + 1) % SLOTS;

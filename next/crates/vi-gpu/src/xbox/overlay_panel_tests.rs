@@ -1,4 +1,5 @@
-//! The panel's picture: its font, rows and graph, on synthetic readings.
+//! The panel's picture, drawn by GDI on this machine: its colours, its
+//! anti-aliased text, its graph and its scale.
 
 use super::*;
 
@@ -16,124 +17,102 @@ fn reading() -> Reading {
     }
 }
 
-/// The colours present in the cell of row `y`, column `col`.
-fn cell_colours(canvas: &Canvas, col: usize, y: usize) -> Vec<u8> {
-    let mut seen = Vec::new();
-    for dy in 0..GLYPH_H {
-        for dx in 0..GLYPH_W {
-            let c = canvas.at(1 + col * CELL_W + dx, y + dy);
-            if !seen.contains(&c) {
-                seen.push(c);
-            }
+/// The pixels of the panel's rectangle at scale-1 `(left, top, width,
+/// height)`.
+fn area(panel: &Panel, (left, top, width, height): (u32, u32, u32, u32)) -> Vec<u32> {
+    let quarters = panel.quarters();
+    let (stride, _) = panel.size();
+    let scaled = |v: u32| v * quarters / 4;
+    let pixels = panel.pixels();
+    let mut out = Vec::new();
+    for row in scaled(top)..scaled(top + height) {
+        for col in scaled(left)..scaled(left + width) {
+            out.push(pixels[usize::try_from(row * stride + col).unwrap()] & 0x00ff_ffff);
         }
     }
-    seen.sort_unstable();
-    seen
+    out
 }
 
 #[test]
-fn a_one_lights_its_stem_and_nothing_beside_it() {
-    let mut canvas = Canvas::new();
-    canvas.text(0, 1, b"1", Colour::White);
-    for dy in 0..GLYPH_H {
-        assert_eq!(
-            canvas.at(3, 1 + dy),
-            Colour::White as u8,
-            "row {dy} of the stem"
-        );
-    }
-    assert_eq!(canvas.at(0, 4), Colour::Back as u8, "the margin is dark");
-    assert_eq!(
-        canvas.at(6, 4),
-        Colour::Back as u8,
-        "the gap after the glyph is dark"
+fn the_panel_is_its_background_before_text_and_scales_by_quarters() {
+    let mut panel = Panel::new(4).unwrap();
+    assert_eq!(panel.size(), (WIDTH, HEIGHT));
+    panel.draw(&reading(), &[]);
+    let corner = area(&panel, (0, 0, 4, 4));
+    assert!(
+        corner.iter().all(|&p| p == BACK.0),
+        "the corner is background"
+    );
+    assert_eq!(Panel::new(8).unwrap().size(), (WIDTH * 2, HEIGHT * 2));
+    assert_eq!(Panel::new(100).unwrap().quarters(), MAX_QUARTERS);
+}
+
+#[test]
+fn a_label_is_drawn_in_its_colour_with_anti_aliased_edges() {
+    let mut panel = Panel::new(8).unwrap();
+    panel.draw(&reading(), &[]);
+    let label = area(&panel, (PAD, PAD, 40, ROW));
+    assert!(label.contains(&GPU.0), "the GPU label's own colour");
+    let between = label.iter().filter(|&&p| p != GPU.0 && p != BACK.0).count();
+    assert!(
+        between > 0,
+        "edges blend between the label and the background"
     );
 }
 
 #[test]
-fn every_character_the_panel_writes_has_a_glyph() {
-    for c in b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ.-%/:" {
-        assert_ne!(glyph(*c), [0; GLYPH_H], "{}", char::from(*c));
-    }
-    assert_eq!(glyph(b' '), [0; GLYPH_H]);
+fn values_are_white() {
+    let mut panel = Panel::new(4).unwrap();
+    panel.draw(&reading(), &[]);
+    let value = area(&panel, (VALUE_X, PAD, 80, ROW));
+    assert!(value.contains(&WHITE.0));
 }
 
 #[test]
-fn lower_case_is_drawn_as_upper_case() {
-    let (mut a, mut b) = (Canvas::new(), Canvas::new());
-    a.text(0, 1, b"rtx", Colour::White);
-    b.text(0, 1, b"RTX", Colour::White);
-    assert_eq!(a.pixels, b.pixels);
-}
-
-#[test]
-fn text_past_the_row_s_end_is_dropped() {
-    let mut canvas = Canvas::new();
-    canvas.text(COLS - 1, 1, b"88", Colour::White);
-    assert!(canvas.row(4).contains(&(Colour::White as u8)));
-    assert_eq!(canvas.at(WIDTH - 1, 4), Colour::Back as u8);
-}
-
-#[test]
-fn each_row_s_label_has_its_colour_and_its_value_is_white() {
-    let mut canvas = Canvas::new();
-    canvas.draw(&reading(), &[]);
-    let labels = [
-        Colour::Gpu,
-        Colour::Vram,
-        Colour::Cpu,
-        Colour::Ram,
-        Colour::Fps,
-    ];
-    for (i, colour) in labels.into_iter().enumerate() {
-        let y = 1 + i * ROW_H;
-        assert_eq!(
-            cell_colours(&canvas, 0, y),
-            vec![Colour::Back as u8, colour as u8],
-            "row {i}"
-        );
-        let value = cell_colours(&canvas, VALUE_COL, y);
-        assert!(value.contains(&(Colour::White as u8)), "row {i}'s value");
-    }
-}
-
-#[test]
-fn the_graph_puts_the_newest_frame_at_the_right_and_scales_to_the_slowest() {
-    let mut canvas = Canvas::new();
+fn the_graph_puts_the_newest_frame_at_the_right_with_room_above_the_slowest() {
+    let mut panel = Panel::new(4).unwrap();
     let mut bars = [33.3_f32; 10];
     bars[9] = 80.0;
-    canvas.draw(&reading(), &bars);
-    let bottom = GRAPH_TOP + GRAPH_H - 1;
-    let height = |x: usize| {
-        (0..GRAPH_H - 1)
-            .take_while(|dy| canvas.at(x, bottom - dy) == Colour::Graph as u8)
-            .count()
-    };
+    panel.draw(&reading(), &bars);
+    let top = PAD + TOP_ROWS * ROW + GAP;
+    let right = WIDTH - PAD - 1;
+    let column = |x: u32| area(&panel, (x, top, 1, GRAPH_H));
+    let height = |x: u32| column(x).iter().filter(|&&p| p != GRAPH_FLOOR.0).count();
+    // 80 ms under a ceiling of 100 ms, 33.3 ms under it too.
+    assert_eq!(height(right), 40, "the slowest frame");
+    assert_eq!(height(right - 1), 17, "a usual frame");
+    let newest = column(right);
     assert_eq!(
-        height(GRAPH_BARS),
-        GRAPH_H - 1,
-        "the slowest frame fills the graph"
+        newest[GRAPH_H as usize - 40],
+        GRAPH.0,
+        "a bright line tops the bar"
     );
-    let usual = height(GRAPH_BARS - 1);
-    assert!(
-        usual > 0 && usual < (GRAPH_H - 1) / 2,
-        "33 ms under an 80 ms ceiling: {usual}"
+    assert_eq!(
+        newest[GRAPH_H as usize - 1],
+        GRAPH_FILL.0,
+        "a dim fill under it"
     );
-    assert_eq!(height(GRAPH_BARS - 10), 0, "no bar before the oldest frame");
+    assert_eq!(height(right - 10), 0, "no bar before the oldest frame");
 }
 
 #[test]
-fn a_graph_of_fast_frames_keeps_its_floor() {
-    assert_eq!(bar_height(20.0, GRAPH_FLOOR_MS), 12);
-    assert_eq!(bar_height(0.0, GRAPH_FLOOR_MS), 1, "any frame shows");
-    assert_eq!(bar_height(500.0, GRAPH_FLOOR_MS), GRAPH_H - 1);
+fn bars_have_a_floor_and_a_ceiling() {
+    assert_eq!(bar_height(20.0, GRAPH_FLOOR_MS, 50), 25);
+    assert_eq!(bar_height(0.0, GRAPH_FLOOR_MS, 50), 1, "any frame shows");
+    assert_eq!(bar_height(500.0, GRAPH_FLOOR_MS, 50), 50);
 }
 
 #[test]
 fn drawing_again_clears_the_last_picture() {
-    let mut canvas = Canvas::new();
-    canvas.draw(&reading(), &[200.0; GRAPH_BARS]);
-    canvas.draw(&reading(), &[]);
-    let bottom = GRAPH_TOP + GRAPH_H - 1;
-    assert_eq!(canvas.at(GRAPH_BARS, bottom - 1), Colour::Back as u8);
+    let mut panel = Panel::new(4).unwrap();
+    panel.draw(&reading(), &[200.0; GRAPH_BARS]);
+    panel.draw(&reading(), &[]);
+    let top = PAD + TOP_ROWS * ROW + GAP;
+    let graph = area(&panel, (PAD, top, WIDTH - 2 * PAD, GRAPH_H));
+    assert!(graph.iter().all(|&p| p == GRAPH_FLOOR.0));
+}
+
+#[test]
+fn colours_become_gdi_s_order() {
+    assert_eq!(Rgb(0x0012_3456).colorref(), 0x0056_3412);
 }

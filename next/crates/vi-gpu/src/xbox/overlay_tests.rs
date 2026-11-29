@@ -1,6 +1,6 @@
-//! The performance panel: its colours in each swap chain format, where
-//! it goes, its scaling, and the copy into a back buffer on the real GPU
-//! (WARP when there is none).
+//! The performance panel: its texels in each swap chain format, where it
+//! goes, its scale, and the copy into a back buffer on the real GPU (WARP
+//! when there is none).
 
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,6 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::*;
-use crate::xbox::overlay_panel::Colour;
 use crate::xbox::textures::{record as barrier, resource_transition};
 use crate::{AdapterChoice, CommandPool, HostDevice, Queue};
 
@@ -19,34 +18,32 @@ use crate::{AdapterChoice, CommandPool, HostDevice, Queue};
 fn a_line_keeps_what_fits_and_drops_the_rest() {
     use core::fmt::Write as _;
     let mut l = Line::new();
-    l.write_str("0123456789012345678901234567890123456789")
-        .unwrap();
+    l.write_str(&"0123456789".repeat(6)).unwrap();
     assert_eq!(l.as_bytes().len(), MAX_CHARS);
 }
 
+/// One panel pixel converted to `texels`.
+fn one(pixel: u32, texels: Texels) -> Vec<u8> {
+    let place = Placement::new((1, 1), (1920, 1080), texels).unwrap();
+    let mut out = vec![0_u8; usize::try_from(place.pitch).unwrap()];
+    convert(&[pixel], 1, (place, texels), &half_table(), &mut out);
+    out.truncate(usize::try_from(texels.bytes()).unwrap());
+    out
+}
+
 #[test]
-fn each_format_holds_white_and_the_background_opaque() {
-    let white = Colour::White as usize;
-    let back = Colour::Back as usize;
-    let Some(Palette::Four(rgba)) = Palette::of(DXGI_FORMAT_R8G8B8A8_UNORM) else {
-        panic!("RGBA8 has a palette")
-    };
-    assert_eq!(rgba[white], 0xfff2_f2f2);
-    assert_eq!(rgba[back] >> 24, 0xff);
-    let Some(Palette::Four(bgra)) = Palette::of(DXGI_FORMAT_B8G8R8A8_UNORM) else {
-        panic!("BGRA8 has a palette")
-    };
-    let gpu = Colour::Gpu as usize;
-    assert_eq!(bgra[gpu] & 0xff, u32::from(RGB[gpu][2]), "blue first");
-    let Some(Palette::Four(ten)) = Palette::of(DXGI_FORMAT_R10G10B10A2_UNORM) else {
-        panic!("10-bit has a palette")
-    };
-    assert_eq!(ten[white] >> 30, 3);
-    let Some(Palette::Eight(half_words)) = Palette::of(DXGI_FORMAT_R16G16B16A16_FLOAT) else {
-        panic!("16-bit float has a palette")
-    };
-    assert_eq!(half_words[white] >> 48, 0x3c00, "alpha 1.0");
-    assert!(Palette::of(DXGI_FORMAT_UNKNOWN).is_none());
+fn each_format_holds_the_panel_s_colours_opaque() {
+    let orange = 0x00f5_9a42;
+    assert_eq!(one(orange, Texels::Rgba8), [0xf5, 0x9a, 0x42, 0xff]);
+    assert_eq!(one(orange, Texels::Bgra8), [0x42, 0x9a, 0xf5, 0xff]);
+    let ten = u32::from_le_bytes(one(0x00ff_ffff, Texels::Rgb10).try_into().unwrap());
+    assert_eq!(ten, u32::MAX, "white is every bit, alpha included");
+    let half_words = u64::from_le_bytes(one(0x00ff_ffff, Texels::Half).try_into().unwrap());
+    assert_eq!(
+        half_words, 0x3c00_3c00_3c00_3c00,
+        "white is 1.0 in every channel"
+    );
+    assert!(Texels::of(DXGI_FORMAT_UNKNOWN).is_none());
 }
 
 #[test]
@@ -59,51 +56,24 @@ fn half_floats_of_the_unit_range() {
 
 #[test]
 fn the_panel_scales_with_the_frame_and_is_cut_to_fit() {
-    let palette = Palette::of(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
-    let big = Placement::new((3840, 2160), palette).unwrap();
-    assert_eq!((big.scale, big.at), (4, 16));
-    assert_eq!((big.width, big.height), (WIDTH_U32 * 4, HEIGHT_U32 * 4));
+    assert_eq!(quarters(1080), 4);
+    assert_eq!(quarters(2160), 8);
+    assert_eq!(quarters(32), crate::xbox::overlay_panel::MIN_QUARTERS);
+    let panel = panel_size(8);
+    let big = Placement::new(panel, (3840, 2160), Texels::Rgba8).unwrap();
+    assert_eq!((big.width, big.height, big.at), (panel.0, panel.1, 24));
     assert_eq!(big.pitch % 256, 0);
-    let hd = Placement::new((1920, 1080), palette).unwrap();
-    assert_eq!(hd.scale, 2);
-    let small = Placement::new((64, 32), palette).unwrap();
-    assert_eq!((small.width, small.height), (60, 28));
-    assert!(Placement::new((2, 2), palette).is_none());
+    let small = Placement::new(panel, (64, 32), Texels::Rgba8).unwrap();
+    assert_eq!((small.width, small.height), (55, 23));
+    assert!(Placement::new(panel, (2, 2), Texels::Rgba8).is_none());
 }
 
 #[test]
 fn every_placement_fits_a_slot() {
-    for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
-        let palette = Palette::of(format).unwrap();
-        let p = Placement::new((7680, 4320), palette).unwrap();
+    for texels in [Texels::Rgba8, Texels::Half] {
+        let p = Placement::new(panel_size(MAX_QUARTERS), (7680, 4320), texels).unwrap();
         assert!(u64::from(p.pitch) * u64::from(p.height) <= SLOT_BYTES);
     }
-}
-
-#[test]
-fn rasterizing_scales_each_font_pixel_to_a_square() {
-    let palette = Palette::of(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
-    let Palette::Four(words) = palette else {
-        unreachable!()
-    };
-    let place = Placement::new((1920, 1080), palette).unwrap();
-    let mut canvas = Canvas::new();
-    canvas.text(0, 1, b"1", Colour::White);
-    let mut out = vec![0_u8; usize::try_from(SLOT_BYTES).unwrap()];
-    rasterize(&canvas, place, palette, &mut out);
-    let texel = |x: u32, y: u32| {
-        let at = usize::try_from(y * place.pitch + x * 4).unwrap();
-        u32::from_le_bytes(out[at..at + 4].try_into().unwrap())
-    };
-    let white = words[Colour::White as usize];
-    let back = words[Colour::Back as usize];
-    // Font pixel (3, 1) is the top of the stem; at scale 2 it covers
-    // texels 6..8 by 2..4.
-    for (x, y) in [(6, 2), (7, 2), (6, 3), (7, 3)] {
-        assert_eq!(texel(x, y), white, "({x}, {y})");
-    }
-    assert_eq!(texel(5, 2), back);
-    assert_eq!(texel(0, 0), back);
 }
 
 fn device() -> Option<HostDevice> {
@@ -260,10 +230,16 @@ fn the_panel_lands_in_the_back_buffer_corner_as_rasterized() {
     overlay.submitted(ticket.value());
     queue.wait(ticket, Duration::from_secs(10)).unwrap();
 
-    let palette = Palette::of(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
-    let place = Placement::new(size, palette).unwrap();
+    let panel = overlay.panel.as_ref().unwrap();
+    let place = Placement::new(panel.size(), size, Texels::Rgba8).unwrap();
     let mut expected = vec![0_u8; usize::try_from(SLOT_BYTES).unwrap()];
-    rasterize(&overlay.canvas, place, palette, &mut expected);
+    convert(
+        panel.pixels(),
+        panel.size().0,
+        (place, Texels::Rgba8),
+        &overlay.halves,
+        &mut expected,
+    );
     let bytes = usize::try_from(u64::from(pitch) * u64::from(size.1)).unwrap();
     let mut mapped: *mut core::ffi::c_void = core::ptr::null_mut();
     // SAFETY: maps a live readback buffer whose copy has completed.
@@ -288,8 +264,9 @@ fn slots_are_reused_written_only_when_free_and_shared_when_unchanged() {
     };
     let device = host.device();
     let mut overlay = Overlay::new(device).unwrap();
-    let palette = Palette::of(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
-    let place = Placement::new((640, 360), palette).unwrap();
+    overlay.panel = Some(Panel::new(4).unwrap());
+    let palette = Texels::Rgba8;
+    let place = Placement::new(panel_size(4), (1920, 1080), palette).unwrap();
     let first = overlay.slot_for((1, place, palette), 0);
     assert_eq!(first, Some(0));
     overlay.pending = first;
