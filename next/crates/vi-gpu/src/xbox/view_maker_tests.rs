@@ -1,7 +1,9 @@
 //! Buffer views made from console descriptors on the real GPU (WARP when
 //! there is none; skipped when neither makes a device): a raw view whose
 //! first byte is not on a 16-byte boundary of its home, which D3D12
-//! removes the device for, gets a null view, and the device stays.
+//! removes the device for, starts at the boundary below where it is
+//! written (its program adds the rest), gets a null view where it is
+//! read, and the device stays.
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
@@ -51,7 +53,7 @@ fn cpu_heap(
 }
 
 #[test]
-fn a_raw_view_off_a_16_byte_boundary_is_null_and_the_device_stays() {
+fn a_written_raw_view_off_a_16_byte_boundary_starts_below_it_and_the_device_stays() {
     let _serial = serial();
     let Some(device) = device() else {
         return;
@@ -63,7 +65,7 @@ fn a_raw_view_off_a_16_byte_boundary_is_null_and_the_device_stays() {
     let buffer = committed_buffer(device, 4096);
     let address = method::<Address>(buffer, 0x58)(buffer);
     let host = gpu.device();
-    let (heap, start) = cpu_heap(host, 3);
+    let (heap, start) = cpu_heap(host, 4);
     // SAFETY: a plain query of a live device.
     let step = u64::from(unsafe {
         host.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
@@ -71,20 +73,28 @@ fn a_raw_view_off_a_16_byte_boundary_is_null_and_the_device_stays() {
     let slot = |n: u64| D3D12_CPU_DESCRIPTOR_HANDLE {
         ptr: start.ptr + usize::try_from(n * step).unwrap(),
     };
-    let mut made = [(None, None); 2];
+    let mut made = [(None, None, None); 2];
     for (access, made) in [Access::Write, Access::Read].into_iter().zip(&mut made) {
         let mut maker = TitleViews::new(gpu, access);
         let aligned = maker.make_view(host, &raw_view(address + 16, 16), slot(0));
         let off = maker.make_view(host, &raw_view(address + 8, 16), slot(1));
-        *made = (aligned.unwrap(), off.unwrap());
+        // 12 bytes past one, up to the buffer's last byte.
+        let last = maker.make_view(host, &raw_view(address + 4096 - 20, 20), slot(2));
+        *made = (aligned.unwrap(), off.unwrap(), last.unwrap());
     }
     // SAFETY: a plain query of a live device.
     let removed = unsafe { host.GetDeviceRemovedReason() };
     assert!(removed.is_ok(), "the device stays: {removed:?}");
-    for ((aligned, off), access) in made.into_iter().zip(["written", "read"]) {
-        assert!(aligned.is_some(), "{access}: on a boundary");
-        assert_eq!(off, None, "{access}: 8 bytes past one");
-    }
+    let [(aligned, off, last), (read_aligned, read_off, read_last)] = made;
+    assert!(aligned.is_some(), "written: on a boundary");
+    assert!(
+        off.is_some(),
+        "written: 8 bytes past one, from the one below"
+    );
+    assert!(last.is_some(), "written: 12 bytes past one, to the end");
+    assert!(read_aligned.is_some(), "read: on a boundary");
+    assert_eq!(read_off, None, "read: 8 bytes past one");
+    assert_eq!(read_last, None, "read: 12 bytes past one");
     assert_eq!(
         errors(),
         errors_before,

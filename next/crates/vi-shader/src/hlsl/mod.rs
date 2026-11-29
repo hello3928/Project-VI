@@ -51,7 +51,11 @@ mod census_tests;
 mod gpu_host;
 #[cfg(all(test, feature = "dxc"))]
 mod gpu_tests;
+#[cfg(all(test, feature = "dxc"))]
+mod raw_view_tests;
 
+#[cfg(test)]
+mod table_tests;
 #[cfg(test)]
 mod tests;
 

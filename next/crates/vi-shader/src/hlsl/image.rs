@@ -155,7 +155,7 @@ fn sampler_slot(cx: &mut Cx<'_>, at: OpRef) -> Result<String, Refusal> {
         }
         Desc::Constant(words) => fixed_sampler_slot(cx, words),
         Desc::Words(words) => {
-            if let Some(&(first, table)) = cx.sampler_phis.samplers.get(&at) {
+            if let Some(&(first, table)) = cx.table_phis.descriptors.get(&(at, Role::Sampler)) {
                 let address = cx.val(first)?;
                 let (i, fixed) = view_index(cx, &address, table, None, true)?;
                 cx.iface.add_sampler(table, fixed);
@@ -185,32 +185,44 @@ fn fixed_sampler_slot(cx: &mut Cx<'_>, words: [u32; 4]) -> Result<String, Refusa
     Ok(format!("vi_fixed_samplers[{k}]"))
 }
 
-/// Samplers a path takes from one of several table entries.
+/// Descriptors a path takes from one of several table entries.
 #[derive(Debug, Default)]
-pub(super) struct SamplerPhis {
+pub(super) struct TablePhis {
     /// Phis of their dwords, assigned on each edge (by predecessor) the
     /// heap address of the dword the edge brings, not its value.
     pub addresses: HashMap<ValueId, Vec<String>>,
-    /// The samplers: the phi of the first dword, and the table.
-    pub samplers: HashMap<OpRef, (ValueId, u8)>,
+    /// The descriptors, by access and role: the phi of the first dword,
+    /// and the table.
+    pub descriptors: HashMap<(OpRef, Role), (ValueId, u8)>,
 }
 
-/// A sampler table, and per phi of its dwords the address each edge
+/// A table, and per phi of a descriptor's dwords the address each edge
 /// brings.
 type PhiAddresses = (u8, Vec<Vec<String>>);
 
-/// Samplers the code takes from one of several table entries by path:
-/// each dword merged by a phi of one block, whose argument on each edge is
-/// the same dword of a sampler loaded from one table (consecutive dwords
-/// of one load, from a multiple of 4). The phis then carry the heap
-/// address of the dword each edge brings, and the sampler is the table's
-/// at the first's ([`SamplerPhis`]), as a
-/// sampler loaded on one path is. The phis are scalars, the same in the
-/// lanes that read them (the structuring stage sees to that).
-pub(super) fn find_sampler_phis(cx: &mut Cx<'_>) -> Result<(), Refusal> {
+/// The dwords of a table entry of `role`: 4 for samplers, 8 for views.
+fn entry_dwords(role: Role) -> u32 {
+    if role == Role::Sampler { 4 } else { 8 }
+}
+
+/// Samplers and image descriptors the code takes from one of several
+/// table entries by path: each dword merged by a phi of one block, whose
+/// argument on each edge is the same dword of a descriptor loaded from
+/// one table (consecutive dwords of one load, from the start of an
+/// entry: a multiple of 4 dwords for samplers, 8 for views). The phis
+/// then carry the heap address of the dword each edge brings, and the
+/// descriptor is the table's at the first's ([`TablePhis`]), as one
+/// loaded on one path is. The phis are scalars, the same in the lanes
+/// that read them (the structuring stage sees to that).
+pub(super) fn find_table_phis(cx: &mut Cx<'_>) -> Result<(), Refusal> {
     let res = cx.p.resources;
     for u in res.uses() {
-        if u.role != Role::Sampler || u.source != crate::resource::Source::Mixed {
+        let sizes: &[usize] = match u.role {
+            Role::Sampler => &[4],
+            Role::Image => &[4, 8],
+            _ => continue,
+        };
+        if u.source != crate::resource::Source::Mixed {
             continue;
         }
         let phis: Option<Vec<ValueId>> = u
@@ -221,23 +233,29 @@ pub(super) fn find_sampler_phis(cx: &mut Cx<'_>) -> Result<(), Refusal> {
                 _ => None,
             })
             .collect();
-        let Some(phis) = phis.filter(|p| p.len() == 4) else {
+        let Some(phis) = phis.filter(|p| sizes.contains(&p.len())) else {
             continue;
         };
-        if let Some((table, addresses)) = sampler_phi_addresses(cx, &phis)? {
+        if let Some((table, addresses)) = phi_addresses(cx, &phis, entry_dwords(u.role))? {
             for (p, a) in phis.iter().zip(addresses) {
-                cx.sampler_phis.addresses.insert(*p, a);
+                cx.table_phis.addresses.insert(*p, a);
             }
-            cx.sampler_phis.samplers.insert(u.at, (phis[0], table));
+            cx.table_phis
+                .descriptors
+                .insert((u.at, u.role), (phis[0], table));
         }
     }
     Ok(())
 }
 
-/// For [`find_sampler_phis`]: the table, and per phi the address of the
+/// For [`find_table_phis`]: the table, and per phi the address of the
 /// dword each edge brings; `None` where the phis do not merge table
-/// samplers so.
-fn sampler_phi_addresses(cx: &Cx<'_>, phis: &[ValueId]) -> Result<Option<PhiAddresses>, Refusal> {
+/// entries of `entry` dwords so.
+fn phi_addresses(
+    cx: &Cx<'_>,
+    phis: &[ValueId],
+    entry: u32,
+) -> Result<Option<PhiAddresses>, Refusal> {
     let ir = cx.p.ir;
     let mut args: Vec<Vec<ValueId>> = Vec::new();
     let mut block = None;
@@ -262,7 +280,7 @@ fn sampler_phi_addresses(cx: &Cx<'_>, phis: &[ValueId]) -> Result<Option<PhiAddr
         let Some((t, base, first)) = loaded_dword(cx, args[0][e])? else {
             return Ok(None);
         };
-        if first % 4 != 0 || table.is_some_and(|x| x != t) {
+        if first % entry != 0 || table.is_some_and(|x| x != t) {
             return Ok(None);
         }
         table = Some(t);
@@ -377,14 +395,34 @@ fn texture_slot(
             offset,
         } => {
             let (i, fixed) = view_index(cx, &address, table, offset, false)?;
-            cx.iface.add_view(table, fixed, kind, writes);
-            Ok(if writes {
-                format!("vi_written_slot({i})")
-            } else {
-                format!("vi_view_slot({i})")
-            })
+            Ok(view_slot(cx, &i, (table, fixed), kind, writes))
         }
-        _ => Err(Refusal::Descriptor("an image descriptor built in code")),
+        Desc::Words(_) => {
+            let Some(&(first, table)) = cx.table_phis.descriptors.get(&(at, Role::Image)) else {
+                return Err(Refusal::Descriptor("an image descriptor built in code"));
+            };
+            let address = cx.val(first)?;
+            let (i, fixed) = view_index(cx, &address, table, None, false)?;
+            Ok(view_slot(cx, &i, (table, fixed), kind, writes))
+        }
+        Desc::Constant(_) => Err(Refusal::Descriptor("an image descriptor built in code")),
+    }
+}
+
+/// The host slot of view `i` of the table at user-data dword `table`
+/// (with the index where the code fixes it), declared as `kind`.
+fn view_slot(
+    cx: &mut Cx<'_>,
+    i: &str,
+    (table, fixed): (u8, Option<u32>),
+    kind: ViewKind,
+    writes: bool,
+) -> String {
+    cx.iface.add_view(table, fixed, kind, writes);
+    if writes {
+        format!("vi_written_slot({i})")
+    } else {
+        format!("vi_view_slot({i})")
     }
 }
 
