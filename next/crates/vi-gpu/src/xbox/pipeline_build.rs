@@ -367,29 +367,6 @@ fn translate(build: &Build) -> core::result::Result<(), NotMade> {
     Ok(())
 }
 
-/// The variable that turns mesh pipelines on (`1`).
-pub const ENV_MESH_PIPELINES: &str = "PVI_MESH_PIPELINES";
-
-/// Why a mesh pipeline is not made while they are off.
-pub(crate) const MESH_OFF: &str = "mesh pipelines are off (PVI_MESH_PIPELINES=1 turns them on)";
-
-/// Whether mesh pipelines are made in this process, read once. They are
-/// off unless [`ENV_MESH_PIPELINES`] is `1`: drawing them removes the
-/// device (`DXGI_ERROR_INVALID_CALL`) in the title's opening scene, for a
-/// reason not found yet, and a scene that runs without them is worth more
-/// than one that ends. The crate's own tests make them, as their premise.
-fn mesh_pipelines_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(test)
-        || *ON.get_or_init(|| {
-            let on = std::env::var_os(ENV_MESH_PIPELINES).is_some_and(|v| v == "1");
-            if on {
-                tracing::info!("{ENV_MESH_PIPELINES}: mesh pipelines are made");
-            }
-            on
-        })
-}
-
 /// The host pipeline of `build`, on `host`.
 fn make(
     host: &Host,
@@ -398,7 +375,6 @@ fn make(
     rectangles: &mut RectangleShaders,
 ) -> core::result::Result<ID3D12PipelineState, NotMade> {
     let mesh_device = match build.set {
-        StageSet::Mesh if !mesh_pipelines_on() => return Err(NotMade::Unbindable(MESH_OFF)),
         StageSet::Mesh => Some(
             host.mesh
                 .as_ref()
