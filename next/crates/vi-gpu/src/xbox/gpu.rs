@@ -57,6 +57,7 @@ use crate::xbox::present_trace::PresentTrace;
 use crate::xbox::resources::{Home, MAX_RESOURCES, ResourceKey, Resources};
 use crate::xbox::targets::TargetHeaps;
 use crate::xbox::textures::{TextureCounts, TextureTally};
+use crate::xbox::vertex_tables::VertexTables;
 use paged_homes::PagedHomes;
 
 /// Host view slots: well above what a frame references, and a sixteenth
@@ -120,6 +121,9 @@ pub struct GpuDiagnostics {
     pub textures: TextureTally,
     /// User-data ring blocks held by recordings, and the ring's blocks.
     pub ring_blocks: (usize, usize),
+    /// Vertex buffer table blocks held by recordings, and the pool's
+    /// blocks (0 before the pool is made).
+    pub vertex_table_blocks: (usize, usize),
 }
 
 /// What the frame line counts: draws, dispatches and mesh dispatches
@@ -277,7 +281,7 @@ pub(crate) struct Gpu {
     watchers: Watchers,
     /// Programs of ours, each compiled at its first use.
     own: OwnPrograms,
-    /// Textures uploaded by it so far.
+    /// Textures uploaded by the detiling pass so far.
     detiles: AtomicU64,
     /// Copies in: the lock they hold, what they cost, and the paged homes
     /// they look at.
@@ -319,7 +323,8 @@ impl Watchers {
 }
 
 /// Programs of ours the device records on title lists, each compiled at
-/// its first use; `None` when it could not be (logged).
+/// its first use, and the memory of the vertex buffer tables it writes
+/// for them; `None` when one could not be made (logged).
 #[derive(Debug, Default)]
 struct OwnPrograms {
     /// The GPU detiling pass (without it textures are detiled on the
@@ -328,6 +333,10 @@ struct OwnPrograms {
     /// The check of indirect mesh dispatches' group counts (without it
     /// they are skipped).
     mesh_counts: OnceLock<Option<MeshCounts>>,
+    /// The memory vertex buffer tables are written in, made with the
+    /// first raw vertex program (without it vertex table draws are
+    /// skipped).
+    vertex_tables: OnceLock<Option<VertexTables>>,
 }
 
 /// What the binding of draws counts, each logged at most once a second.
@@ -491,6 +500,20 @@ impl Gpu {
     /// The page table.
     pub(crate) fn page_table(&self) -> &PageTable {
         self.pages.table()
+    }
+
+    /// Makes the pool of vertex buffer tables if it is not made: called
+    /// where no lock is held, as opening its memory as a heap calls
+    /// D3D12.
+    pub(crate) fn make_vertex_tables(&self) {
+        self.own
+            .vertex_tables
+            .get_or_init(|| VertexTables::new(self));
+    }
+
+    /// The pool of vertex buffer tables, if it is made.
+    pub(crate) fn vertex_tables(&self) -> Option<&VertexTables> {
+        self.own.vertex_tables.get().and_then(Option::as_ref)
     }
 
     /// The registered page pools, locked; nothing else is done under it.
@@ -1084,6 +1107,9 @@ impl Gpu {
             paged_homes: self.copies.paged.count(),
             textures: self.texture_counts.tally(),
             ring_blocks: self.ring.counts(self.pool()),
+            vertex_table_blocks: self
+                .vertex_tables()
+                .map_or((0, 0), |t| t.counts(self.pool())),
             lists: self.pool().counts(),
             resources,
             kept_for_gpu: kept,

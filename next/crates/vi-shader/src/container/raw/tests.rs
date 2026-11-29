@@ -204,6 +204,115 @@ fn a_compute_program_from_its_blobs_translates_and_validates() {
     dxc_compile(&t);
 }
 
+/// Compute code that builds a buffer descriptor around the root
+/// descriptor in user data 4 and 5 (16-byte records, 4 of them), loads
+/// the record at the thread's index with `buffer_load_dwordx4 ... idxen`
+/// and stores it back with `buffer_store_dwordx4 ... idxen`.
+fn record_copy_code() -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 8, 4))
+        .w(asm::sop2(op::S_OR_B32, 9, 5, asm::LITERAL))
+        .w(16 << 16)
+        .w(asm::sop1(op::S_MOV_B32, 10, asm::LITERAL))
+        .w(4)
+        .w(asm::sop1(op::S_MOV_B32, 11, int(0)))
+        .i(&[
+            0x38 << 26 | 0x0e << 18 | 1 << 13,
+            0x80 << 24 | 2 << 16 | 4 << 8,
+        ])
+        .i(&[
+            0x38 << 26 | 0x1e << 18 | 1 << 13,
+            0x80 << 24 | 2 << 16 | 4 << 8,
+        ])
+        .end();
+    a.words()
+}
+
+/// [`table_store_code`] with the descriptor loaded from the table made a
+/// raw one in registers before the store, as the title's programs make a
+/// structured buffer's: its stride (`s_bfe_u32`) times its records, the
+/// stride cleared, raw bounds in dword 3.
+fn patched_table_store_code() -> Vec<u32> {
+    const S_MUL_I32: u32 = 0x26;
+    const S_BFE_U32: u32 = 0x27;
+    const S_AND_B32: u32 = 0x0e;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 5, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 8, 4, 0))
+        .w(asm::sop2(S_BFE_U32, 12, 9, asm::LITERAL))
+        .w(0x000e_0010)
+        .w(asm::sop2(S_MUL_I32, 10, 10, 12))
+        .w(asm::sop2(S_AND_B32, 9, 9, asm::LITERAL))
+        .w(0xc000_ffff)
+        .w(asm::sop2(op::S_OR_B32, 11, 11, asm::LITERAL))
+        .w(0x3000_0000)
+        .w(asm::vop1(op::V_MOV_B32, 1, int(7)))
+        .i(&asm::mubuf(BUFFER_STORE_DWORD, 1, 0, 8, int(0)))
+        .end();
+    a.words()
+}
+
+#[test]
+fn a_table_descriptor_the_code_computes_with_is_read_from_the_heap() {
+    let root = root_signature(&[Param::Table], 0);
+    let code = bytes(&patched_table_store_code());
+    let blob = resource_blob(COMPUTE_BLOB, &[used(3, 3, 0, 4, 0)]);
+    let parts = Parts {
+        code: &code,
+        resources: &blob,
+        root: &root,
+    };
+    let program = compute(&compute_state(), parts).unwrap();
+    let t = translated(RawProgram {
+        program,
+        targets: [0; 8],
+    });
+    let heap = |high| crate::hlsl::HostConstant::HeapAddress {
+        samplers: false,
+        high,
+    };
+    let constants: Vec<_> = t.interface.host_constants.iter().map(|c| c.1).collect();
+    assert!(
+        constants.contains(&heap(false)) && constants.contains(&heap(true)),
+        "its dwords come from the view heap through the page table: {constants:?}"
+    );
+    assert!(
+        t.interface.page_writes,
+        "the store goes through the page table"
+    );
+    dxc_compile(&t);
+}
+
+#[test]
+fn an_indexed_access_of_a_descriptor_in_registers_bounds_the_whole_record_by_its_index() {
+    let root = root_signature(&[Param::Cbv], 0);
+    let code = bytes(&record_copy_code());
+    let blob = resource_blob(COMPUTE_BLOB, &[]);
+    let parts = Parts {
+        code: &code,
+        resources: &blob,
+        root: &root,
+    };
+    let state = bytes(&[0, 0, 0, 64 | 1 << 16, 1 | 1 << 20, 1, 6 << 1]);
+    let program = compute(&state, parts).unwrap();
+    let t = translated(RawProgram {
+        program,
+        targets: [0; 8],
+    });
+    assert!(t.interface.page_table && t.interface.page_writes);
+    // The hardware checks an index against the records once a record:
+    // no dword past the first is bounded by the index plus its offset.
+    for k in [4, 8, 12] {
+        assert!(
+            !t.source.contains(&format!(" + {k}u) < ")),
+            "dword {}: {}",
+            k / 4,
+            t.source
+        );
+    }
+    dxc_compile(&t);
+}
+
 /// A graphics state blob of the vertex layout: 32 VGPRs a stage, 12 user
 /// SGPRs, one interpolated input reading parameter 1, `PERSP_CENTER`.
 fn vertex_state() -> Vec<u8> {
@@ -522,5 +631,175 @@ fn a_pixel_input_of_no_known_kind_is_left_out_unless_the_program_reads_it() {
         pixel(&swapped, parts(&code)).map(|_| ()),
         Err(RawError::Unread(UNREAD_PIXEL_INPUT)),
         "attribute 0 is"
+    );
+}
+
+/// `v_cvt_f32_u32_sdwa v<dst>, v<src> src0_sel:<sel>` (4 the low word, 5
+/// the high).
+fn cvt_word(dst: u32, src: u32, sel: u32) -> [u32; 2] {
+    [asm::vop1(0x06, dst, 0xF9), src | 6 << 8 | sel << 16]
+}
+
+/// Pixel code that turns `POS_FIXED_PT` (in v2, after `PERSP_CENTER`) into
+/// the pixel's centre as the title's programs do, and exports it.
+fn pixel_position_code() -> Vec<u32> {
+    let mut a = Asm::new();
+    a.i(&cvt_word(4, 2, 4))
+        .i(&cvt_word(5, 2, 5))
+        // v_add_f32 v4, 0.5, v4; v_add_f32 v5, 0.5, v5.
+        .w(asm::vop2(op::V_ADD_F32, 4, 240, 4))
+        .w(asm::vop2(op::V_ADD_F32, 5, 240, 5))
+        .w(asm::vop1(op::V_MOV_B32, 6, v(4)))
+        .w(asm::vop1(op::V_MOV_B32, 7, v(5)))
+        .i(&asm::exp_mrt0(4))
+        .end();
+    a.words()
+}
+
+/// The pixel program of `pixel_position_code` with `SPI_PS_INPUT_ENA`
+/// `ena`, and its render targets' types.
+fn pixel_position_program(ena: u32) -> RawProgram {
+    let root = root_signature(&[], 0);
+    let blob = resource_blob(GRAPHICS_BLOB, &[]);
+    let mut state = vertex_state();
+    state[0x058..0x05c].copy_from_slice(&ena.to_le_bytes());
+    let registers = Registers::parse(&state).unwrap();
+    let code = bytes(&pixel_position_code());
+    let parts = Parts {
+        code: &code,
+        resources: &blob,
+        root: &root,
+    };
+    let layout = Layout::parse(&layout_blob(2, &[])).unwrap();
+    RawProgram {
+        program: pixel(&registers, parts).unwrap(),
+        targets: layout.targets.map(record::component_type),
+    }
+}
+
+#[test]
+fn a_pixel_program_reads_its_integer_position_from_sv_position() {
+    // `PERSP_CENTER` and `POS_FIXED_PT`.
+    let t = translated(pixel_position_program(2 | 1 << 15));
+    assert!(
+        t.source
+            .contains("((uint(vi_pos.x) & 0xFFFFu) | (uint(vi_pos.y) << 16))"),
+        "x in the low half, y in the high: {}",
+        t.source
+    );
+    dxc_compile(&t);
+    // Without the bit, nothing sets v2 on entry.
+    let raw = pixel_position_program(2);
+    let outputs = raw.outputs();
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    assert_eq!(
+        translate(&raw.program, sigs, &Options::default()).map(|_| ()),
+        Err(crate::hlsl::Refusal::Entry(crate::ir::Reg::vgpr(2)))
+    );
+}
+
+/// Vertex code that fetches its position as the title's raw vertex
+/// programs do: the descriptor of table entry `slot` loaded from the
+/// vertex buffer table (user data 0 and 1, copied first), read at the
+/// vertex index plus the base vertex (user data 2) with `fetch`; then
+/// `exp pos0` of it and `exp param1` of a constant.
+fn fetching_vertex_code(slot: u32, fetch: [u32; 2]) -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B64, 12, 0))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 12, 12, 16 * slot))
+        // v_add_nc_u32 v0, s2, v0.
+        .w(asm::vop2(0x25, 0, 2, 0))
+        .i(&fetch);
+    for r in 8..12 {
+        a.w(asm::vop1(op::V_MOV_B32, r, int(1)));
+    }
+    a.i(&[
+        0x3E << 26 | 1 << 11 | 12 << 4 | 0xF,
+        4 | 5 << 8 | 6 << 16 | 7 << 24,
+    ])
+    .i(&[0x3E << 26 | 33 << 4 | 0xF, 8 | 9 << 8 | 10 << 16 | 11 << 24])
+    .end();
+    a.words()
+}
+
+/// `buffer_load_dwordx4 v[4:7], v0, s[12:15], 0 idxen`.
+const FETCH_DWORDX4: [u32; 2] = [
+    0x38 << 26 | 0x0e << 18 | 1 << 13,
+    0x80 << 24 | 3 << 16 | 4 << 8,
+];
+
+/// `buffer_load_format_xyzw v[4:7], v0, s[12:15], 0 idxen`: the format
+/// from the descriptor.
+const FETCH_FORMAT: [u32; 2] = [
+    0x38 << 26 | 0x03 << 18 | 1 << 13,
+    0x80 << 24 | 3 << 16 | 4 << 8,
+];
+
+/// The raw vertex program of `code`, with no root parameters.
+fn raw_vertex(code: &[u32]) -> RawProgram {
+    let root = root_signature(&[], 0);
+    let blob = resource_blob(GRAPHICS_BLOB, &[]);
+    let state = vertex_state();
+    let registers = Registers::parse(&state).unwrap();
+    let code = bytes(code);
+    let parts = Parts {
+        code: &code,
+        resources: &blob,
+        root: &root,
+    };
+    RawProgram {
+        program: vertex(&registers, parts).unwrap(),
+        targets: [0; 8],
+    }
+}
+
+#[test]
+fn a_vertex_program_reads_its_vertex_buffer_table_and_base_vertex_from_the_console() {
+    let t = translated(raw_vertex(&fetching_vertex_code(1, FETCH_DWORDX4)));
+    let sources: Vec<_> = t
+        .interface
+        .user_data
+        .iter()
+        .map(|u| (u.dword, u.source))
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            (0, UserSource::VertexTable { high: false }),
+            (1, UserSource::VertexTable { high: true }),
+            (2, UserSource::BaseVertex),
+        ]
+    );
+
+    assert!(
+        t.interface.page_table,
+        "the table and the buffer through it"
+    );
+    assert!(
+        t.source.contains("= vi_vid;") && !t.source.contains("vi_vid +"),
+        "the program adds the base vertex itself: {}",
+        t.source
+    );
+    assert!(
+        t.source.contains("0x00000010u"),
+        "entry 1, 16 bytes on: {}",
+        t.source
+    );
+    dxc_compile(&t);
+    let format = raw_vertex(&fetching_vertex_code(0, FETCH_FORMAT));
+    let outputs = format.outputs();
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    assert_eq!(
+        translate(&format.program, sigs, &Options::default()).map(|_| ()),
+        Err(crate::hlsl::Refusal::Descriptor(
+            "a vertex fetch that takes its format from the vertex buffer table"
+        )),
+        "the host's table has no format"
     );
 }
