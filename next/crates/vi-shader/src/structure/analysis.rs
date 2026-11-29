@@ -201,6 +201,7 @@ fn wave_masks(
             JoinCopy {
                 block,
                 value: key.0,
+                leaves: None,
             },
         ));
         if key.1 != key.0 {
@@ -209,6 +210,7 @@ fn wave_masks(
                 JoinCopy {
                     block,
                     value: key.1,
+                    leaves: None,
                 },
             ));
         }
@@ -711,9 +713,10 @@ impl<'a> Analysis<'a> {
         let loops = loops::find(self.cfg, self.ir)?;
         let loops = self.mark_divergent_loops(loops)?;
         stale.clone_from(&self.stale_masks);
-        let (mut loop_exits, join_copies) = self.check_stale(&derived, &loops, wave)?;
-        loop_exits.sort_unstable_by_key(|e| (e.header, e.value));
         let waterfalls = loops::waterfalls(self.program, self.ir, &loops);
+        let (mut loop_exits, join_copies) =
+            self.check_stale(&derived, (&loops, &waterfalls), wave)?;
+        loop_exits.sort_unstable_by_key(|e| (e.header, e.value));
         let lane_ops = lanes::find(self.program, self.ir, &derived)?;
         let blocks = self.lane_blocks()?;
         let mut discards = Vec::new();

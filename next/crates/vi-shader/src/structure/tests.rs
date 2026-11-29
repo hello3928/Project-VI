@@ -350,15 +350,17 @@ fn a_scalar_a_divergent_loop_changes_is_handed_on_from_its_last_iteration() {
         s.loop_exits(),
         [LoopExit {
             header: BlockId(1),
-            value: counter
+            value: counter,
+            at: None,
         }]
     );
 }
 
 #[test]
-fn a_scalar_handed_on_past_an_earlier_exit_is_refused() {
+fn a_scalar_handed_on_past_an_earlier_exit_is_recorded_where_it_is_computed() {
     // Lanes leave at the header, before the add; the add's block then does
-    // not run in every iteration a lane leaves from.
+    // not run in every iteration a lane leaves from, so the lanes record
+    // when they run it, and the copy is of a lane that ran it last.
     let mut a = Asm::new();
     a.w(asm::sop1(op::S_MOV_B64, 2, EXEC))
         .w(asm::sop1(op::S_MOV_B32, 4, int(0)))
@@ -375,14 +377,16 @@ fn a_scalar_handed_on_past_an_earlier_exit_is_refused() {
         .label("done")
         .w(asm::sop1(op::S_MOV_B64, EXEC, 2))
         .end();
-    let (_, s) = run(&a, WaveSize::Wave64);
+    let (ir, s) = ok(&a, WaveSize::Wave64);
+    let add = &ir.blocks()[2].ops[0];
+    let counter = ir.write(add, crate::ir::Reg::sgpr(4).unwrap()).unwrap();
     assert_eq!(
-        s.err(),
-        Some(StructureError::TemporalDivergence {
+        s.loop_exits(),
+        [LoopExit {
             header: BlockId(1),
-            reg: crate::ir::Reg::sgpr(4).unwrap(),
-            read: StaleRead::Vector,
-        })
+            value: counter,
+            at: Some(BlockId(2)),
+        }]
     );
 }
 
@@ -430,14 +434,15 @@ fn a_scalar_joined_from_divergent_paths_is_taken_from_the_wave() {
         [JoinCopy {
             block: BlockId(2),
             value: phi_of(&ir, 2, s5),
+            leaves: None,
         }]
     );
 }
 
 #[test]
-fn a_scalar_joined_where_lanes_leave_a_loop_is_refused() {
-    // The skipped lanes meet the loop's at its exit, where the last path
-    // the wave ran is not the latest in order: no copy is exact.
+fn a_scalar_joined_where_lanes_leave_a_loop_is_ordered_by_the_loop() {
+    // The skipped lanes meet the loop's at its exit: the wave runs the
+    // loop's edge after the skip, when it ends the loop.
     let mut a = Asm::new();
     a.w(asm::vopc(op::V_CMP_LT_F32, v(0), 1))
         .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 0, VCC))
@@ -448,6 +453,40 @@ fn a_scalar_joined_where_lanes_leave_a_loop_is_refused() {
         .w(asm::sop2(op::S_ADD_U32, 4, 4, int(1)))
         .w(asm::sopc(op::S_CMP_LG_U32, 4, int(5)))
         .branch(op::S_CBRANCH_SCC1, "loop")
+        .label("end")
+        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 0))
+        .w(asm::vop1(op::V_MOV_B32, 1, 5))
+        .end();
+    let (ir, s) = ok(&a, WaveSize::Wave64);
+    let s5 = crate::ir::Reg::sgpr(5).unwrap();
+    assert_eq!(
+        s.join_copies(),
+        [JoinCopy {
+            block: BlockId(3),
+            value: phi_of(&ir, 3, s5),
+            leaves: Some(BlockId(2)),
+        }]
+    );
+    // A second loop's edge into the join is not ordered against the
+    // first's.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_LT_F32, v(0), 1))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 0, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "other")
+        .w(asm::sop1(op::S_MOV_B32, 4, int(0)))
+        .label("loop")
+        .w(asm::sop1(op::S_MOV_B32, 5, 4))
+        .w(asm::sop2(op::S_ADD_U32, 4, 4, int(1)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 4, int(5)))
+        .branch(op::S_CBRANCH_SCC0, "end")
+        .branch(op::S_BRANCH, "loop")
+        .label("other")
+        .w(asm::sop1(op::S_MOV_B32, 4, int(0)))
+        .label("again")
+        .w(asm::sop1(op::S_MOV_B32, 5, 4))
+        .w(asm::sop2(op::S_ADD_U32, 4, 4, int(2)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 4, int(6)))
+        .branch(op::S_CBRANCH_SCC1, "again")
         .label("end")
         .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 0))
         .w(asm::vop1(op::V_MOV_B32, 1, 5))

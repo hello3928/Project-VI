@@ -35,9 +35,11 @@
 //! iterations, the wave holds its last iteration's. Such stale values are
 //! followed to their reads, and refused ([`StructureError`], naming the
 //! [`StaleRead`]) only where a lane would read a value its wave does not
-//! hold. A loop's scalar that is the same in every iteration is exact; one
-//! computed in every iteration a lane leaves from is handed on as the copy
-//! of a lane that left last ([`LoopExit`]). A scalar merged where lanes
+//! hold. A loop's scalar that is the same in every iteration is exact;
+//! any other is handed on as the copy of a lane that ran its block when
+//! the wave last did ([`LoopExit`]): one that left last, where the block
+//! runs in every iteration a lane leaves from, else one with the latest
+//! record of when it ran the block. A scalar merged where lanes
 //! meet and read where a lane's copy differs becomes, in every lane, the
 //! wave's: the copy of a lane that came by the last path the wave ran
 //! ([`JoinCopy`]); so does a mask other than EXEC joined there, taken as
@@ -190,16 +192,27 @@ pub struct Waterfall {
 
 /// A scalar that a loop lanes leave at different iterations hands on:
 /// code after the loop (ops, branches, and phis on edges that leave it)
-/// reads what the wave computed in its last iteration, which is the copy
-/// of `value` of a lane that left the loop last, of the lanes that entered
-/// it together. Like [`BranchKind::WaveAny`], it depends on the wave's
-/// lanes. Inside the loop each lane reads its own copy.
+/// reads what the wave computed the last time it ran the value's block,
+/// which is the copy of `value` of a lane that ran it then, of the lanes
+/// that entered the loop together. Like [`BranchKind::WaveAny`], it
+/// depends on the wave's lanes. Inside the loop each lane reads its own
+/// copy.
+///
+/// Where the block runs in every iteration a lane leaves from, directly
+/// in the loop, that is a lane that left last (`at` is `None`). Otherwise
+/// each lane records when it runs the block (`at`): its iteration of each
+/// loop from this one in to the block, a waterfall loop's counted by the
+/// first lane of the lanes it runs with ([`Waterfall`], whose single pass
+/// on the host runs every group at once), and the copy is of a lane with
+/// the latest record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoopExit {
     /// The loop's header.
     pub header: BlockId,
     /// The value.
     pub value: ValueId,
+    /// The value's block, where the lanes record when they run it.
+    pub at: Option<BlockId>,
 }
 
 /// A scalar merged where lanes that took different paths meet, which a
@@ -208,12 +221,20 @@ pub struct LoopExit {
 /// last of the edges the wave ran (the latest in reverse post-order that
 /// some lane takes). Like [`LoopExit`], it depends on the wave's lanes:
 /// the lanes that meet at the block read it together, on entry.
+///
+/// Where some edges into the join leave a loop (`leaves`, every edge out
+/// of which enters the join), the wave runs them when it ends the loop:
+/// after the edges from before the loop and before those from after it,
+/// and among its own in the order of the iteration they are taken in,
+/// then of reverse post-order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JoinCopy {
     /// The join.
     pub block: BlockId,
     /// The phi's value.
     pub value: ValueId,
+    /// The header of the loop some edges into the join leave.
+    pub leaves: Option<BlockId>,
 }
 
 /// A pixel's discard: the lanes the op takes out of the live mask, which
