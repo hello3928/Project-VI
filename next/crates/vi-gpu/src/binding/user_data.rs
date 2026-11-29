@@ -150,14 +150,26 @@ pub struct Unresolved {
     pub outside: u32,
 }
 
-/// The user data `interface` reads, from `args` and the list's `heaps`;
-/// dwords it does not read are 0, and what could not be resolved is 0 and
-/// counted.
+/// What the console itself passes a vertex program, for one draw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawInputs {
+    /// The title GPU address of the draw's vertex buffer table
+    /// (`crate::binding::vertex_table`), if one was written.
+    pub vertex_table: Option<u64>,
+    /// The base vertex of an indexed draw; the first vertex of a draw of
+    /// no index buffer.
+    pub base_vertex: u32,
+}
+
+/// The user data `interface` reads, from `args`, the list's `heaps` and
+/// the console's own `draw` inputs; dwords it does not read are 0, and
+/// what could not be resolved is 0 and counted.
 #[must_use]
 pub fn assemble(
     interface: &Interface,
     args: &RootArgs,
     heaps: Heaps,
+    draw: DrawInputs,
 ) -> ([u32; MAX_USER_DATA], Unresolved) {
     let mut out = [0; MAX_USER_DATA];
     let mut missed = Unresolved::default();
@@ -165,7 +177,7 @@ pub fn assemble(
         let Some(word) = out.get_mut(usize::from(use_.dword)) else {
             continue;
         };
-        *word = match resolve(use_.source, args, heaps) {
+        *word = match resolve(use_.source, args, heaps, draw) {
             Ok(value) => value,
             Err(Miss::Unset) => {
                 missed.unset += 1;
@@ -187,17 +199,28 @@ enum Miss {
 }
 
 /// The value of one user-data dword.
-fn resolve(source: UserSource, args: &RootArgs, heaps: Heaps) -> Result<u32, Miss> {
+fn resolve(
+    source: UserSource,
+    args: &RootArgs,
+    heaps: Heaps,
+    draw: DrawInputs,
+) -> Result<u32, Miss> {
+    let half = |address: u64, high: bool| {
+        let half = if high { address >> 32 } else { address };
+        u32::try_from(half & 0xffff_ffff).unwrap_or(0)
+    };
     match source {
+        UserSource::VertexTable { high } => draw
+            .vertex_table
+            .map(|address| half(address, high))
+            .ok_or(Miss::Unset),
+        UserSource::BaseVertex => Ok(draw.base_vertex),
         UserSource::Constant { parameter, offset } => match args.value(u32::from(parameter)) {
             RootValue::Constants => Ok(args.constant(u32::from(parameter), u32::from(offset))),
             _ => Err(Miss::Unset),
         },
         UserSource::Address { parameter, high } => match args.value(u32::from(parameter)) {
-            RootValue::Address(address) => {
-                let half = if high { address >> 32 } else { address };
-                Ok(u32::try_from(half & 0xffff_ffff).unwrap_or(0))
-            }
+            RootValue::Address(address) => Ok(half(address, high)),
             _ => Err(Miss::Unset),
         },
         UserSource::TableBase {
@@ -286,7 +309,7 @@ mod tests {
                 },
             ),
         ]);
-        let (data, missed) = assemble(&interface, &args, heaps);
+        let (data, missed) = assemble(&interface, &args, heaps, DrawInputs::default());
         assert_eq!(&data[..7], &[8, 0x3456_7800, 0x12, 0, 0, 5, 3]);
         assert_eq!(missed, Unresolved::default());
     }
@@ -323,7 +346,7 @@ mod tests {
             }),
             samplers: None,
         };
-        let (data, missed) = assemble(&interface, &args, heaps);
+        let (data, missed) = assemble(&interface, &args, heaps, DrawInputs::default());
         assert_eq!(&data[..2], &[0, 0]);
         assert_eq!(
             missed,
@@ -334,5 +357,29 @@ mod tests {
         );
         args.clear();
         assert_eq!(args.value(0), RootValue::Unset);
+    }
+
+    #[test]
+    fn a_vertex_program_gets_the_draws_vertex_table_and_base_vertex() {
+        let interface = reading(&[
+            (0, UserSource::VertexTable { high: false }),
+            (1, UserSource::VertexTable { high: true }),
+            (2, UserSource::BaseVertex),
+        ]);
+        let draw = DrawInputs {
+            vertex_table: Some(0x0000_0042_8765_4320),
+            base_vertex: (-3i32).cast_unsigned(),
+        };
+        let args = RootArgs::default();
+        let (data, missed) = assemble(&interface, &args, Heaps::default(), draw);
+        assert_eq!(&data[..3], &[0x8765_4320, 0x42, (-3i32).cast_unsigned()]);
+        assert_eq!(missed, Unresolved::default());
+        let none = DrawInputs {
+            vertex_table: None,
+            ..draw
+        };
+        let (data, missed) = assemble(&interface, &args, Heaps::default(), none);
+        assert_eq!(&data[..3], &[0, 0, (-3i32).cast_unsigned()]);
+        assert_eq!(missed.unset, 2, "no table: both halves count");
     }
 }

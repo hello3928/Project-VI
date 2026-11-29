@@ -12,7 +12,8 @@
 //! stamp missing from the epochs the pool still holds
 //! ([`Recordings::held`]): a recording the title keeps open never holds
 //! back the blocks of the ones after it. When every block is held, a draw
-//! is skipped and counted, never waited for.
+//! is skipped and counted, never waited for. The blocks and their stamps
+//! ([`Blocks`]) serve other per-recording rings the same way.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -60,8 +61,14 @@ const BLOCKS: usize = RING_BYTES / BLOCK_BYTES;
 #[derive(Debug)]
 pub struct UserDataRing {
     buffer: MappedBuffer,
-    /// Each block's stamp: the epoch of the recording that took it last.
-    stamps: Mutex<[u64; BLOCKS]>,
+    blocks: Blocks<BLOCKS>,
+}
+
+/// The `N` blocks of a ring, each stamped with the epoch of the recording
+/// that took it last, and handed out to recordings as they need room.
+#[derive(Debug)]
+pub struct Blocks<const N: usize> {
+    stamps: Mutex<[u64; N]>,
 }
 
 /// Where in the ring a recording writes next.
@@ -73,19 +80,16 @@ pub struct Cursor {
     used: usize,
 }
 
-impl UserDataRing {
-    /// The ring on `device`.
-    ///
-    /// # Errors
-    /// What [`MappedBuffer::new`] fails with.
-    pub fn new(device: &ID3D12Device) -> Result<Self> {
-        Ok(Self {
-            buffer: MappedBuffer::new(device, RING_BYTES / 4, 0)?,
-            stamps: Mutex::new([0; BLOCKS]),
-        })
+impl<const N: usize> Default for Blocks<N> {
+    fn default() -> Self {
+        Self {
+            stamps: Mutex::new([0; N]),
+        }
     }
+}
 
-    fn stamps(&self) -> MutexGuard<'_, [u64; BLOCKS]> {
+impl<const N: usize> Blocks<N> {
+    fn stamps(&self) -> MutexGuard<'_, [u64; N]> {
         self.stamps.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -104,24 +108,28 @@ impl UserDataRing {
         Some(at)
     }
 
-    /// Writes `data` as one stage's user data for the recording of `epoch`
-    /// at `cursor`, taking a block when it needs one (free as
-    /// `recordings` say); the GPU address to bind.
+    /// Where the recording of `epoch` writes `bytes` next at `cursor`, in
+    /// blocks of `block_bytes` (at least `bytes`), taking a block when it
+    /// needs one (free as `recordings` say): the byte offset in the ring.
     ///
     /// # Errors
-    /// [`GpuError::Full`] when no block is free.
-    pub fn push(
+    /// [`GpuError::Full`] (naming the ring `what`) when no block is free.
+    ///
+    /// # Panics
+    /// When `bytes` exceeds `block_bytes`: the caller's entries fit.
+    pub fn take(
         &self,
         cursor: &mut Cursor,
-        epoch: u64,
-        recordings: &impl Recordings,
-        data: &[u32; MAX_USER_DATA],
-    ) -> Result<u64> {
+        (epoch, recordings): (u64, &impl Recordings),
+        (bytes, block_bytes): (usize, usize),
+        what: &'static str,
+    ) -> Result<usize> {
         debug_assert!(epoch > 0, "recordings have epochs from 1");
-        if cursor.epoch != epoch || cursor.used + ENTRY_BYTES > BLOCK_BYTES {
+        assert!(bytes <= block_bytes, "an entry fits in a block");
+        if cursor.epoch != epoch || cursor.used + bytes > block_bytes {
             let block = self.claim(epoch, recordings).ok_or(GpuError::Full {
-                what: "the user-data ring",
-                ceiling: BLOCKS as u64,
+                what,
+                ceiling: N as u64,
             })?;
             *cursor = Cursor {
                 epoch,
@@ -129,10 +137,9 @@ impl UserDataRing {
                 used: 0,
             };
         }
-        let offset = cursor.block * BLOCK_BYTES + cursor.used;
-        self.buffer.write(offset / 4, data);
-        cursor.used += ENTRY_BYTES;
-        Ok(self.buffer.gpu_address() + offset as u64)
+        let offset = cursor.block * block_bytes + cursor.used;
+        cursor.used += bytes;
+        Ok(offset)
     }
 
     /// Blocks held by recordings `recordings` still holds, and how many
@@ -147,7 +154,50 @@ impl UserDataRing {
             .iter()
             .filter(|&s| *s > retired && held.contains(s))
             .count();
-        (taken, BLOCKS)
+        (taken, N)
+    }
+}
+
+impl UserDataRing {
+    /// The ring on `device`.
+    ///
+    /// # Errors
+    /// What [`MappedBuffer::new`] fails with.
+    pub fn new(device: &ID3D12Device) -> Result<Self> {
+        Ok(Self {
+            buffer: MappedBuffer::new(device, RING_BYTES / 4, 0)?,
+            blocks: Blocks::default(),
+        })
+    }
+
+    /// Writes `data` as one stage's user data for the recording of `epoch`
+    /// at `cursor`, taking a block when it needs one (free as
+    /// `recordings` say); the GPU address to bind.
+    ///
+    /// # Errors
+    /// [`GpuError::Full`] when no block is free.
+    pub fn push(
+        &self,
+        cursor: &mut Cursor,
+        epoch: u64,
+        recordings: &impl Recordings,
+        data: &[u32; MAX_USER_DATA],
+    ) -> Result<u64> {
+        let offset = self.blocks.take(
+            cursor,
+            (epoch, recordings),
+            (ENTRY_BYTES, BLOCK_BYTES),
+            "the user-data ring",
+        )?;
+        self.buffer.write(offset / 4, data);
+        Ok(self.buffer.gpu_address() + offset as u64)
+    }
+
+    /// Blocks held by recordings `recordings` still holds, and how many
+    /// there are.
+    #[must_use]
+    pub fn counts(&self, recordings: &impl Recordings) -> (usize, usize) {
+        self.blocks.counts(recordings)
     }
 }
 

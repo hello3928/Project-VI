@@ -29,15 +29,18 @@
 mod barrier;
 mod bools;
 mod emit;
+mod exits;
 mod flow;
 mod image;
 mod interface;
 mod lane_test;
 mod lanes;
 mod memory;
+mod outside;
 mod prelude;
 mod refusal;
 mod salu;
+mod spill;
 mod stage;
 mod text;
 mod valu;
@@ -186,8 +189,13 @@ pub fn translate(
     let resources = resource::trace(&decoded, &ir, program.stage, &program.user_data)?;
     // Fixed samplers take free host constants first; where the program
     // then needs one they hold (a heap address), it is written again with
-    // every fixed sampler in the fixed-sampler table.
-    for samplers_in_table in [false, true] {
+    // every fixed sampler in the fixed-sampler table. Where a ballot's
+    // read is refused for lanes not running there, it is written again
+    // with the ballot taken earlier (`outside`).
+    let mut samplers_in_table = false;
+    let mut early: Vec<outside::Early> = Vec::new();
+    let mut last = HOST_CONSTANTS_FULL;
+    for _ in 0..MAX_WRITINGS {
         let mut structured = Structured::build(&decoded, &cfg, &ir)?;
         // The emitter extends the diagrams; moving them saves copying them.
         let bools = structured.take_bools();
@@ -202,14 +210,28 @@ pub fn translate(
             signatures,
             options: *options,
             samplers_in_table,
+            early: &early,
         };
-        match emit::emit(&parts, bools) {
-            Err(e) if e == HOST_CONSTANTS_FULL && !samplers_in_table => {}
+        let mut wanted = Vec::new();
+        match emit::emit(&parts, bools, &mut wanted) {
+            Err(e) if e == HOST_CONSTANTS_FULL && !samplers_in_table => {
+                samplers_in_table = true;
+                last = e;
+            }
+            Err(e) if !wanted.is_empty() => {
+                early.extend(wanted);
+                last = e;
+            }
             r => return r,
         }
     }
-    Err(HOST_CONSTANTS_FULL)
+    Err(last)
 }
+
+/// Writings of one program: each one after the first moves the fixed
+/// samplers to their table, or takes more ballots early; a ballot wanted
+/// once is planned from then on, so a third set of them is rarely asked.
+const MAX_WRITINGS: usize = 4;
 
 /// The refusal of a program whose host constants do not fit in dwords
 /// 4-7.

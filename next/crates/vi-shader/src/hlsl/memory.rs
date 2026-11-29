@@ -49,17 +49,23 @@ pub(super) enum Desc {
     Constant([u32; 4]),
 }
 
-/// The descriptor loads, by op, and the table each reads.
+/// The descriptor loads, by op, and the table each reads: every scalar
+/// load at a table's or heap's base, whether an access names it as its
+/// descriptor or the code builds one from its dwords (a heap holds
+/// descriptors only), except one that gives a global access its base.
 fn descriptor_loads(cx: &Cx<'_>) -> HashMap<OpRef, u8> {
     let res = cx.p.resources;
     let mut out = HashMap::new();
-    for (load, role) in loaded_descriptors(cx) {
-        if role == Role::GlobalBase {
+    let named = loaded_descriptors(cx);
+    let only_global = |load: OpRef| {
+        let roles = || named.iter().filter(move |(l, _)| *l == load);
+        roles().next().is_some() && roles().all(|&(_, role)| role == Role::GlobalBase)
+    };
+    for l in res.scalar_loads() {
+        if only_global(l.at) {
             continue;
         }
-        let Some(l) = res.scalar_loads().iter().find(|l| l.at == load) else {
-            continue;
-        };
+        let load = l.at;
         if let Base::UserData {
             sgpr,
             param: Some(p),
@@ -170,6 +176,16 @@ fn descriptor_reader(cx: &Cx<'_>, at: OpRef) -> Result<Option<Vec<ValueId>>, Ref
     match op.class {
         OpClass::VectorMemory | OpClass::ScalarMemory => Ok(Some(Vec::new())),
         OpClass::Scalar => {
+            // An op other than a copy computes with the dwords: a
+            // descriptor built from them in registers is decoded from
+            // their values, which the heap then has to give.
+            let copy = matches!(
+                cx.inst(op)?.name(),
+                "s_mov_b32" | "s_mov_b64" | "s_cselect_b32" | "s_cselect_b64"
+            );
+            if !copy {
+                return Ok(None);
+            }
             let mut next = Vec::new();
             for w in ir.writes(op) {
                 if w.reg == Reg::SCC && cx.is_read(w.value) {
@@ -197,7 +213,7 @@ pub(super) fn descriptor(cx: &mut Cx<'_>, at: OpRef, role: Role) -> Result<Desc,
         Source::Loaded { patched: true, .. } => Err(patched(role)),
         Source::Loaded { load, first, .. } => {
             let Some(&table) = cx.desc_loads.get(&load) else {
-                return Err(Refusal::Descriptor("a descriptor loaded from memory"));
+                return vertex_table_entry(cx, (at, role), load);
             };
             // The load keeps its address in `d<dword 0>` ([`descriptor_load`]);
             // a descriptor from dword `first` lies `4 * first` bytes on.
@@ -244,6 +260,85 @@ pub(super) fn descriptor(cx: &mut Cx<'_>, at: OpRef, role: Role) -> Result<Desc,
             }
         }
     }
+}
+
+/// The descriptor of `role` at `at` that scalar load `load` read from
+/// memory, not from a table: a vertex buffer table entry
+/// ([`from_vertex_table`]) is the dwords the load read, through the page
+/// table like any other load from title memory ([`smem`]); any other is
+/// refused. The host's table carries no format, so a fetch that takes
+/// its format from the descriptor is refused too.
+fn vertex_table_entry(
+    cx: &mut Cx<'_>,
+    (at, role): (OpRef, Role),
+    load: OpRef,
+) -> Result<Desc, Refusal> {
+    if !(from_vertex_table(cx, load) && role == Role::Buffer) {
+        return Err(Refusal::Descriptor("a descriptor loaded from memory"));
+    }
+    let name = cx.inst(cx.op_at(at)?)?.name();
+    if name.starts_with("buffer_") && name.contains("_format_") {
+        return Err(Refusal::Descriptor(
+            "a vertex fetch that takes its format from the vertex buffer table",
+        ));
+    }
+    Ok(Desc::Words(register_words(cx, at, role)?))
+}
+
+/// Copies an address is followed through to the vertex buffer table.
+const MAX_TABLE_COPIES: usize = 8;
+
+/// Whether scalar load `load` reads a vertex program's vertex buffer
+/// table: its address's low dword is user-data dword 0 on entry, which
+/// no root parameter covers (`UserSource::VertexTable`), or a copy of it
+/// (`s_mov_b32`, `s_mov_b64`).
+fn from_vertex_table(cx: &Cx<'_>, load: OpRef) -> bool {
+    if cx.stage != super::interface::Stage::Vertex
+        || cx.p.native.user_data.iter().any(|r| r.user_data == 0)
+    {
+        return false;
+    }
+    let ir = cx.p.ir;
+    let table = u8::try_from(cx.p.native.stage.user_sgpr(0))
+        .ok()
+        .and_then(Reg::sgpr);
+    let base = |op: &Op| match cx.inst(op).ok()?.fields {
+        Fields::Smem(s) => ir.read(op, op_reg(s.base?, 0)?),
+        _ => None,
+    };
+    let Some(mut value) = cx.op_at(load).ok().and_then(base) else {
+        return false;
+    };
+    for _ in 0..MAX_TABLE_COPIES {
+        let Some(info) = ir.value(value) else {
+            return false;
+        };
+        let at = match info.def {
+            crate::ir::Def::Entry => return Some(info.reg) == table,
+            crate::ir::Def::Op(at) => at,
+            crate::ir::Def::Phi { .. } => return false,
+        };
+        let Some(next) = copied_from(cx, at, info.reg) else {
+            return false;
+        };
+        value = next;
+    }
+    false
+}
+
+/// What the scalar copy at `at` copied into `reg`.
+fn copied_from(cx: &Cx<'_>, at: OpRef, reg: Reg) -> Option<ValueId> {
+    let op = cx.op_at(at).ok()?;
+    let inst = cx.inst(op).ok()?;
+    let Fields::Salu(s) = inst.fields else {
+        return None;
+    };
+    if !matches!(inst.name(), "s_mov_b32" | "s_mov_b64") {
+        return None;
+    }
+    let (dst, src) = (s.dst?, s.src[0]?);
+    let dword = (0..dst.count()).find(|&k| op_reg(dst, k) == Some(reg))?;
+    cx.p.ir.read(op, op_reg(src, dword)?)
 }
 
 /// The refusal of a table descriptor of `role` the code patches: the host
@@ -745,8 +840,8 @@ pub(super) fn buffer(
     let mem = BufferAccess::of(cx, &desc, writes)?;
     let (addr, bound) = linear(cx, &mem, &index, &offset, b.idxen);
     match shape.kind {
-        BufferKind::Load => buffer_load(cx, op, name, b.data, &mem, (&addr, &bound)),
-        BufferKind::Store => buffer_store(cx, op, name, b.data, &mem, (&addr, &bound)),
+        BufferKind::Load => buffer_load(cx, op, name, b.data, &mem, (&addr, &bound, !b.idxen)),
+        BufferKind::Store => buffer_store(cx, op, name, b.data, &mem, (&addr, &bound, !b.idxen)),
         _ => buffer_atomic(cx, op, name, b, &mem, (&addr, &bound)),
     }
 }
@@ -815,7 +910,7 @@ fn buffer_load(
     name: &'static str,
     data: Option<Operand>,
     mem: &BufferAccess,
-    (addr, bound): (&str, &str),
+    (addr, bound, steps): (&str, &str, bool),
 ) -> Result<OpOut, Refusal> {
     let mut out = OpOut::default();
     if name.contains("d16") {
@@ -834,15 +929,22 @@ fn buffer_load(
     for k in 0..n {
         if let Some(v) = data_dst(cx, op, data, k)? {
             let a = format!("({addr} + {}u)", 4 * u32::from(k));
-            let b = if bound == "0u" {
-                "0u".to_owned()
-            } else {
-                format!("({bound} + {}u)", 4 * u32::from(k))
-            };
-            out.def(v, mem.load(&a, if bound == "0u" { "0u" } else { &b }));
+            out.def(v, mem.load(&a, &dword_bound(bound, steps, k)));
         }
     }
     Ok(out)
+}
+
+/// What the records limit for dword `k` of a multi-dword access whose
+/// first dword's bound is `bound`: a byte offset (`steps`) moves with the
+/// dword, an index (`idxen`) names the whole record, as the hardware
+/// checks it once.
+fn dword_bound(bound: &str, steps: bool, k: u8) -> String {
+    if bound == "0u" || !steps {
+        bound.to_owned()
+    } else {
+        format!("({bound} + {}u)", 4 * u32::from(k))
+    }
 }
 
 /// A byte or short from the dword `word` at byte address `addr`.
@@ -866,7 +968,7 @@ fn buffer_store(
     name: &'static str,
     data: Option<Operand>,
     mem: &BufferAccess,
-    (addr, bound): (&str, &str),
+    (addr, bound, steps): (&str, &str, bool),
 ) -> Result<OpOut, Refusal> {
     let mut out = OpOut::default();
     let d = data.ok_or(Refusal::Inconsistent("a store without data"))?;
@@ -885,11 +987,7 @@ fn buffer_store(
     for k in 0..d.count() {
         let v = cx.operand(op, d, k)?;
         let a = format!("({addr} + {}u)", 4 * u32::from(k));
-        let b = if bound == "0u" {
-            "0u".to_owned()
-        } else {
-            format!("({bound} + {}u)", 4 * u32::from(k))
-        };
+        let b = dword_bound(bound, steps, k);
         out.effects.push(mem.store(&a, &b, &v, "0xFFFFFFFFu"));
     }
     Ok(out)
@@ -994,10 +1092,10 @@ pub(super) fn flat(
     };
     let name = inst.name();
     match shape.kind {
-        FlatKind::Load => buffer_load(cx, op, name, f.dst, &words, ("0u", "0u")),
+        FlatKind::Load => buffer_load(cx, op, name, f.dst, &words, ("0u", "0u", false)),
         FlatKind::Store => {
             cx.iface.page_writes = true;
-            buffer_store(cx, op, name, f.data, &words, ("0u", "0u"))
+            buffer_store(cx, op, name, f.data, &words, ("0u", "0u", false))
         }
         FlatKind::Atomic => global_atomic(cx, op, name, &f, &words),
         _ => Err(Refusal::Opcode(name)),

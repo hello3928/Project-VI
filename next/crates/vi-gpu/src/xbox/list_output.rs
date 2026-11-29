@@ -22,7 +22,9 @@
 //! list (`crate::xbox::textures`) and viewed through the ring of host
 //! target views (`crate::xbox::targets`); a target the GPU draws into is
 //! from then on newer than its title memory. A buffer or target that is
-//! not found is left out, logged once a second.
+//! not found is left out, logged once a second. The vertex buffers' title
+//! views are kept too, for the vertex buffer tables of programs that
+//! fetch their own vertices (`crate::binding::vertex_table`).
 
 use vi_core::RateLimited;
 use windows::Win32::Foundation::RECT;
@@ -34,6 +36,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
+use crate::binding::vertex_table::{MAX_VERTEX_BUFFERS, VertexView as TitleVertexView};
 use crate::breadcrumbs::{CommandKind, ShaderHashes};
 use crate::submit::Recording;
 use crate::xbox::gpu::Gpu;
@@ -42,9 +45,6 @@ use crate::xbox::list_commands::DrawState;
 use crate::xbox::object::{TABLE_SLOTS, This, guard};
 use crate::xbox::present_trace::{DrawTargets, Tex};
 use crate::xbox::targets::{self, Target};
-
-/// The most vertex buffers bound at once.
-const MAX_VERTEX_BUFFERS: usize = 32;
 
 /// The most render targets.
 const MAX_TARGETS: usize = 8;
@@ -169,6 +169,15 @@ extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *co
         };
         let gpu = gpu_of(this);
         with_recording(this, |recording, draw| {
+            let mut title = [TitleVertexView::default(); MAX_VERTEX_BUFFERS];
+            for (to, from) in title.iter_mut().zip(views) {
+                *to = TitleVertexView {
+                    address: from.address,
+                    size: from.size,
+                    stride: from.stride,
+                };
+            }
+            draw.set_vertex_views(start, &title[..n]);
             let mut host = [D3D12_VERTEX_BUFFER_VIEW::default(); MAX_VERTEX_BUFFERS];
             for (to, from) in host.iter_mut().zip(views) {
                 let at = host_address(gpu, recording, draw, from.address, u64::from(from.size));

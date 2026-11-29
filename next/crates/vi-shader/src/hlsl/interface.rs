@@ -17,8 +17,13 @@
 /// and its shader resource views in the view slot table. Version 5 makes
 /// a raw view at its descriptor's base rounded down to 16 bytes, and the
 /// program adds the base's low four bits (read from the descriptor
-/// through the page table) to every byte offset into it.
-pub const ABI_VERSION: u32 = 5;
+/// through the page table) to every byte offset into it. Version 6 gives
+/// a vertex program the console's own user data it reads: the address
+/// of the draw's vertex buffer table in dwords 0 and 1, the base vertex
+/// in dword 2 ([`UserSource::VertexTable`], [`UserSource::BaseVertex`]);
+/// such a program's v0 is `SV_VertexID` alone, as it adds the base
+/// vertex itself.
+pub const ABI_VERSION: u32 = 6;
 
 /// The most user-data dwords a stage has (`b0`).
 pub const MAX_USER_DATA: usize = 32;
@@ -84,6 +89,20 @@ pub enum UserSource {
         /// Which half.
         high: bool,
     },
+    /// The low (`high` false) or high dword of the title GPU address of
+    /// the draw's vertex buffer table, which the host writes in title
+    /// memory: entry `k` (16 bytes) is a buffer descriptor of the vertex
+    /// buffer `IASetVertexBuffers` set at slot `k` (a vertex program's
+    /// dwords 0 and 1, the console's own).
+    VertexTable {
+        /// Which half.
+        high: bool,
+    },
+    /// The draw's base vertex: an indexed draw's, the first vertex of a
+    /// draw of no index buffer (a vertex program's dword 2, the console's
+    /// own), which the program adds to its vertex index (`SV_VertexID`,
+    /// which counts neither) itself.
+    BaseVertex,
 }
 
 /// One user-data dword a program reads.
