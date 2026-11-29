@@ -1799,6 +1799,62 @@ fn a_mask_test_of_lanes_outside_exec_is_refused_where_its_path_keeps_the_others(
     }
 }
 
+/// The 65-bit sum `a * b + (c << 32 | c)` of `v_mad_u64_u32 v[5:6],
+/// vcc, v2, v3, v[4:5]` (v5 holds c), or with `signed` the signed
+/// product's sum modulo 2^64.
+fn mad_64(a: u32, b: u32, c: u32, signed: bool) -> u128 {
+    let c64 = u128::from(u64::from(c) << 32 | u64::from(c));
+    if signed {
+        let p = i64::from(a.cast_signed()) * i64::from(b.cast_signed());
+        (u128::from(p.cast_unsigned()) + c64) & u128::from(u64::MAX)
+    } else {
+        u128::from(a) * u128::from(b) + c64
+    }
+}
+
+#[test]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the models take dwords of the sum, as the hardware does"
+)]
+fn sixty_four_bit_multiply_adds_match_the_console_on_the_gpu() {
+    const V_MAD_U64_U32: u32 = 0x176;
+    const V_MAD_I64_I32: u32 = 0x177;
+    let ins = || [ints(64), ints(65), ints(66)];
+    // v4 = c too, so source 2 is v[4:5] = c << 32 | c.
+    let mad = |code: u32| {
+        let [w0, w1] = asm::vop3(code, 5, [v(2), v(3), v(4)]);
+        let mut a = Asm::new();
+        a.w(asm::vop1(op::V_MOV_B32, 4, v(5)))
+            .i(&[w0 | VCC << 8, w1])
+            .w(asm::vop1(op::V_MOV_B32, 7, int(1)));
+        a
+    };
+    let low = mad(V_MAD_U64_U32);
+    valu("v_mad_u64_u32 low", &low.words(), &ins(), |a, b, c, _| {
+        Some(mad_64(a, b, c, false) as u32)
+    });
+    let mut high = mad(V_MAD_U64_U32);
+    high.w(asm::vop1(op::V_MOV_B32, 5, v(6)));
+    valu("v_mad_u64_u32 high", &high.words(), &ins(), |a, b, c, _| {
+        Some((mad_64(a, b, c, false) >> 32) as u32)
+    });
+    let mut carry = mad(V_MAD_U64_U32);
+    carry.w(asm::vop2(op::V_CNDMASK_B32, 5, int(0), 7));
+    valu(
+        "v_mad_u64_u32 carry",
+        &carry.words(),
+        &ins(),
+        |a, b, c, _| Some((mad_64(a, b, c, false) >> 64) as u32),
+    );
+    let mut signed = mad(V_MAD_I64_I32);
+    signed.w(asm::vop2(0x25, 5, v(5), 6));
+    valu("v_mad_i64_i32", &signed.words(), &ins(), |a, b, c, _| {
+        let s = mad_64(a, b, c, true);
+        Some((s as u32).wrapping_add((s >> 32) as u32))
+    });
+}
+
 /// A 32-lane compute program of 64 threads with four user SGPRs whose
 /// root parameters lie in the spill table: a root descriptor at user-data
 /// dword 16 and three root constants at 18. Its code takes the table's
