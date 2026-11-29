@@ -270,14 +270,11 @@ fn ask(waiting: &mut VecDeque<Arc<Build>>) -> bool {
     };
     let builder = device.gpu().builder();
     while let Some(build) = waiting.front() {
-        if build.status() != Status::Unrequested {
-            waiting.pop_front();
-            continue;
-        }
-        if !builder.queue(build) {
+        // Not queued here and still unrequested: the builder is full, and
+        // it waits; asked for already: it leaves.
+        if !build.ask(|build| builder.queue(build)) && build.status() == Status::Unrequested {
             break;
         }
-        build.set_status(Status::Queued);
         waiting.pop_front();
     }
     true
