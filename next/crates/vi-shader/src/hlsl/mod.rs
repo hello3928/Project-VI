@@ -26,11 +26,13 @@
 //! Relies on the front end ([`crate::ir`], [`crate::structure`],
 //! [`crate::resource`]); does not compile (see [`crate::dxc`]).
 
+mod barrier;
 mod bools;
 mod emit;
 mod flow;
 mod image;
 mod interface;
+mod lane_test;
 mod lanes;
 mod memory;
 mod prelude;
@@ -40,6 +42,7 @@ mod stage;
 mod text;
 mod valu;
 mod valu_ops;
+mod wave_reach;
 
 #[cfg(all(test, feature = "dxc"))]
 mod census_tests;

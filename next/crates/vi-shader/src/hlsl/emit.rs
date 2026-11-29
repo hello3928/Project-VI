@@ -8,8 +8,8 @@ use std::fmt::Write as _;
 
 use super::text::{Text, hex};
 use super::{
-    Halves, HostWave, Interface, Options, Refusal, Signatures, Stage, Translation, bools, flow,
-    image, lanes, memory, prelude, salu, stage, valu,
+    Halves, HostWave, Interface, Options, Refusal, Signatures, Stage, Translation, barrier, bools,
+    flow, image, lanes, memory, prelude, salu, stage, valu,
 };
 use crate::cfg::{BlockId, Cfg};
 use crate::container::{HwStage, NativeProgram, StageIo};
@@ -99,6 +99,8 @@ pub(super) struct Cx<'a> {
     pub lds_used: bool,
     /// Wave-wide values pass through group-shared memory (`vi_share`).
     pub wave_share: bool,
+    /// The blocks of the exchanges (`vi_share`).
+    pub share_blocks: Vec<BlockId>,
     /// Descriptor loads from tables, with the table's user-data dword.
     pub desc_loads: HashMap<OpRef, u8>,
     /// Descriptor loads whose dwords are also read as data.
@@ -117,6 +119,8 @@ pub(super) struct Cx<'a> {
     /// Exchanges that close arms around them (`vi_sv`, `vi_sg`,
     /// [`lanes`]).
     pub split_shares: u32,
+    /// How the barriers are lowered ([`barrier::plan`]).
+    pub barriers: barrier::Plan,
 }
 
 /// Steps [`Cx::constant_of`] may take.
@@ -160,6 +164,7 @@ pub(super) fn op_reg(o: Operand, dword: u8) -> Option<Reg> {
 /// diagrams, which every [`Bool`] of `parts` is a node of.
 pub(super) fn emit(parts: &Parts<'_>, bools: Bools) -> Result<Translation, Refusal> {
     let mut cx = Cx::new(parts, bools)?;
+    barrier::plan(&mut cx)?;
     stage::prepare(&mut cx)?;
     memory::check_descriptor_values(&mut cx)?;
     image::find_sampler_phis(&mut cx)?;
@@ -167,6 +172,7 @@ pub(super) fn emit(parts: &Parts<'_>, bools: Bools) -> Result<Translation, Refus
     find_dead(&mut cx)?;
     stage::entry_values(&mut cx)?;
     flow::emit_body(&mut cx)?;
+    barrier::check(&cx)?;
     cx.check_forms()?;
     cx.check_group_shared()?;
     if writes_typed_views(&cx.iface) {
@@ -293,6 +299,7 @@ impl<'a> Cx<'a> {
             guard: None,
             lds_used: false,
             wave_share: false,
+            share_blocks: Vec::new(),
             desc_loads: HashMap::new(),
             desc_data: HashSet::new(),
             addr_vars: Vec::new(),
@@ -301,6 +308,7 @@ impl<'a> Cx<'a> {
             arm_vars: 0,
             flag_vars: std::collections::BTreeSet::new(),
             split_shares: 0,
+            barriers: barrier::Plan::default(),
         };
         cx.find_readers();
         bools::more_masks(&mut cx)?;
@@ -588,7 +596,8 @@ impl<'a> Cx<'a> {
         } else {
             0
         };
-        if (lds + share).saturating_mul(4) > HOST_BYTES {
+        let bars = barrier::shared_dwords(self);
+        if (lds + share + bars).saturating_mul(4) > HOST_BYTES {
             return Err(Refusal::Form {
                 op: "group-shared memory",
                 what: "more than the host's 32 KiB with the wave exchange",
@@ -857,25 +866,7 @@ fn dispatch(cx: &mut Cx<'_>, at: OpRef, op: &Op, inst: &Instruction) -> Result<O
         OpClass::Export => stage::export(cx, op, inst),
         OpClass::IndirectJump => Err(Refusal::Opcode(inst.name())),
         OpClass::FetchCall | OpClass::State => Ok(OpOut::default()),
-        OpClass::Barrier => barrier(cx),
+        OpClass::Barrier => barrier::lower(cx),
         OpClass::Message => stage::message(cx, op, inst),
     }
-}
-
-/// `s_barrier`: the host's group barrier. A mesh program's barrier the
-/// group's console waves may reach apart (in a branch a wave takes on its
-/// own scalars) is refused: the console's barrier counts waves wherever
-/// they wait, but a host barrier outside control flow the whole group
-/// takes together is undefined, and stops the host's GPU.
-fn barrier(cx: &Cx<'_>) -> Result<OpOut, Refusal> {
-    let mut out = OpOut::default();
-    if cx.stage == Stage::Mesh && !lanes::group_reaches(cx) {
-        return Err(Refusal::Flow(
-            "a group barrier the group's waves may reach apart",
-        ));
-    }
-    if matches!(cx.stage, Stage::Compute | Stage::Mesh) {
-        out.pure.push("GroupMemoryBarrierWithGroupSync();".into());
-    }
-    Ok(out)
 }
