@@ -70,7 +70,7 @@ fn path() -> Option<String> {
 }
 
 /// The host folder behind the storage drive.
-fn host_folder() -> Option<PathBuf> {
+pub(crate) fn host_folder() -> Option<PathBuf> {
     let drives = crate::runtime::runtime().drives();
     let root: Vec<u16> = path()?.encode_utf16().collect();
     let host = drives.translate(&root).ok()??;
@@ -78,7 +78,7 @@ fn host_folder() -> Option<PathBuf> {
 }
 
 /// What the host disk under `folder` has free (unlimited if unknown).
-fn disk_free(folder: &std::path::Path) -> u64 {
+pub(crate) fn disk_free(folder: &std::path::Path) -> u64 {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0;

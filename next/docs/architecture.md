@@ -72,6 +72,8 @@ The title writes descriptors as raw 32-byte words into heaps in its memory, and 
 
 `next` translates descriptors **on use**: a host heap is a cache of the descriptors draws actually reference, and a table maps each title index to its host slot. Shaders index through the table (one extra load, cached). The host heap is as large as the working set, which is far below a million, and replaced textures release their slots when no table entry names them, so a slot can never keep a texture alive.
 
+A program that computes the index it reads does not say which descriptor it will use. Sampler heaps are small (the title's has 128 samplers), so a sampler table read at computed indices is made whole, once per recording; the title's text and menu backgrounds sample that way. Views read at computed indices are not made by the binding yet: they read what earlier draws made.
+
 ### Submission: the CPU never waits for the GPU
 
 Title command lists are translated into host command lists on the title's thread, as now, and submitted to a queue that **returns at once**. Title fences become host fences. The CPU waits only where the title itself waits (a fence or a query it reads). With no copy-back there is nothing to do after a submission completes.

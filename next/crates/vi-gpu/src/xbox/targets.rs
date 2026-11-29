@@ -15,9 +15,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_RENDER_TARGET_VIEW_DESC,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RENDER_TARGET_VIEW_DESC_0,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    ID3D12DescriptorHeap, ID3D12Device,
+    D3D12_RTV_DIMENSION_TEXTURE2DARRAY, D3D12_TEX2D_ARRAY_RTV, ID3D12DescriptorHeap, ID3D12Device,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
@@ -166,20 +166,45 @@ pub(crate) fn write(gpu: &Gpu, target: &Target) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         return at;
     }
     let at = rings.targets.take();
+    let read = target.texture.read_format();
+    let typeless = u32::try_from(target.texture.desc().Format.0).unwrap_or(0) != read;
     let desc = target.desc.map(|words| {
         // SAFETY: the words are a `D3D12_RENDER_TARGET_VIEW_DESC`, 24 bytes
         // of plain data, as the title wrote them.
         let mut desc: D3D12_RENDER_TARGET_VIEW_DESC = unsafe { core::mem::transmute(words) };
         let format = u32::try_from(desc.Format.0).unwrap_or(0);
-        let host = formats::target_format(format, &gpu.caps().textures);
+        let host = match formats::target_format(format, &gpu.caps().textures) {
+            // A typeless texture's view takes its read format.
+            0 if typeless => read,
+            host => host,
+        };
         desc.Format = DXGI_FORMAT(host.cast_signed());
         desc
     });
+    let desc = desc.or_else(|| typeless.then(|| whole_target(&target.texture, read)));
     let pointer = desc.as_ref().map(|d| &raw const *d);
     // SAFETY: a render target view of a live texture made to allow it into
     // a descriptor of our ring; a null description views it whole.
     unsafe { gpu.device().CreateRenderTargetView(resource, pointer, at) };
     at
+}
+
+/// A render target view of the first mip of every slice of `texture`, in
+/// `format`: what a null description shows, for a typeless texture, whose
+/// view needs a format.
+fn whole_target(texture: &HostTexture, format: u32) -> D3D12_RENDER_TARGET_VIEW_DESC {
+    D3D12_RENDER_TARGET_VIEW_DESC {
+        Format: DXGI_FORMAT(format.cast_signed()),
+        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+            Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                MipSlice: 0,
+                FirstArraySlice: 0,
+                ArraySize: u32::from(texture.desc().DepthOrArraySize.max(1)),
+                PlaneSlice: 0,
+            },
+        },
+    }
 }
 
 const _: () = assert!(size_of::<D3D12_RENDER_TARGET_VIEW_DESC>() == 24);

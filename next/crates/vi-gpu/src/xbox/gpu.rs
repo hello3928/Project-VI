@@ -722,6 +722,7 @@ impl Gpu {
         // presenting (a loading screen that hangs) still gets the line.
         if self.counters.due() {
             self.counters.log(&self.diagnostics());
+            crate::xbox::native_census::log_line();
         }
     }
 

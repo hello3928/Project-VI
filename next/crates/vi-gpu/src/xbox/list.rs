@@ -40,6 +40,7 @@ use windows::core::{GUID, Interface};
 use crate::submit::{Lists, Recording};
 use crate::xbox::device::{DeviceRef, answer_device};
 use crate::xbox::list_commands::{self, DrawState, Signals};
+use crate::xbox::list_upload::{UploadArena, note_refused};
 use crate::xbox::object::{
     self, E_INVALIDARG, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table, This, guard,
 };
@@ -96,6 +97,8 @@ pub(crate) struct ListState {
     open: bool,
     /// What later commands use.
     draw: DrawState,
+    /// The memory method 0x4a0 hands out.
+    uploads: UploadArena,
 }
 
 /// A list's body: the type at 0x10, the console's state words from 0x18,
@@ -292,6 +295,7 @@ fn make_list(
             recording: None,
             open: true,
             draw: DrawState::new(),
+            uploads: UploadArena::default(),
         }),
         device: DeviceRef::new(device),
     };
@@ -360,11 +364,32 @@ extern "system" fn reset(this: This, allocator: This, _pipeline: This) -> Hresul
             let mut state = list(this).state();
             state.open = true;
             state.draw.clear();
+            state.uploads.reset();
             state.recording.take()
         };
         drop(discarded);
         S_OK
     })
+}
+
+/// The newer lists' 0x4a0 `(size, alignment) -> pointer`: upload memory
+/// the list owns until it is reset (`crate::xbox::list_upload`); null when
+/// none can be had.
+extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
+    let address = guard(None, || {
+        list(this).state().uploads.allocate(size, alignment)
+    });
+    if let Some(address) = address.and_then(|a| usize::try_from(a).ok()) {
+        return core::ptr::with_exposed_provenance_mut(address);
+    }
+    note_refused(size, alignment);
+    core::ptr::null_mut()
+}
+
+/// The bytes of upload memory the list at `this` holds.
+#[cfg(test)]
+pub(crate) fn upload_bytes(this: This) -> u64 {
+    list(this).state().uploads.held_bytes()
 }
 
 /// `ResetX(allocator, pipeline, flags)`: the flags tune console command
@@ -395,7 +420,10 @@ static LIST_FUNCTIONS: Table = {
     f[9] = close as *const (); // 0x48
     f[10] = reset as *const (); // 0x50
     f[139] = reset_x as *const (); // 0x458
+    f[148] = allocate_upload as *const (); // 0x4a0
     list_commands::fill(&mut f);
+    crate::xbox::list_copies::fill(&mut f);
+    crate::xbox::list_queries::fill(&mut f);
     crate::xbox::list_root::fill(&mut f);
     crate::xbox::list_output::fill(&mut f);
     crate::xbox::indirect::fill(&mut f);

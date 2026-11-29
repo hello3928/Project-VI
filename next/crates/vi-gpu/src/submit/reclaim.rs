@@ -48,71 +48,107 @@ use crate::submit::MAX_COMMAND_LISTS;
 /// How many lists a set can name: the pool's ceiling.
 const LISTS: usize = MAX_COMMAND_LISTS as usize;
 
-const _: () = assert!(LISTS <= 64, "one bit per list in a u64");
+/// The 64-bit words of a set: one bit per list.
+pub const LIST_WORDS: usize = LISTS.div_ceil(64);
 
 /// A set of the pool's lists, one bit per list slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Lists(u64);
+pub struct Lists([u64; LIST_WORDS]);
 
 impl Lists {
     /// No list.
-    pub const NONE: Self = Self(0);
+    pub const NONE: Self = Self([0; LIST_WORDS]);
     /// Every list: an item stamped with it waits for every list, the rule
     /// of an epoch shared by the whole pool.
-    pub const ALL: Self = Self(u64::MAX);
+    pub const ALL: Self = Self([u64::MAX; LIST_WORDS]);
 
     /// The set of list slot `slot` alone (none past the pool's ceiling).
     #[must_use]
     pub const fn of(slot: u32) -> Self {
-        if (slot as usize) < LISTS {
-            Self(1 << slot)
-        } else {
-            Self::NONE
+        let at = slot as usize;
+        let mut words = [0; LIST_WORDS];
+        if at < LISTS {
+            words[at / 64] = 1 << (at % 64);
         }
+        Self(words)
     }
 
     /// Whether it names no list.
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.0 == 0
+        self.len() == 0
     }
 
     /// How many lists it names.
     #[must_use]
     pub const fn len(self) -> u32 {
-        self.0.count_ones()
+        let mut count = 0;
+        let mut at = 0;
+        while at < LIST_WORDS {
+            count += self.0[at].count_ones();
+            at += 1;
+        }
+        count
     }
 
     /// The lists in both.
     #[must_use]
     pub const fn and(self, other: Self) -> Self {
-        Self(self.0 & other.0)
+        let mut words = [0; LIST_WORDS];
+        let mut at = 0;
+        while at < LIST_WORDS {
+            words[at] = self.0[at] & other.0[at];
+            at += 1;
+        }
+        Self(words)
     }
 
-    /// Its bits.
+    /// Its words, the bit of slot `n` in word `n / 64`.
     #[must_use]
-    pub const fn bits(self) -> u64 {
+    pub const fn words(self) -> [u64; LIST_WORDS] {
         self.0
     }
 
-    /// The set of `bits`, as [`Lists::bits`] gives them.
+    /// The set of `words`, as [`Lists::words`] gives them.
     #[must_use]
-    pub const fn from_bits(bits: u64) -> Self {
-        Self(bits)
+    pub const fn from_words(words: [u64; LIST_WORDS]) -> Self {
+        Self(words)
+    }
+
+    /// Calls `each` with every slot it names, lowest first, until `each`
+    /// returns false; false then, true when every slot was seen.
+    pub fn every(self, mut each: impl FnMut(usize) -> bool) -> bool {
+        for (index, &word) in self.0.iter().enumerate() {
+            let mut bits = word;
+            // At most one turn per bit: each clears one.
+            for _ in 0..64 {
+                if bits == 0 {
+                    break;
+                }
+                if !each(index * 64 + bits.trailing_zeros() as usize) {
+                    return false;
+                }
+                bits &= bits - 1;
+            }
+        }
+        true
     }
 }
 
 impl BitOr for Lists {
     type Output = Self;
 
-    fn bitor(self, other: Self) -> Self {
-        Self(self.0 | other.0)
+    fn bitor(mut self, other: Self) -> Self {
+        self |= other;
+        self
     }
 }
 
 impl BitOrAssign for Lists {
     fn bitor_assign(&mut self, other: Self) {
-        self.0 |= other.0;
+        for (word, theirs) in self.0.iter_mut().zip(other.0) {
+            *word |= theirs;
+        }
     }
 }
 
@@ -225,35 +261,22 @@ impl Holders {
         if stamp.epoch > self.latest {
             return false;
         }
-        let mut lists = stamp.lists.and(self.held).bits();
-        // At most one turn per list: each clears one bit.
-        for _ in 0..LISTS {
-            if lists == 0 {
-                break;
-            }
-            let slot = lists.trailing_zeros() as usize;
-            if self.epochs[slot] <= stamp.epoch {
-                return false;
-            }
-            lists &= lists - 1;
-        }
-        true
+        stamp
+            .lists
+            .and(self.held)
+            .every(|slot| self.epochs[slot] > stamp.epoch)
     }
 
     /// The highest epoch at or below which no list holds a recording:
     /// what an epoch shared by the whole pool would free up to.
     #[must_use]
     pub fn oldest_held(&self) -> Option<u64> {
-        let mut lists = self.held.bits();
         let mut oldest = None::<u64>;
-        for _ in 0..LISTS {
-            if lists == 0 {
-                break;
-            }
-            let epoch = self.epochs[lists.trailing_zeros() as usize];
+        self.held.every(|slot| {
+            let epoch = self.epochs[slot];
             oldest = Some(oldest.map_or(epoch, |o| o.min(epoch)));
-            lists &= lists - 1;
-        }
+            true
+        });
         oldest
     }
 }
@@ -311,7 +334,16 @@ mod tests {
         let a = Stamp::new(3, Lists::of(1));
         let b = Stamp::new(8, Lists::of(5));
         assert_eq!(a.merge(b), Stamp::new(8, Lists::of(1) | Lists::of(5)));
-        assert_eq!(Lists::of(64), Lists::NONE, "past the ceiling");
+        assert_eq!(Lists::of(512), Lists::NONE, "past the ceiling");
+        assert_eq!(Lists::of(300).len(), 1, "a slot past 256");
+        assert_eq!(Lists::of(200).len(), 1, "a slot past 128");
+        assert_eq!((Lists::of(3) | Lists::of(200)).len(), 2);
+        let mut seen = Vec::new();
+        (Lists::of(70) | Lists::of(3)).every(|slot| {
+            seen.push(slot);
+            true
+        });
+        assert_eq!(seen, [3, 70], "lowest first");
         assert_eq!((Lists::of(1) | Lists::of(5)).len(), 2);
     }
 }

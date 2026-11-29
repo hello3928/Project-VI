@@ -79,6 +79,9 @@ pub(crate) struct HostPlan {
     /// The title asked for unordered access to a multisampled texture,
     /// which D3D12 refuses; the host texture is made without it.
     pub(crate) unwritable_samples: bool,
+    /// The formats its views read and write it in, when they differ from
+    /// its typeless resource format ([`formats::written_srgb`]).
+    pub(crate) views: Option<(u32, u32)>,
 }
 
 /// The host description of title texture `desc` on a host whose textures
@@ -102,7 +105,18 @@ pub(crate) fn host_desc(desc: &ResourceDesc, textures: &TextureFormats) -> HostP
         }
     }
     let target = desc.flags & (FLAG_RENDER_TARGET | FLAG_UNORDERED) != 0;
-    let (format, widening) = formats::texture_format(desc.format, depth, target, textures);
+    let (mut format, widening) = formats::texture_format(desc.format, depth, target, textures);
+    let mut views = None;
+    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+        && let Some((typeless, read, write)) = formats::written_srgb(format)
+    {
+        tracing::debug!(
+            format,
+            "an sRGB texture written through views: its writes are UNORM"
+        );
+        format = typeless;
+        views = Some((read, write));
+    }
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION(desc.dimension.cast_signed()),
         Alignment: 0,
@@ -122,6 +136,7 @@ pub(crate) fn host_desc(desc: &ResourceDesc, textures: &TextureFormats) -> HostP
         desc,
         widening,
         unwritable_samples,
+        views,
     }
 }
 
@@ -282,6 +297,10 @@ pub(crate) fn make_home(
             footprint.surface,
             plan.widening,
         );
+        let made = made.map(|t| match plan.views {
+            Some((read, write)) => t.with_view_formats(read, write),
+            None => t,
+        });
         made.map(|t| if written_depth { t.with_twin() } else { t })
     };
     let first = match make(&plan.desc) {

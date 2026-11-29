@@ -21,6 +21,11 @@
 //! * [`network`]: networking, initialised and offline;
 //! * [`package`]: the title's own installation, complete;
 //! * [`local_storage`]: persistent local storage, a drive of its own;
+//! * [`game_save`]: the user's game saves, kept on the host
+//!   ([`saves`]);
+//! * [`store`]: the game's licence, full and active, and a store that is
+//!   offline;
+//! * [`features`]: which of these areas there are;
 //! * [`display`]: HDR, which is off;
 //! * [`system`]: the console's identity, a retail sandbox, and the
 //!   title's id.
@@ -36,6 +41,8 @@
 
 pub(crate) mod async_call;
 pub(crate) mod display;
+pub(crate) mod features;
+pub(crate) mod game_save;
 pub(crate) mod local_storage;
 pub(crate) mod manifest;
 pub(crate) mod network;
@@ -43,6 +50,8 @@ pub(crate) mod object;
 pub(crate) mod package;
 pub(crate) mod pool;
 pub(crate) mod queue;
+pub(crate) mod saves;
+pub(crate) mod store;
 pub(crate) mod system;
 pub(crate) mod task_api;
 pub(crate) mod user;
@@ -158,6 +167,9 @@ fn interfaces() -> impl Iterator<Item = &'static Interface> {
         .chain(&network::INTERFACES)
         .chain(&package::INTERFACES)
         .chain(&local_storage::INTERFACES)
+        .chain(&store::INTERFACES)
+        .chain(&game_save::INTERFACES)
+        .chain(&features::INTERFACES)
         .chain(&display::INTERFACES)
         .chain(&system::INTERFACES)
 }

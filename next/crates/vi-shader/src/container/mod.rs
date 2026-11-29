@@ -7,7 +7,8 @@
 //! stage ([`native`]). Containers made by another compiler carry an `ACCC`
 //! part instead, holding one `FSPX` compute program ([`fspx`]). The `ISG1`,
 //! `OSG1` and `PSG1` parts are the signatures the stage data's rows refer
-//! to ([`signature`]).
+//! to ([`signature`]). Programs the title passes as bare machine code with
+//! register blobs, outside any container, are read by [`raw`].
 //!
 //! The layouts are as observed in shipped titles, written down in the old
 //! translator (`crates/pvi-shader/src/native.rs`); fields not established
@@ -19,6 +20,7 @@ pub mod dxbc;
 pub mod fspx;
 mod inflate;
 pub mod native;
+pub mod raw;
 pub mod signature;
 mod stage_data;
 

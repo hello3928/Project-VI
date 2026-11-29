@@ -77,7 +77,7 @@ The title's own x86-64 code runs unchanged inside our process. Project VI suppli
 
 Project VI is being rewritten from scratch in [`next/`](next/), designed around what the current runtime taught us. The central change: the CPU and the GPU share **one copy** of the game's memory, so the shadow copies, change tracking and copy-back that cost the current runtime most of its frame time and gigabytes of memory are gone. Every line follows a strict [coding standard](next/docs/coding-standard.md) in the spirit of NASA/JPL's *Power of Ten*: no recursion, bounded loops, no allocation on hot paths, no leaks. See [next/docs/architecture.md](next/docs/architecture.md).
 
-*As of 2026-11-29, on an RTX 3060 (driver 616.92) and title 1.0.2.1. About 107,000 lines of Rust and 848 tests, all passing under `clippy -D warnings` with pedantic lints.*
+*As of 2026-11-29, on an RTX 3060 (driver 616.92) and title 1.0.2.1. About 107,000 lines of Rust and 900 tests, all passing under `clippy -D warnings` with pedantic lints.*
 
 ### Milestones
 
@@ -89,7 +89,7 @@ Project VI is being rewritten from scratch in [`next/`](next/), designed around 
 | M3 | Boot: the title runs to its first window | ✅ | The title runs its frame loop and presents steadily at about 29 fps (3,298 frames over 113 s, no device removal), crash-free over 12 runs in a row |
 | M4 | Shaders: translate the title's programs | 🟡 | Decode 100 %, structuring 96.5 %, HLSL that DXC validates 81.4 % (below) |
 | M5 | First frames: menus at 30 fps | ✅ | The title's first menu screen shows after its first scene load, which now comes 8 to 12 s in (it took 2.5 to 3 minutes at 6 fps), and holds the title's 30 fps: frames 33.3 ms at the median and 33.6 ms at the 90th percentile, 20 ms of each spent waiting for the frame clock, 21 draws and a compute dispatch a frame (`PVI_FRAME_TIMING`, 3 runs). 6-minute runs end with no crash or exception, teardown included. What it took is in `next/docs/textures.md` ("Why the presented frame was black"); page mappings into the tiled heap are made in title memory |
-| M6 | The world, measured against the current runtime | ❌ | |
+| M6 | The world, measured against the current runtime | 🟡 | With presses from `PVI_INPUT_SCRIPT`, the title gets through every first-boot screen (intro video, settings, legal notices, privacy and terms) at 30 fps with its text whole, saves its settings (game saves), and from then on boots straight into its first load and the opening scene, about 100 s in, whose audio plays. 400-second runs there end only at Ctrl+C, with no device removal or exception, teardown included, at about 13 GiB of private memory. The scene presents black at 3 to 5 fps (frames 180 to 260 ms): about 25,000 of its draws and dispatches a second have no host pipeline (refused shader programs, and mesh pipelines, not made yet). What it took is in `next/docs/textures.md` and the commits: computed-index sampler tables, the store, game save and feature areas, sRGB textures written through views, list upload memory, copies, queries and mesh dispatches, and a command list pool of 512 |
 | M7 | Replace the current runtime | ❌ | |
 
 ### Progress
@@ -192,6 +192,8 @@ The title caps itself at **30 fps**, so the target is **33.3 ms a frame**. Measu
 
 - [x] **Rewrite: menus at 30 fps** (M5): the first menu screen renders and holds the title's 30 fps cap
 - [ ] **Rewrite: the world** measured against the current runtime (M6)
+- [x] **Raw pipelines:** the title's 28,139 pipelines of bare machine code with register blobs (device slots 0x1c8 and 0x218, 25,450 graphics and 2,689 compute, all refused before) are made, their programs translated like container ones and bound by the same contract (`next/docs/shader-abi.md`, "Raw programs"); none is drawn on the first menu screen. `PVI_NATIVE_CENSUS=1` builds them all at boot and counts the results: 1,754 of the 8,043 distinct compute, vertex and pixel programs translate and compile, and 1,303 pipelines are made
+- [ ] **Raw pipelines, the rest:** mesh programs (12,062 of the graphics pipelines), vertex programs that fetch their vertices through the console's vertex buffer table, and the translator's refusals of the others
 - [x] **Frame-rate setting** in `pvi-next`, for testing only: `PVI_FRAME_INTERVAL=60` (any rate from 10 to 1000) or `uncapped` replaces the title's 30 fps, since the frame clock it waits on is ours. The title's physics follow its frame rate, so anything but 30 runs the game faster or slower
 - [ ] **Exact cross-half compute on 32-lane GPUs:** the 345 programs that exchange across the halves, translated exactly instead of refused or approximated
 - [ ] **Video memory growth** over long sessions: find what grows and fix it
@@ -327,6 +329,7 @@ The on/off switches (`...=1`) are off when unset or set to `0`.
 | `PVI_WATCH=<rva>,...` | logs a title u32 when it changes |
 | `PVI_POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
 | `PVI_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
+| `PVI_INPUT_SCRIPT=<file>` | `pvi-next`: pad 0 is a virtual pad, connected from the start, that plays the file: one `<seconds> <control> [<hold ms>]` per line, `#` comments. Seconds count from the title's first `GameInputCreate`; the hold is 150 ms unless given. Controls: `A B X Y MENU VIEW UP DOWN LEFT RIGHT LB RB L3 R3 LT RT`, and sticks pushed fully, `LUP LDOWN LLEFT LRIGHT RUP RDOWN RLEFT RRIGHT`. Each step is logged as it starts. Nothing reaches the desktop. The file must lie outside the repository |
 | `PVI_CRASH_BREAKPOINTS=1` | appends first-chance breakpoints to `crashes.log`, including ones a handler may recover from |
 | `PVI_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `PVI_CAPTURE=<dir>` | saves presented frames (powers of two, or `PVI_CAPTURE_FRAMES=<list>`) |

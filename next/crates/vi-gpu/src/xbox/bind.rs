@@ -15,9 +15,13 @@
 //!    writes one (its interface marks them written). A buffer a view shows
 //!    whose home is a copy (`crate::buffer`) is noted for the list, which
 //!    copies it in when it is submitted, as it does a vertex buffer's; a
-//!    texture is moved to the state the view needs. Views and samplers read at
-//!    computed indices are not made here: the program reads what the slot
-//!    table holds (zeros for a view no draw made), counted;
+//!    texture is moved to the state the view needs. A sampler table read
+//!    at computed indices is made whole, from its base to the heap's end
+//!    (at most [`MAX_COMPUTED_SAMPLERS`]), once per recording
+//!    ([`SamplerTables`]): sampler heaps are small, and a sampler the
+//!    program reads unmade would sample zeros. Views read at computed
+//!    indices are not made here: the program reads what the slot table
+//!    holds (zeros for a view no draw made), counted;
 //! 3. its user data is bound: root constants for compute, a root CBV in
 //!    the user-data ring for the other stages;
 //! 4. its host constants: the page table's base, the draw's first vertex
@@ -138,6 +142,7 @@ pub(crate) fn bind(
             stamp: recording.stamp(),
             textures: &mut draw.textures,
             copied: &mut copied,
+            sampler_tables: &mut draw.sampler_tables,
         };
         let data = program_data(gpu, uses, interface, args, &heaps)?;
         for key in copied.take() {
@@ -190,13 +195,53 @@ fn set_root_signature(gpu: &Gpu, list: &ID3D12GraphicsCommandList, set: StageSet
 }
 
 /// Where a draw's views are used: its list, what the recording stamps
-/// what it uses with, the states it put textures in, and the buffers with
-/// copied homes its views read (copied in when the list is submitted).
+/// what it uses with, the states it put textures in, the buffers with
+/// copied homes its views read (copied in when the list is submitted), and
+/// the sampler tables the recording has made whole.
 struct Uses<'a> {
     list: &'a ID3D12GraphicsCommandList,
     stamp: Stamp,
     textures: &'a mut TextureStates,
     copied: &'a mut CopiedViews,
+    sampler_tables: &'a mut SamplerTables,
+}
+
+/// The most samplers a table read at computed indices makes: D3D12's
+/// limit for a shader-visible sampler heap.
+pub(crate) const MAX_COMPUTED_SAMPLERS: u32 = 2_048;
+
+/// The most sampler tables one recording notes as made; past them, a
+/// further table is made again at each draw that reads it.
+pub(crate) const MAX_LIST_SAMPLER_TABLES: usize = 8;
+
+/// The sampler tables read at computed indices that one recording has
+/// made whole, each a title heap and the table's first index: its later
+/// draws skip them. A sampler the title rewrites in such a table within
+/// the recording is not seen until the next one.
+#[derive(Debug, Default)]
+pub(crate) struct SamplerTables {
+    made: [Option<(TitleHeapId, u32)>; MAX_LIST_SAMPLER_TABLES],
+}
+
+impl SamplerTables {
+    /// Whether the table at `base` of `heap` is still to be made in this
+    /// recording; it is noted as made. True every time once
+    /// [`MAX_LIST_SAMPLER_TABLES`] are noted.
+    pub(crate) fn first_use(&mut self, heap: TitleHeapId, base: u32) -> bool {
+        let key = Some((heap, base));
+        if self.made.contains(&key) {
+            return false;
+        }
+        if let Some(free) = self.made.iter_mut().find(|m| m.is_none()) {
+            *free = key;
+        }
+        true
+    }
+
+    /// Forgets every table, for a new recording.
+    pub(crate) fn clear(&mut self) {
+        self.made = [None; MAX_LIST_SAMPLER_TABLES];
+    }
 }
 
 /// The most buffers with copied homes one draw's views are noted for;
@@ -291,11 +336,14 @@ fn program_data(
     }
     for sampler in &interface.samplers {
         let heap = heaps.samplers.as_ref().ok_or(Unbound::NoHeap("sampler"))?;
+        let table = base(sampler.table_dword);
         let Some(at) = sampler.index else {
-            computed += 1;
+            if uses.sampler_tables.first_use(heap.cached, table) {
+                reference_sampler_table(gpu, heap, table, uses.stamp);
+            }
             continue;
         };
-        let index = base(sampler.table_dword).wrapping_add(at);
+        let index = table.wrapping_add(at);
         if let Err(error) = reference_sampler(gpu, heap, index, uses.stamp) {
             gpu.note_unmade(&error);
         }
@@ -380,6 +428,23 @@ pub(crate) fn reference_view(
         Err(error) => {
             cache.abandon(&claim);
             Err(error)
+        }
+    }
+}
+
+/// Makes every sampler of the table at `base` of title heap `heap`, to
+/// the heap's end and at most [`MAX_COMPUTED_SAMPLERS`], for the recording
+/// `stamp` names: a program that indexes the table by a computed index
+/// may read any of them. Stops at the first that cannot be made (counted).
+fn reference_sampler_table(gpu: &Gpu, heap: &TitleHeap, base: u32, stamp: Stamp) {
+    let end = heap
+        .span
+        .count
+        .min(base.saturating_add(MAX_COMPUTED_SAMPLERS));
+    for index in base..end {
+        if let Err(error) = reference_sampler(gpu, heap, index, stamp) {
+            gpu.note_unmade(&error);
+            return;
         }
     }
 }

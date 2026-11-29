@@ -30,12 +30,10 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use crate::descriptor::host::component_mapping;
 use crate::descriptor::{ImageKind, ImageView};
 use crate::texture::HostTexture;
-use crate::xbox::formats;
 
-/// The format `texture`'s views read it in.
+/// The format `texture`'s shader resource views read it in.
 fn view_format(texture: &HostTexture) -> DXGI_FORMAT {
-    let resource = u32::try_from(texture.desc().Format.0).unwrap_or(0);
-    DXGI_FORMAT(formats::read_view_format(resource).cast_signed())
+    DXGI_FORMAT(texture.read_format().cast_signed())
 }
 
 /// The mips and slices `view` shows of `texture`.
@@ -210,7 +208,7 @@ pub(crate) fn uav(
         other => return Err(other.0),
     };
     Ok(D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: view_format(texture),
+        Format: DXGI_FORMAT(texture.write_format().cast_signed()),
         ViewDimension: dimension,
         Anonymous: union,
     })
@@ -314,6 +312,67 @@ mod tests {
                     dest,
                 );
             }
+        }
+        assert!(device.removed_reason().is_none());
+    }
+
+    #[test]
+    fn an_srgb_image_written_through_views_is_typeless_and_written_as_unorm() {
+        let Ok(device) = HostDevice::new(AdapterChoice::Hardware) else {
+            return;
+        };
+        // A title texture of R8G8B8A8_UNORM_SRGB with unordered access
+        // (the title's flag 4): D3D12 removes the device for an sRGB
+        // unordered access view.
+        let title = crate::xbox::layout::ResourceDesc {
+            dimension: 3,
+            width: 16,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 29,
+            sample_count: 1,
+            flags: 4,
+            ..Default::default()
+        };
+        let all = crate::device::TextureFormats::ALL;
+        let plan = crate::xbox::textures::host_desc(&title, &all);
+        assert_eq!((plan.desc.Format.0, plan.views), (27, Some((29, 28))));
+        let made = HostTexture::new(device.device(), &plan.desc, 0x1_0000, 1024, None, None);
+        let texture = made.unwrap().with_view_formats(29, 28);
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 2,
+            ..Default::default()
+        };
+        // SAFETY: a CPU-only heap on a live device.
+        let heap: ID3D12DescriptorHeap =
+            unsafe { device.device().CreateDescriptorHeap(&raw const heap_desc) }.unwrap();
+        // SAFETY: the start of a live heap.
+        let dest: D3D12_CPU_DESCRIPTOR_HANDLE =
+            unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let (read, write) = (
+            srv(&image(ImageKind::Tex2d), &texture),
+            uav(&image(ImageKind::Tex2d), &texture).unwrap(),
+        );
+        assert_eq!((read.Format.0, write.Format.0), (29, 28));
+        // SAFETY: a view of a live texture into a live CPU-only heap.
+        unsafe {
+            device.device().CreateShaderResourceView(
+                texture.resource(),
+                Some(&raw const read),
+                dest,
+            );
+        }
+        // SAFETY: a view of a live texture made to allow it, into a live
+        // CPU-only heap.
+        unsafe {
+            device.device().CreateUnorderedAccessView(
+                texture.resource(),
+                None::<&ID3D12Resource>,
+                Some(&raw const write),
+                dest,
+            );
         }
         assert!(device.removed_reason().is_none());
     }

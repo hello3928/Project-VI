@@ -8,7 +8,8 @@ use windows_sys::core::GUID;
 use super::async_call::AsyncBlock;
 use super::object::{AreaObject, This, method};
 use super::{
-    display, gdk, local_storage, network, package, query_api_impl, system, task_api, user,
+    display, features, gdk, local_storage, network, package, query_api_impl, store, system,
+    task_api, user,
 };
 use crate::com::{E_ABORT, E_FAIL, E_NOT_SUFFICIENT_BUFFER, E_NOTIMPL, HRESULT, S_OK};
 
@@ -315,4 +316,126 @@ fn the_system_area_reports_a_retail_console_and_the_title_id() {
     let mut id = 1;
     assert_eq!(slot::<TitleId>(title, 0x18)(title, &raw mut id), S_OK);
     assert_eq!(id, gdk().manifest().title_id);
+}
+
+#[test]
+fn the_game_is_licensed_full_and_active() {
+    type Context = extern "system" fn(This, usize, *mut usize) -> HRESULT;
+    type Begin = extern "system" fn(This, usize, *mut AsyncBlock) -> HRESULT;
+    type Result = extern "system" fn(This, *mut AsyncBlock, *mut store::GameLicense) -> HRESULT;
+    let area = query(store::PROVIDER, store::IID_2026);
+    let mut context = 0;
+    assert_eq!(slot::<Context>(area, 0x18)(area, 0, &raw mut context), S_OK);
+    assert_ne!(context, 0);
+    let mut block = AsyncBlock::on(0);
+    assert_eq!(
+        slot::<Begin>(area, 0xe0)(area, context, &raw mut block),
+        S_OK
+    );
+    assert_eq!(wait(&mut block), S_OK);
+    let mut license = std::mem::MaybeUninit::<store::GameLicense>::zeroed();
+    let result = slot::<Result>(area, 0xe8);
+    assert_eq!(result(area, &raw mut block, license.as_mut_ptr()), S_OK);
+    // SAFETY: written by the call.
+    let license = unsafe { license.assume_init() };
+    assert_eq!((license.is_active, license.is_trial), (1, 0));
+    assert_eq!(license.expiration, 0);
+    let sku_len = license.sku_store_id.iter().position(|&b| b == 0).unwrap();
+    assert!(license.sku_store_id[..sku_len].ends_with(b"/0010"));
+    assert!(!gdk().tasks().is_filed(&raw mut block));
+}
+
+#[test]
+fn only_the_games_own_package_is_licensed() {
+    type Acquire = extern "system" fn(This, usize, *const u8, *mut AsyncBlock) -> HRESULT;
+    type Result = extern "system" fn(This, *mut AsyncBlock, *mut usize) -> HRESULT;
+    type Valid = extern "system" fn(This, usize) -> u8;
+    let area = query(store::PROVIDER, store::DURABLES_IID);
+    let licensed = |offset: usize, id: &[u8]| {
+        let mut block = AsyncBlock::on(0);
+        let begin = slot::<Acquire>(area, offset);
+        assert_eq!(begin(area, 1, id.as_ptr(), &raw mut block), S_OK);
+        assert_eq!(wait(&mut block), S_OK);
+        let mut license = 0;
+        let result = slot::<Result>(area, offset + 8);
+        assert_eq!(result(area, &raw mut block, &raw mut license), S_OK);
+        slot::<Valid>(area, 0xb0)(area, license)
+    };
+    let ours = format!("{}\0", package::identifier());
+    assert_eq!(licensed(0xa0, ours.as_bytes()), 1);
+    assert_eq!(licensed(0xa0, b"0000ABCD-other\0"), 0);
+    assert_eq!(licensed(0x238, b"9DURABLE\0"), 0, "no durables owned");
+}
+
+#[test]
+fn entitlements_are_empty_and_the_store_service_is_offline() {
+    type Query = extern "system" fn(This, usize, u32, u32, *mut AsyncBlock) -> HRESULT;
+    type Result = extern "system" fn(This, *mut AsyncBlock, *mut usize) -> HRESULT;
+    type More = extern "system" fn(This, usize) -> u8;
+    type Begin = extern "system" fn(This, usize, *mut AsyncBlock) -> HRESULT;
+    type Count = extern "system" fn(This, *mut AsyncBlock, *mut u32) -> HRESULT;
+    let area = query(store::PROVIDER, store::IID_2026);
+    let mut block = AsyncBlock::on(0);
+    let entitled = slot::<Query>(area, 0x48);
+    assert_eq!(entitled(area, 1, 0xff, 25, &raw mut block), S_OK);
+    assert_eq!(wait(&mut block), S_OK);
+    let mut handle = 0;
+    let result = slot::<Result>(area, 0x50);
+    assert_eq!(result(area, &raw mut block, &raw mut handle), S_OK);
+    assert_eq!(slot::<More>(area, 0x80)(area, handle), 0);
+    let mut block = AsyncBlock::on(0);
+    let catalog = slot::<Query>(area, 0x28);
+    assert_eq!(catalog(area, 1, 0xff, 25, &raw mut block), S_OK);
+    assert_eq!(wait(&mut block), store::NETWORK_ERROR);
+    let result = slot::<Result>(area, 0x30);
+    assert_eq!(
+        result(area, &raw mut block, &raw mut handle),
+        store::NETWORK_ERROR
+    );
+    let mut block = AsyncBlock::on(0);
+    assert_eq!(slot::<Begin>(area, 0x1b8)(area, 1, &raw mut block), S_OK);
+    assert_eq!(wait(&mut block), store::NETWORK_ERROR);
+    let mut count = 7;
+    let updates = slot::<Count>(area, 0x1c0);
+    assert_eq!(
+        updates(area, &raw mut block, &raw mut count),
+        store::NETWORK_ERROR
+    );
+    assert_eq!(count, 7, "a failed call writes nothing");
+}
+
+#[test]
+fn the_games_store_id_names_its_package_and_no_other_does() {
+    type Identify = extern "system" fn(This, *const u8, usize, *mut u8) -> HRESULT;
+    let area = query(store::PROVIDER, store::IID_2026);
+    let identify = slot::<Identify>(area, 0x208);
+    let mut buffer = [0_u8; 64];
+    let other = b"9NOTINSTALLED\0";
+    let hr = identify(area, other.as_ptr(), buffer.len(), buffer.as_mut_ptr());
+    assert_eq!(hr, crate::com::E_INVALIDARG);
+    let store_id = &gdk().manifest().store_id;
+    if store_id.is_empty() {
+        // No manifest beside the test binary: no store id to name.
+        return;
+    }
+    let id = format!("{store_id}\0");
+    let hr = identify(area, id.as_ptr(), buffer.len(), buffer.as_mut_ptr());
+    assert_eq!(hr, S_OK);
+    let len = buffer.iter().position(|&b| b == 0).unwrap();
+    assert_eq!(&buffer[..len], package::identifier().as_bytes());
+}
+
+#[test]
+fn the_served_areas_are_the_features_available() {
+    type Available = extern "system" fn(This, u32) -> u8;
+    let area = query(features::PROVIDER, features::PROVIDER);
+    let available = slot::<Available>(area, 0x18);
+    // Task queues, users, game saves and the store are served.
+    for feature in [16, 18, 7, 14] {
+        assert_eq!(available(area, feature), 1, "feature {feature}");
+    }
+    // Accessibility, speech, threads and streaming are not.
+    for feature in [0, 13, 17, 21, 99] {
+        assert_eq!(available(area, feature), 0, "feature {feature}");
+    }
 }
