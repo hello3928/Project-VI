@@ -81,6 +81,7 @@ impl CounterLine {
             textures_twinned = held.textures.twinned,
             twins_made = held.textures.twins_made,
             ring_blocks = held.ring_blocks.0,
+            vertex_table_blocks = held.vertex_table_blocks.0,
             lists_in_flight = held.lists.in_flight,
             lists_recording = held.lists.recording,
             "{}",
