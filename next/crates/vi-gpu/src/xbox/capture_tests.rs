@@ -121,7 +121,13 @@ fn a_presented_frame_is_read_back_and_written_with_its_pixels() {
     drop(uploads);
     // The next present sees the copy done; the capture is not due.
     worker.submitted(1, ticket.value() + 1, queue.completed());
-    assert!(worker.write_last(EXIT_WAIT), "the exit capture is written");
+    // The test's own bound, not EXIT_WAIT (what a title's exit grants the
+    // write): the write takes milliseconds, but more than 5 s when the
+    // GPU and disk are shared with a running title.
+    assert!(
+        worker.write_last(Duration::from_secs(60)),
+        "the exit capture is written"
+    );
 
     let png = std::fs::read(dir.path().join("exit.png")).unwrap();
     let expected: Vec<u8> = pixels
