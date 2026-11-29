@@ -364,6 +364,7 @@ pub(super) fn lines(cx: &Cx<'_>) -> Vec<String> {
     if cx.wave_share {
         out.extend(wave_share(super::lanes::console_waves(cx)));
     }
+    out.extend(super::barrier::prelude(cx));
     out.extend(typed_views(super::emit::writes_typed_views(&cx.iface)));
     if cx.lds_used {
         let n = cx.st.lds_dwords.max(1);

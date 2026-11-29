@@ -238,7 +238,12 @@ fn seq(
                 .map(|b| b.exit)
                 .ok_or(Refusal::Inconsistent("a block without an exit"))?;
         match exit {
-            LaneExit::Stop => return cx.out.line("return;"),
+            LaneExit::Stop => {
+                for l in super::barrier::end(cx) {
+                    cx.out.line(l)?;
+                }
+                return Ok(());
+            }
             LaneExit::Goto(t) => {
                 for l in copies(cx, cur, t)? {
                     cx.out.line(&l)?;
@@ -622,9 +627,10 @@ fn branch(
 /// Opens a branch's first arm. Where wave-wide values of a split wave
 /// pass through group-shared memory, its condition goes to a variable of
 /// its own (`c<n>`), so the exchange can close the arm and open it again
-/// ([`super::lanes`]).
+/// ([`super::lanes`]); so does a program with a barrier a wave runs on a
+/// lane condition ([`super::barrier`]).
 fn open_arms(cx: &mut Cx<'_>, attr: &str, cond: &str) -> Result<(), Refusal> {
-    if !super::lanes::exchanges(cx) {
+    if !super::lanes::exchanges(cx) && !super::barrier::closes_arms(cx) {
         return cx.out.open(&format!("{attr}if ({cond}) {{"));
     }
     let var = format!("c{}", cx.arm_vars);

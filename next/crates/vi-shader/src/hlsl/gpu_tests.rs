@@ -9,8 +9,8 @@
 
 use super::gpu_host::{TITLE_BASE, TITLE_BYTES, host};
 use super::tests::{
-    DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, S_LOAD_DWORD, compile, compute, ds,
-    joined_scalar_body, lanes_program, ok, shared_tail_body, vop1_dpp,
+    DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, S_LOAD_DWORD, S_LSHR_B32, compile,
+    compute, ds, joined_scalar_body, lanes_program, ok, shared_tail_body, vop1_dpp,
 };
 use super::{HostWave, Options, Signatures, translate};
 use crate::asm::{self, Asm, EXEC, LITERAL, VCC, int, op, v};
@@ -1269,6 +1269,122 @@ fn a_scalar_joined_from_divergent_paths_is_the_waves_on_the_gpu() {
         WaveSize::Wave32,
         &ins,
         model,
+        Options::default(),
+    );
+}
+
+/// s8 = the console wave's index in a group of 32-lane waves (lane 0's
+/// thread id over 32), and SCC = s8 is not 0.
+fn wave_index_test(a: &mut Asm) {
+    a.w(asm::vop1(op::V_READFIRSTLANE_B32, 8, v(0)))
+        .w(asm::sop2(S_LSHR_B32, 8, 8, int(5)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(0)));
+}
+
+/// Wave 0 writes its a to LDS and waits at a barrier in its own branch;
+/// wave 1 waits at another and then reads what wave 0 wrote (v5).
+fn barrier_in_each_waves_branch() -> Vec<u32> {
+    const V_SUBREV_NC_U32: u32 = 0x27;
+    let mut a = Asm::new();
+    wave_index_test(&mut a);
+    a.branch(op::S_CBRANCH_SCC1, "other")
+        .i(&ds(DS_WRITE_B32, 0, 1, 2, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .branch(op::S_BRANCH, "join")
+        .label("other")
+        .w(asm::sopp(S_BARRIER, 0))
+        .w(asm::vop2(V_SUBREV_NC_U32, 6, LITERAL, 1))
+        .w(128)
+        .i(&ds(DS_READ_B32, 5, 6, 0, 0))
+        .label("join");
+    a.words()
+}
+
+/// Wave 1 ends at once; wave 0 passes its lanes' a on to the next lane
+/// twice through LDS, with three barriers between the accesses (v5).
+fn barriers_after_a_wave_ends() -> Vec<u32> {
+    const V_ADD_NC_U32: u32 = 0x25;
+    const V_AND_B32: u32 = 0x1b;
+    let mut a = Asm::new();
+    wave_index_test(&mut a);
+    a.branch(op::S_CBRANCH_SCC1, "quit")
+        .w(asm::vop2(V_ADD_NC_U32, 6, int(4), 1))
+        .w(asm::vop2(V_AND_B32, 6, LITERAL, 6))
+        .w(127)
+        .i(&ds(DS_WRITE_B32, 0, 1, 2, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .i(&ds(DS_READ_B32, 5, 6, 0, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .i(&ds(DS_WRITE_B32, 0, 1, 5, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .i(&ds(DS_READ_B32, 5, 6, 0, 0))
+        .branch(op::S_BRANCH, "done")
+        .label("quit")
+        .end()
+        .label("done");
+    a.words()
+}
+
+/// Thread 0 alone (an `if` on EXEC) writes its a to LDS and waits at a
+/// barrier, which its whole wave runs; then every lane waits at another
+/// and reads what thread 0 wrote (v5).
+fn barrier_of_the_first_thread() -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 10, EXEC))
+        .w(asm::vopc(op::V_CMPX_EQ_U32, int(0), 0))
+        .branch(op::S_CBRANCH_EXECZ, "join")
+        .i(&ds(DS_WRITE_B32, 0, 1, 2, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .label("join")
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 10))
+        .w(asm::sopp(S_BARRIER, 0))
+        .w(asm::vop1(op::V_MOV_B32, 6, int(0)))
+        .i(&ds(DS_READ_B32, 5, 6, 0, 0));
+    a.words()
+}
+
+#[test]
+fn a_barrier_one_lane_reaches_is_its_whole_waves_on_the_gpu() {
+    let ins = || [ints(161), ints(162), ints(163)];
+    check(
+        "a barrier of the first thread",
+        &barrier_of_the_first_thread(),
+        WaveSize::Wave32,
+        &ins(),
+        |_, _, _, _| Some(ints(161)[0]),
+        Options::default(),
+    );
+}
+
+#[test]
+fn barriers_the_waves_reach_apart_count_as_the_consoles_on_the_gpu() {
+    // A group of two 32-lane console waves, each a host wave of its own.
+    let ins = || [ints(151), ints(152), ints(153)];
+    let t = ok(
+        &compute(
+            lanes_program(&barrier_in_each_waves_branch()),
+            WaveSize::Wave32,
+            64,
+            512,
+        ),
+        Options::default(),
+    );
+    assert!(t.source.contains("vi_bar_end();"), "{}", t.source);
+    check(
+        "a barrier in each wave's branch",
+        &barrier_in_each_waves_branch(),
+        WaveSize::Wave32,
+        &ins(),
+        |_, _, c, i| Some(if i < 32 { c } else { ints(151)[i - 32] }),
+        Options::default(),
+    );
+    // The ended wave stores nothing: its v5 stays 0.
+    check(
+        "barriers after a wave ends",
+        &barriers_after_a_wave_ends(),
+        WaveSize::Wave32,
+        &ins(),
+        |_, _, _, i| Some(if i < 32 { ints(151)[(i + 2) % 32] } else { 0 }),
         Options::default(),
     );
 }

@@ -26,6 +26,7 @@
 //! Relies on the front end ([`crate::ir`], [`crate::structure`],
 //! [`crate::resource`]); does not compile (see [`crate::dxc`]).
 
+mod barrier;
 mod bools;
 mod emit;
 mod flow;
@@ -40,6 +41,7 @@ mod stage;
 mod text;
 mod valu;
 mod valu_ops;
+mod wave_reach;
 
 #[cfg(all(test, feature = "dxc"))]
 mod census_tests;

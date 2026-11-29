@@ -17,6 +17,7 @@ pub(super) const GLOBAL_LOAD_DWORD: u32 = 0x0c;
 pub(super) const GLOBAL_STORE_DWORD: u32 = 0x1c;
 pub(super) const V_LSHLREV_B32: u32 = 0x1a;
 pub(super) const S_BARRIER: u32 = 0x0a;
+pub(super) const S_LSHR_B32: u32 = 0x20;
 pub(super) const DS_WRITE_B32: u32 = 0x0d;
 pub(super) const DS_READ_B32: u32 = 0x36;
 pub(super) const DS_SWIZZLE_B32: u32 = 0x35;
@@ -357,7 +358,8 @@ fn lds_becomes_group_shared_memory() {
         Options::default(),
     );
     assert!(t.source.contains("groupshared uint vi_lds[128];"));
-    assert!(t.source.contains("GroupMemoryBarrierWithGroupSync"));
+    // The program writes title memory: the barrier orders it too.
+    assert!(t.source.contains("AllMemoryBarrierWithGroupSync"));
     assert_eq!(t.interface.lds_bytes, 512);
     compile(&t);
 }
@@ -666,21 +668,106 @@ fn barrier_program(branched: bool) -> NativeProgram {
 }
 
 #[test]
-fn a_mesh_barrier_the_groups_waves_may_reach_apart_is_refused() {
+fn a_mesh_barrier_the_groups_waves_reach_apart_is_counted() {
     let t = ok(&barrier_program(false), Options::default());
     assert!(t.source.contains("GroupMemoryBarrierWithGroupSync();"));
+    assert!(!t.source.contains("vi_bar_end"), "{}", t.source);
     compile(&t);
+    let t = ok(&barrier_program(true), Options::default());
+    assert!(
+        t.source.contains("vi_bar_end();\n") && t.source.contains("vi_barrier();"),
+        "{}",
+        t.source
+    );
+    compile(&t);
+}
+
+/// A mesh program of two 64-lane console waves: v0 is the thread's index
+/// in the group (`v_mbcnt` and the wave index from s3), and the lane with
+/// v0 = 0 alone waits at a first barrier (in an `if` on EXEC, as the
+/// console's output request does); then every lane waits at a second.
+fn first_lane_barrier_program() -> NativeProgram {
+    const V_MBCNT_HI_U32_B32: u32 = 0x366;
+    const V_LSHL_ADD_U32: u32 = 0x346;
+    const S_BFE_U32: u32 = 0x27;
+    let mut a = Asm::new();
+    a.i(&asm::vop3(op::V_MBCNT_LO_U32_B32, 0, [int(-1), int(0), 0]))
+        .i(&asm::vop3(V_MBCNT_HI_U32_B32, 0, [int(-1), v(0), 0]))
+        .w(asm::sop2(S_BFE_U32, 8, 3, asm::LITERAL))
+        .w(0x18 | 4 << 16)
+        .i(&asm::vop3(V_LSHL_ADD_U32, 0, [8, int(6), v(0)]))
+        .w(asm::sop1(op::S_MOV_B64, 10, EXEC))
+        .w(asm::vopc(op::V_CMPX_EQ_U32, int(0), 0))
+        .branch(op::S_CBRANCH_EXECZ, "join")
+        .w(asm::sopp(S_BARRIER, 0))
+        .label("join")
+        .w(asm::sop1(op::S_MOV_B64, EXEC, 10))
+        .w(asm::sopp(S_BARRIER, 0));
+    for k in 1..=4 {
+        a.w(asm::vop1(op::V_MOV_B32, k, int(0)));
+    }
+    a.i(&exp(12, 0xF, 1)).i(&exp(20, 1, 1)).end();
+    let mut p = mesh_of(a.words(), 0);
+    if let StageIo::Ms(m) = &mut p.io {
+        m.threads = 128;
+        m.max_vertices = 128;
+        m.max_primitives = 128;
+    }
+    p
+}
+
+#[test]
+fn a_barrier_one_lane_of_a_wave_reaches_is_run_by_its_whole_wave() {
+    let t = ok(&first_lane_barrier_program(), Options::default());
+    // Wave 0 holds the lane with index 0, wave 1 none: every thread of
+    // wave 0 waits there, outside the lane's `if`.
+    assert!(
+        t.source
+            .contains("if (((vi_gi >> 6u) == 0u && (true))) vi_barrier();"),
+        "{}",
+        t.source
+    );
+    assert!(t.source.contains("vi_bar_end();"), "{}", t.source);
+    compile(&t);
+}
+
+/// A compute program of two 32-lane console waves whose wave 0 waits at
+/// a barrier in a branch on `v2 > v4`, a lane condition.
+fn lane_barrier_program() -> NativeProgram {
+    let mut a = Asm::new();
+    a.w(asm::vop1(op::V_READFIRSTLANE_B32, 8, v(0)))
+        .w(asm::sop2(S_LSHR_B32, 8, 8, int(5)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(0)))
+        .branch(op::S_CBRANCH_SCC1, "end")
+        .w(asm::vopc(op::V_CMP_GT_F32, v(2), 4))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B32, 6, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "join")
+        .w(asm::sopp(S_BARRIER, 0))
+        .label("join")
+        .w(asm::sop2(op::S_OR_B32, EXEC, EXEC, 6))
+        .label("end");
+    compute(lanes_program(&a.words()), WaveSize::Wave32, 64, 0)
+}
+
+#[test]
+fn a_barrier_a_waves_lanes_reach_apart_is_refused_where_the_group_reaches_it_apart() {
     let r = translate(
-        &barrier_program(true),
+        &lane_barrier_program(),
         Signatures::default(),
         &Options::default(),
     );
     assert_eq!(
         r.map(|_| ()),
         Err(Refusal::Flow(
-            "a group barrier the group's waves may reach apart"
+            "a group barrier the waves reach apart, which a wave's lanes reach apart"
         ))
     );
+    // A group of one wave has no other wave to count.
+    let mut one = lane_barrier_program();
+    if let StageIo::Cs(c) = &mut one.io {
+        c.threads = [32, 1, 1];
+    }
+    compile(&ok(&one, Options::default()));
 }
 
 /// The (semantic, index, register) of each element of signature part

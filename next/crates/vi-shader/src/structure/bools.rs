@@ -473,6 +473,54 @@ impl Bools {
         Err(TooComplex)
     }
 
+    /// `a` with every atom `quantified` picks quantified away (`∃`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Bools::and`].
+    pub fn exists_atoms(
+        &mut self,
+        a: Bool,
+        quantified: &dyn Fn(&Atom) -> bool,
+    ) -> Result<Bool, TooComplex> {
+        let mut done: HashMap<Bool, Bool> = HashMap::new();
+        let mut tasks: Vec<(Bool, bool)> = vec![(a, false)];
+        let mut results: Vec<Bool> = Vec::new();
+        for _ in 0..MAX_STEPS {
+            let Some((b, made)) = tasks.pop() else {
+                return results.pop().ok_or(TooComplex);
+            };
+            let Some(n) = self.node(b) else {
+                results.push(b);
+                continue;
+            };
+            if !made {
+                if let Some(&r) = done.get(&b) {
+                    results.push(r);
+                    continue;
+                }
+                tasks.push((b, true));
+                tasks.push((n.hi, false));
+                tasks.push((n.lo, false));
+                continue;
+            }
+            let hi = results.pop().ok_or(TooComplex)?;
+            let lo = results.pop().ok_or(TooComplex)?;
+            let gone = self
+                .atoms
+                .get(usize::try_from(n.var).unwrap_or(usize::MAX))
+                .is_some_and(quantified);
+            let r = if gone {
+                self.or(lo, hi)?
+            } else {
+                self.make(n.var, lo, hi)?
+            };
+            done.insert(b, r);
+            results.push(r);
+        }
+        Err(TooComplex)
+    }
+
     /// Whether `a` tests only atoms that are the same in every lane.
     #[must_use]
     pub fn is_uniform(&self, a: Bool) -> bool {
@@ -556,5 +604,24 @@ mod tests {
         assert_eq!(b.and(e1, e2).unwrap(), Bool::FALSE);
         assert!(b.is_uniform(u) && !b.is_uniform(xu));
         assert!(b.is_uniform(Bool::TRUE));
+    }
+
+    #[test]
+    fn quantifying_chosen_atoms_keeps_the_others() {
+        let mut bs = Bools::new();
+        let (first, second, scc) = atoms(&mut bs);
+        let both = bs.and(first, second).unwrap();
+        let either = bs.or(both, scc).unwrap();
+        let only_first = |a: &Atom| *a == Atom::Lane(ValueId(1));
+        // ∃first (first·second + scc) = second + scc.
+        let want = bs.or(second, scc).unwrap();
+        assert_eq!(bs.exists_atoms(either, &only_first).unwrap(), want);
+        let not_first = bs.not(first).unwrap();
+        let contradiction = bs.and(first, not_first).unwrap();
+        assert_eq!(
+            bs.exists_atoms(contradiction, &only_first).unwrap(),
+            Bool::FALSE
+        );
+        assert_eq!(bs.exists_atoms(either, &|_| false).unwrap(), either);
     }
 }
