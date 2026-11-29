@@ -527,17 +527,16 @@ pub(crate) fn copy_buffers(
         with_recording(this, |recording, draw| {
             draw.touch_copied(to, &to_host);
             draw.touch_copied(from, &from_host);
+            let (to, from) = (
+                to_host.place(dst_offset, bytes),
+                from_host.place(src_offset, bytes),
+            );
             recording.command(CommandKind::Copy, ShaderHashes::default(), |l| {
                 // SAFETY: a copy between live host buffers, inside both
-                // title buffers (checked above).
+                // title buffers (checked above), each range where its
+                // home holds it.
                 unsafe {
-                    l.CopyBufferRegion(
-                        to_host.resource(),
-                        to_host.offset() + dst_offset,
-                        from_host.resource(),
-                        from_host.offset() + src_offset,
-                        bytes,
-                    );
+                    l.CopyBufferRegion(to.resource, to.offset, from.resource, from.offset, bytes);
                 }
             });
         });

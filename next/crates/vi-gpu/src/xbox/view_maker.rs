@@ -105,11 +105,12 @@ impl<'a> TitleViews<'a> {
         let Some(end) = offset.checked_add(buffer_bytes(view)) else {
             return false;
         };
-        let first = host.offset() + offset;
-        if !first.is_multiple_of(element) || end > host.bytes() {
+        if end > host.bytes() {
             return false;
         }
-        let resource = host.resource();
+        let Some((resource, first)) = whole_elements(host, offset, end - offset, element) else {
+            return false;
+        };
         if self.access.writes() {
             let Some(mut uav) = buffer_uav_desc(view) else {
                 return false;
@@ -157,12 +158,14 @@ impl<'a> TitleViews<'a> {
         let Some((format, elements, bytes)) = typed_shape(self.gpu, view, writes)? else {
             return Ok(false);
         };
-        let first = host.offset() + offset;
         let end = offset.saturating_add(u64::from(elements) * u64::from(bytes));
-        if !first.is_multiple_of(u64::from(bytes)) || end > host.bytes() {
+        if end > host.bytes() {
             return Ok(false);
         }
-        let resource = host.resource();
+        let Some((resource, first)) = whole_elements(host, offset, end - offset, u64::from(bytes))
+        else {
+            return Ok(false);
+        };
         if writes {
             let mut uav = typed_uav_desc(format, elements);
             uav.Anonymous.Buffer.FirstElement = first / u64::from(bytes);
@@ -187,6 +190,25 @@ impl<'a> TitleViews<'a> {
         }
         Ok(true)
     }
+}
+
+/// The host resource holding bytes `offset..offset + len` of the buffer
+/// whose home is `host`, and their first byte in it, when that is a whole
+/// number of `element`s (a view counts in elements): where the home
+/// places the range, else, for a paged home's run, the home's whole
+/// resource (its copy, used from then on).
+fn whole_elements(
+    host: &BufferHome,
+    offset: u64,
+    len: u64,
+    element: u64,
+) -> Option<(&ID3D12Resource, u64)> {
+    let placed = host.place(offset, len);
+    if placed.offset.is_multiple_of(element) {
+        return Some((placed.resource, placed.offset));
+    }
+    let first = host.offset() + offset;
+    (placed.zero_copy && first.is_multiple_of(element)).then(|| (host.resource(), first))
 }
 
 /// The DXGI format, element count and element bytes of a typed view of

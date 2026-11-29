@@ -5,8 +5,12 @@
 //! it opened as a heap, at the buffer's offset ([`crate::section`]). The
 //! GPU reads and writes the bytes the CPU sees; nothing is copied.
 //!
-//! Where that cannot be (memory that is not one committed mapping), the
-//! buffer gets a [`HostBuffer`] instead: a buffer of the same size in a
+//! A buffer in the title's physical pages, one view per page, opens as no
+//! heap; its pages are opened in runs instead, a heap per run of
+//! consecutive pages of one section, with a copy for ranges no run holds
+//! whole (`crate::paged`).
+//!
+//! Where neither can be, the buffer gets a [`HostBuffer`] instead: a buffer of the same size in a
 //! custom heap of system memory (write-back, L0, which shaders may read
 //! and write, the way they would a section), mapped once, into which
 //! [`HostBuffer::copy_in`] copies the title's bytes before a submission
@@ -26,6 +30,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use crate::error::{GpuError, Result};
+use crate::paged::{PagedBuffer, Placed};
 use crate::section::SectionBuffer;
 
 /// The largest title buffer given a host copy (D3D12's buffer limit on
@@ -47,15 +52,21 @@ pub enum BufferHome {
     },
     /// A copy, filled before each submission that uses it.
     Copied(Arc<HostBuffer>),
+    /// In the title's physical pages, a heap per run of them, with a copy
+    /// for what no run holds whole (`crate::paged`).
+    Paged(Arc<PagedBuffer>),
 }
 
 impl BufferHome {
-    /// The host resource commands name.
+    /// The host resource that holds the whole buffer, which commands name
+    /// when they do not ask for a range ([`BufferHome::place`]): for a
+    /// paged home its copy, which is used, and so copied in, from then on.
     #[must_use]
     pub fn resource(&self) -> &ID3D12Resource {
         match self {
             Self::Section { buffer, .. } => buffer.resource(),
             Self::Copied(host) => host.resource(),
+            Self::Paged(paged) => paged.copy().resource(),
         }
     }
 
@@ -64,7 +75,7 @@ impl BufferHome {
     pub fn offset(&self) -> u64 {
         match self {
             Self::Section { offset, .. } => *offset,
-            Self::Copied(_) => 0,
+            Self::Copied(_) | Self::Paged(_) => 0,
         }
     }
 
@@ -74,10 +85,13 @@ impl BufferHome {
         match self {
             Self::Section { bytes, .. } => *bytes,
             Self::Copied(host) => host.bytes(),
+            Self::Paged(paged) => paged.bytes(),
         }
     }
 
-    /// The host GPU address of byte `offset` of the title buffer.
+    /// The host GPU address of byte `offset` of the title buffer in
+    /// [`BufferHome::resource`] (for a paged home, its copy, used from
+    /// then on).
     #[must_use]
     pub fn gpu_address(&self, offset: u64) -> u64 {
         match self {
@@ -89,26 +103,57 @@ impl BufferHome {
                 .gpu_address(buffer.base() + start + offset)
                 .unwrap_or(0),
             Self::Copied(host) => host.gpu_address(offset),
+            Self::Paged(paged) => paged.copy().gpu_address(offset),
         }
     }
 
-    /// Whether the GPU reads the title's own bytes (no copy in).
+    /// Where the title buffer's bytes `offset..offset + len` are on the
+    /// host: for a paged home the run that holds them all, else its copy
+    /// (used from then on); for the others, [`BufferHome::resource`].
+    #[must_use]
+    pub fn place(&self, offset: u64, len: u64) -> Placed<'_> {
+        match self {
+            Self::Paged(paged) => paged.place(offset, len),
+            Self::Section { .. } | Self::Copied(_) => Placed {
+                resource: self.resource(),
+                offset: self.offset() + offset,
+                gpu: self.gpu_address(offset),
+                zero_copy: self.is_zero_copy(),
+            },
+        }
+    }
+
+    /// Whether the GPU reads the title's own bytes wherever it reads the
+    /// buffer (no copy in). A paged home is not: a range across its runs
+    /// is read from its copy.
     #[must_use]
     pub fn is_zero_copy(&self) -> bool {
         matches!(self, Self::Section { .. })
     }
 
-    /// Copies the title's bytes in, for a copied home; the bytes copied
-    /// (0 for a section home, which needs none).
+    /// The copy a submission that uses the buffer fills first: a copied
+    /// home's, or a paged home's once something uses it.
+    #[must_use]
+    pub fn copy_to_fill(&self) -> Option<&Arc<HostBuffer>> {
+        match self {
+            Self::Section { .. } => None,
+            Self::Copied(host) => Some(host),
+            Self::Paged(paged) => paged.used_copy(),
+        }
+    }
+
+    /// Copies the title's bytes in, for a copied home or a paged home
+    /// whose copy is used; the bytes copied (0 for the others, which need
+    /// none).
     ///
     /// # Safety
     /// As [`HostBuffer::copy_in`]: the title memory is still alive.
     #[must_use]
     pub unsafe fn copy_in(&self) -> u64 {
-        match self {
-            Self::Section { .. } => 0,
+        match self.copy_to_fill() {
             // SAFETY: promised by the caller.
-            Self::Copied(host) => unsafe { host.copy_in(0, host.bytes()) },
+            Some(host) => unsafe { host.copy_in(0, host.bytes()) },
+            None => 0,
         }
     }
 }
