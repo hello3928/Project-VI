@@ -221,3 +221,44 @@ fn a_raw_views_offsets_add_its_bases_bytes_past_a_16_byte_boundary() {
     assert!(t.interface.page_table);
     compile(&t);
 }
+
+#[test]
+fn a_buffer_descriptor_the_code_builds_from_a_table_entrys_words_reads_them() {
+    // The raw view at entry 2 in s[20:23], read as it is by an
+    // s_buffer_load_dword and copied to s[24:27] with dword 2 (the record
+    // count) times dword 1's stride, at least 1: dwords of two origins, a
+    // descriptor the code builds, which reads the entry's words as data,
+    // through the page table at the heap's address. Before, they had no
+    // value ("a value read before it has a form").
+    const S_MAX_U32: u32 = 0x09;
+    const S_MUL_I32: u32 = 0x26;
+    const S_BFE_U32: u32 = 0x27;
+    let mut a = tables();
+    a.i(&asm::smem(op::S_LOAD_DWORDX4, 20, 0, 0x40))
+        .i(&asm::smem(op::S_BUFFER_LOAD_DWORD, 8, 20, 0))
+        .w(asm::sop2(S_BFE_U32, 10, 21, asm::LITERAL))
+        .w(16 | 14 << 16)
+        .w(asm::sop2(S_MAX_U32, 10, 10, int(1)))
+        .w(asm::sop2(S_MUL_I32, 26, 22, 10))
+        .w(asm::sop1(op::S_MOV_B64, 24, 20))
+        .w(asm::sop1(op::S_MOV_B32, 27, 23))
+        .i(&asm::mubuf(op::BUFFER_LOAD_DWORD, 4, 0, 24, NULL))
+        .w(asm::vop1(op::V_MOV_B32, 5, 8));
+    for r in 6..8 {
+        a.w(asm::vop1(op::V_MOV_B32, r, int(0)));
+    }
+    a.i(&asm::exp_mrt0(4)).end();
+    let t = two_tables_pixel(a.words()).expect("translates");
+    let heap = |high| HostConstant::HeapAddress {
+        samplers: false,
+        high,
+    };
+    let constants: Vec<_> = t.interface.host_constants.iter().map(|c| c.1).collect();
+    assert!(
+        constants.contains(&heap(false)) && constants.contains(&heap(true)),
+        "{constants:?}\n{}",
+        t.source
+    );
+    assert!(t.interface.page_table, "{}", t.source);
+    compile(&t);
+}

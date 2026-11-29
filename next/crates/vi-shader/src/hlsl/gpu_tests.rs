@@ -9,9 +9,10 @@
 
 use super::gpu_host::{TITLE_BASE, TITLE_BYTES, host};
 use super::tests::{
-    DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, S_LOAD_DWORD, S_LSHR_B32, compile,
-    compute, ds, joined_scalar_body, joined_scalar_body64, lanes_program, ok, shared_tail_body,
-    vop1_dpp,
+    DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, S_LOAD_DWORD, S_LSHR_B32, V_LSHLREV_B32,
+    barrier_after_a_divergent_loop, compile, compute, ds, global_load, global_store,
+    joined_scalar_body, joined_scalar_body64, lanes_program, ok, shared_tail_body, vop1_dpp,
+    wave_barriers_after_a_divergent_loop,
 };
 use super::{HostWave, Options, Signatures, translate};
 use crate::asm::{self, Asm, EXEC, LITERAL, VCC, int, op, v};
@@ -1764,6 +1765,128 @@ fn barriers_the_waves_reach_apart_count_as_the_consoles_on_the_gpu() {
         |_, _, _, i| Some(if i < 32 { ints(151)[(i + 2) % 32] } else { 0 }),
         Options::default(),
     );
+}
+
+#[test]
+fn a_barrier_every_thread_reaches_after_a_divergent_loop_is_the_consoles_on_the_gpu() {
+    // Lanes leave the loop at different iterations, then meet at the
+    // barrier; each reads the count of the thread 32 on. In two 32-lane
+    // console waves that thread is in the other wave; in one split
+    // 64-lane wave, in the other half.
+    let ins = || [ints(181), ints(182), ints(183)];
+    let model: Model = |_, _, _, i| {
+        let a = ints(181)[(i + 32) % LANES];
+        Some(32 - a.leading_zeros())
+    };
+    for (name, wave64) in [("two 32-lane waves", false), ("a split 64-lane wave", true)] {
+        let wave = if wave64 {
+            WaveSize::Wave64
+        } else {
+            WaveSize::Wave32
+        };
+        check(
+            &format!("a barrier after a divergent loop, {name}"),
+            &barrier_after_a_divergent_loop(wave64),
+            wave,
+            &ins(),
+            model,
+            Options::default(),
+        );
+    }
+}
+
+#[test]
+fn barriers_behind_the_waves_scalars_after_a_divergent_loop_match_the_console_on_the_gpu() {
+    // Wave 1 reads the counts wave 0 wrote before its barrier.
+    let ins = || [ints(185), ints(186), ints(187)];
+    let model: Model = |_, _, _, i| {
+        let a = ints(185)[i % 32];
+        Some(32 - a.leading_zeros())
+    };
+    check(
+        "barriers in each wave's branch after a divergent loop",
+        &wave_barriers_after_a_divergent_loop(),
+        WaveSize::Wave32,
+        &ins(),
+        model,
+        Options::default(),
+    );
+}
+
+/// Threads in [`producer_consumer_group`].
+const GROUP: usize = 128;
+
+/// A compute group of two 64-lane console waves, each two host waves on
+/// a 32-lane host: thread `t` loads a from title dword `t` and stores v5
+/// at dword 256 + `t`. Wave 0 (from the first lane's thread id) writes a
+/// to LDS and waits at a barrier; wave 1 waits at another, reads wave 0's
+/// a of its own lane and adds the first lane's copy of it
+/// (`v_readfirstlane_b32`, an exchange across the halves); wave 0 keeps
+/// v5 = 7.
+fn producer_consumer_group() -> Vec<u32> {
+    const V_SUBREV_NC_U32: u32 = 0x27;
+    const V_ADD_NC_U32: u32 = 0x25;
+    let mut a = Asm::new();
+    a.w(asm::vop2(V_LSHLREV_B32, 1, int(2), 0))
+        .i(&global_load(2, 1, 0, 0))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(7)))
+        .w(asm::vop1(op::V_READFIRSTLANE_B32, 8, v(0)))
+        .w(asm::sop2(S_LSHR_B32, 8, 8, int(6)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(0)))
+        .branch(op::S_CBRANCH_SCC1, "consumer")
+        .i(&ds(DS_WRITE_B32, 0, 1, 2, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .branch(op::S_BRANCH, "join")
+        .label("consumer")
+        .w(asm::sopp(S_BARRIER, 0))
+        .w(asm::vop2(V_SUBREV_NC_U32, 6, LITERAL, 1))
+        .w(256)
+        .i(&ds(DS_READ_B32, 5, 6, 0, 0))
+        .w(asm::vop1(op::V_READFIRSTLANE_B32, 9, v(5)))
+        .w(asm::vop2(V_ADD_NC_U32, 5, 9, 5))
+        .label("join")
+        .i(&global_store(1, 5, 0, 1024))
+        .end();
+    a.words()
+}
+
+#[test]
+fn an_exchange_after_barriers_each_wave_meets_in_its_own_branch_matches_the_console_on_the_gpu() {
+    let Some(host) = host() else {
+        eprintln!("producer and consumer: no GPU host; skipped");
+        return;
+    };
+    let threads = u32::try_from(GROUP).unwrap_or(0);
+    let p = compute(producer_consumer_group(), WaveSize::Wave64, threads, 512);
+    let t = ok(&p, Options::default());
+    assert!(
+        t.source.contains("vi_bar_end();") && t.source.contains("vi_share("),
+        "{}",
+        t.source
+    );
+    let Some(dxil) = compile(&t) else {
+        eprintln!("producer and consumer: no DXC; skipped");
+        return;
+    };
+    let a: Vec<u32> = ints(191).into_iter().chain(ints(192)).collect();
+    let mut memory = vec![0u32; TITLE_BYTES / 4];
+    memory[..GROUP].copy_from_slice(&a);
+    let mut h = host
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ran = h.run(&dxil, &[TITLE_BASE, 0], &mut memory, 1);
+    assert!(ran.is_ok(), "producer and consumer: {ran:?}");
+    for i in 0..GROUP {
+        // The console: wave 1's barrier waits for wave 0's, after its LDS
+        // write; wave 1's first lane is thread 64, which read a[0].
+        let want = if i < 64 {
+            7
+        } else {
+            a[i - 64].wrapping_add(a[0])
+        };
+        let got = memory[256 + i];
+        assert_eq!(got, want, "thread {i}\n{}", t.source);
+    }
 }
 
 #[test]
