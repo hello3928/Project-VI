@@ -535,6 +535,53 @@ fn show_a_refused_program() {
     }
 }
 
+/// Debugging aid: `PVI_CENSUS_OPCODES=<name>,<name>...` prints, per
+/// opcode, how many of the pack's programs use it, how many of those
+/// emit, and the reasons the others are refused.
+#[test]
+fn count_programs_using_opcodes() {
+    let (Some(path), Ok(names)) = (
+        std::env::var_os("PVI_SHADER_PACK"),
+        std::env::var("PVI_CENSUS_OPCODES"),
+    ) else {
+        return;
+    };
+    let data = std::fs::read(&path).expect("readable pack");
+    let names: Vec<&str> = names.split(',').map(str::trim).collect();
+    let mut users: BTreeMap<&str, (usize, usize, BTreeMap<String, usize>)> = BTreeMap::new();
+    for item in gather(&data, usize::MAX) {
+        let code = item.program.patched_code();
+        let Ok(p) = crate::isa::Program::decode(&code, item.program.wave) else {
+            continue;
+        };
+        let used: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| p.instructions().iter().any(|i| i.name() == *n))
+            .collect();
+        if used.is_empty() {
+            continue;
+        }
+        let sigs = Signatures {
+            inputs: &item.inputs,
+            outputs: &item.outputs,
+            primitive_outputs: &item.prims,
+        };
+        let r = translate(&item.program, sigs, &Options::default());
+        for n in used {
+            let e = users.entry(n).or_default();
+            e.0 += 1;
+            match &r {
+                Ok(_) => e.1 += 1,
+                Err(x) => *e.2.entry(x.reason()).or_default() += 1,
+            }
+        }
+    }
+    for (n, (all, emit, why)) in &users {
+        eprintln!("opcodes: {n}: {all} programs, {emit} emit; refused {why:?}");
+    }
+}
+
 /// The GPU side's hash of a container's bytes (`vi_gpu::shader_hash`),
 /// which its logs name pipelines' shaders by.
 fn container_hash(bytes: &[u8]) -> u64 {
@@ -552,13 +599,23 @@ fn container_hash(bytes: &[u8]) -> u64 {
     hash ^ hash >> 33
 }
 
-/// The first program of the pack's container whose GPU-side hash is
-/// `want`.
+/// The bytes of the DXBC container at `at`, as long as its header says.
+fn dxbc_bytes(data: &[u8], at: usize) -> Option<Vec<u8>> {
+    let size = data.get(at + 0x18..at + 0x1C)?;
+    let size = usize::try_from(u32::from_le_bytes(size.try_into().ok()?)).ok()?;
+    data.get(at..at.checked_add(size)?).map(<[u8]>::to_vec)
+}
+
+/// The first program of the pack's container (a database record, or a
+/// DXBC container on its own) whose GPU-side hash is `want`.
 fn container_item(data: &[u8], want: &str) -> Option<Item> {
-    for at in find_all(data, MARKER) {
-        let Some(bytes) = record(data, at) else {
-            continue;
-        };
+    let records = find_all(data, MARKER)
+        .into_iter()
+        .filter_map(|at| record(data, at));
+    let raw = find_all(data, *b"DXBC")
+        .into_iter()
+        .filter_map(|at| dxbc_bytes(data, at));
+    for bytes in records.chain(raw) {
         if format!("{:016x}", container_hash(&bytes)) != want {
             continue;
         }
@@ -605,11 +662,7 @@ fn time_one_program() {
     };
     let ir = crate::ir::Ir::build(&decoded, &cfg, options).expect("ir");
     lap("decode, graph and SSA");
-    if let Some(dir) = std::env::var_os("PVI_CENSUS_DUMP") {
-        let _ = std::fs::create_dir_all(&dir);
-        let path = std::path::Path::new(&dir).join(format!("{want}.ir.txt"));
-        let _ = std::fs::write(path, ir.text(&decoded));
-    }
+    dump_program(&want, p, &decoded, &ir);
     let st = crate::structure::Structured::build(&decoded, &cfg, &ir);
     lap("structure");
     let r = crate::resource::trace(&decoded, &ir, p.stage, &p.user_data);
@@ -634,6 +687,28 @@ fn time_one_program() {
     if let Ok(t) = full {
         dump_and_compile(&want, &t);
     }
+}
+
+/// With `PVI_CENSUS_DUMP` (outside the repository), writes the program
+/// `want`'s SSA text, its stage data and root layout, and its
+/// instructions there.
+fn dump_program(want: &str, p: &NativeProgram, decoded: &crate::isa::Program, ir: &crate::ir::Ir) {
+    let Some(dir) = std::env::var_os("PVI_CENSUS_DUMP") else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let file = |ext: &str| std::path::Path::new(&dir).join(format!("{want}.{ext}"));
+    let _ = std::fs::write(file("ir.txt"), ir.text(decoded));
+    let io = format!(
+        "{:?}\n{:?}\n{:?}\nlds {:?} vgprs {} sgprs {:?}",
+        p.io, p.user_data, p.resources, p.lds_bytes, p.vgprs, p.sgprs
+    );
+    let _ = std::fs::write(file("io.txt"), io);
+    let mut asm = String::new();
+    for i in decoded.instructions() {
+        let _ = writeln!(asm, "{:5x}: {}", i.offset, i.text());
+    }
+    let _ = std::fs::write(file("s"), asm);
 }
 
 /// The program `want` names: in a container saved outside the
