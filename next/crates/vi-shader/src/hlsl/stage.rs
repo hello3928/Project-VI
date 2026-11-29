@@ -206,19 +206,25 @@ fn user_source(cx: &Cx<'_>, dword: u8) -> Option<UserSource> {
 
 /// What the console itself passes in a vertex program's user-data dword
 /// `dword`, which no root parameter covers: the vertex buffer table's
-/// address in dwords 0 and 1, the base vertex in dword 2. Every one of
-/// the title's raw vertex programs that reads them fetches its vertices
-/// through descriptors loaded from that table at 16 bytes an input slot,
-/// at the vertex index plus dword 2.
+/// address in dwords 0 and 1 (user data), the base vertex in dword 2 (a
+/// host constant, [`HostConstant::BaseVertex`], which an indirect draw
+/// sets per record). Every one of the title's raw vertex programs that
+/// reads them fetches its vertices through descriptors loaded from that
+/// table at 16 bytes an input slot, at the vertex index plus dword 2.
 fn console_source(cx: &Cx<'_>, dword: u8) -> Option<UserSource> {
     if cx.stage != Stage::Vertex {
         return None;
     }
     match dword {
         0 | 1 => Some(UserSource::VertexTable { high: dword == 1 }),
-        VS_BASE_VERTEX => Some(UserSource::BaseVertex),
         _ => None,
     }
+}
+
+/// Whether user-data dword `dword` is one the console passes a vertex
+/// program itself ([`console_source`], or the base vertex).
+fn is_console_dword(cx: &Cx<'_>, dword: u8) -> bool {
+    cx.stage == Stage::Vertex && dword <= VS_BASE_VERTEX && user_source(cx, dword).is_none()
 }
 
 /// The user-data dword of a vertex program's base vertex.
@@ -238,13 +244,12 @@ fn user_dword(cx: &mut Cx<'_>, dword: u8) -> Option<String> {
         UserSource::TableBase { samplers: true, .. } => format!("({raw} << 4)"),
         UserSource::Constant { .. }
         | UserSource::Address { .. }
-        | UserSource::VertexTable { .. }
-        | UserSource::BaseVertex => raw,
+        | UserSource::VertexTable { .. } => raw,
     })
 }
 
 /// Whether the program reads its base vertex from user data on entry
-/// ([`console_source`]): then its v0 is the vertex index without it.
+/// ([`is_console_dword`]): then its v0 is the vertex index without it.
 fn reads_base_vertex(cx: &Cx<'_>) -> bool {
     let sgpr = cx.p.native.stage.user_sgpr(VS_BASE_VERTEX);
     cx.stage == Stage::Vertex
@@ -262,8 +267,12 @@ fn sgpr_entry(cx: &mut Cx<'_>, n: u16) -> Option<String> {
     let console = n
         .checked_sub(first)
         .and_then(|d| u8::try_from(d).ok())
-        .filter(|&d| console_source(cx, d).is_some() && user_source(cx, d).is_none());
+        .filter(|&d| is_console_dword(cx, d));
     if let Some(dword) = console {
+        if dword == VS_BASE_VERTEX {
+            let k = cx.iface.host_constant(HostConstant::BaseVertex)?;
+            return Some(format!("vi_hc({k})"));
+        }
         return user_dword(cx, dword);
     }
     if n >= first && n - first < count {

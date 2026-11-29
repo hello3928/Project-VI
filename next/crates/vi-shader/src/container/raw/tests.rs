@@ -770,8 +770,17 @@ fn a_vertex_program_reads_its_vertex_buffer_table_and_base_vertex_from_the_conso
         [
             (0, UserSource::VertexTable { high: false }),
             (1, UserSource::VertexTable { high: true }),
-            (2, UserSource::BaseVertex),
         ]
+    );
+    let base = t
+        .interface
+        .host_constants
+        .iter()
+        .find(|c| c.1 == crate::hlsl::HostConstant::BaseVertex);
+    assert!(
+        base.is_some_and(|&(k, _)| t.source.contains(&format!("vi_hc({k})"))),
+        "dword 2 is the base vertex host constant: {:?}",
+        t.interface.host_constants
     );
 
     assert!(

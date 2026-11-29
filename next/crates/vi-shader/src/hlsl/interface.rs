@@ -20,10 +20,12 @@
 /// through the page table) to every byte offset into it. Version 6 gives
 /// a vertex program the console's own user data it reads: the address
 /// of the draw's vertex buffer table in dwords 0 and 1, the base vertex
-/// in dword 2 ([`UserSource::VertexTable`], [`UserSource::BaseVertex`]);
-/// such a program's v0 is `SV_VertexID` alone, as it adds the base
-/// vertex itself.
-pub const ABI_VERSION: u32 = 6;
+/// in dword 2 ([`UserSource::VertexTable`]); such a program's v0 is
+/// `SV_VertexID` alone, as it adds the base vertex itself. Version 7
+/// moves that base vertex from user data to the program's own host
+/// constants ([`HostConstant::BaseVertex`]), which an indirect draw sets
+/// per record.
+pub const ABI_VERSION: u32 = 7;
 
 /// The most user-data dwords a stage has (`b0`).
 pub const MAX_USER_DATA: usize = 32;
@@ -98,11 +100,6 @@ pub enum UserSource {
         /// Which half.
         high: bool,
     },
-    /// The draw's base vertex: an indexed draw's, the first vertex of a
-    /// draw of no index buffer (a vertex program's dword 2, the console's
-    /// own), which the program adds to its vertex index (`SV_VertexID`,
-    /// which counts neither) itself.
-    BaseVertex,
 }
 
 /// One user-data dword a program reads.
@@ -138,6 +135,13 @@ pub enum HostConstant {
         /// The high dword.
         high: bool,
     },
+    /// The draw's base vertex as the console passes it in a vertex
+    /// program's user-data dword 2: an indexed draw's base vertex, the
+    /// first vertex of a draw of no index buffer, which the program adds
+    /// to its vertex index (`SV_VertexID`, which counts neither) itself
+    /// (dwords 4-7, as allotted). An indirect draw sets it from each
+    /// record.
+    BaseVertex,
 }
 
 impl HostConstant {

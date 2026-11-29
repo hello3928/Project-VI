@@ -70,6 +70,7 @@ pub(crate) mod gpu;
 pub(crate) mod hle;
 pub(crate) mod image_views;
 pub(crate) mod indirect;
+pub(crate) mod indirect_draws;
 pub(crate) mod indirect_mesh;
 pub(crate) mod layout;
 pub(crate) mod list;

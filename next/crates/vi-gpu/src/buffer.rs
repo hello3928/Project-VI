@@ -329,7 +329,7 @@ impl Drop for HostBuffer {
 
 /// A buffer of `bytes` on a custom heap of write-back system memory that
 /// shaders may write.
-fn make(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource> {
+pub(crate) fn make(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource> {
     let props = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_CUSTOM,
         CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
