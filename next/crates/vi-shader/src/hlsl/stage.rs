@@ -741,16 +741,30 @@ fn prim_export(cx: &mut Cx<'_>, data: &str, out: &mut OpOut) {
         primitives: 0,
         topology: 2,
     });
-    let idx = if m.topology == 1 {
-        format!("uint2({data} & 0x1FFu, ({data} >> 10) & 0x1FFu)")
+    let (ty, idx) = if m.topology == 1 {
+        (
+            "uint2",
+            format!("uint2({data} & 0x1FFu, ({data} >> 10) & 0x1FFu)"),
+        )
     } else {
-        format!("uint3({data} & 0x1FFu, ({data} >> 10) & 0x1FFu, ({data} >> 20) & 0x1FFu)")
+        (
+            "uint3",
+            format!("uint3({data} & 0x1FFu, ({data} >> 10) & 0x1FFu, ({data} >> 20) & 0x1FFu)"),
+        )
     };
+    // An index past the vertices output is undefined on the console and
+    // stops the host's GPU: such a primitive is culled, its indices 0.
+    let vertices = m.vertices.max(1);
     out.effects
         .push(format!("if (vi_gi < {}u) {{", m.primitives));
-    out.effects.push(format!("vi_tris[vi_gi] = {idx};"));
+    out.effects.push(format!("{ty} vi_pi = {idx};"));
     out.effects
-        .push(format!("vi_prims[vi_gi].cull = ({data} >> 31) != 0u;"));
+        .push(format!("bool vi_past = any(vi_pi >= {vertices}u);"));
+    out.effects
+        .push(format!("vi_tris[vi_gi] = vi_past ? ({ty})0 : vi_pi;"));
+    out.effects.push(format!(
+        "vi_prims[vi_gi].cull = vi_past || ({data} >> 31) != 0u;"
+    ));
     out.effects.push("}".into());
 }
 

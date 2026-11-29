@@ -627,10 +627,60 @@ fn mesh_output_counts_dominate_the_exports_wherever_the_request_is_sent() {
     }
     a.i(&exp(12, 0xF, 1)).i(&exp(20, 1, 1)).end();
     let t = ok(&mesh_of(a.words(), 0), Options::default());
+    assert!(
+        t.source.contains("any(vi_pi >= 64u)"),
+        "a primitive of an index past the vertices is culled: {}",
+        t.source
+    );
     let counts = t.source.find("SetMeshOutputCounts(64u, 64u);");
     let first_branch = t.source.find("[branch] if");
     assert!(counts.is_some() && counts < first_branch, "{}", t.source);
     compile(&t);
+}
+
+/// A mesh program of two 64-lane console waves: `s_barrier` once, where
+/// `branched`, only in the waves whose index (s3 bits 24-27) is 0, then
+/// a primitive from every lane.
+fn barrier_program(branched: bool) -> NativeProgram {
+    const S_BFE_U32: u32 = 0x27;
+    const S_BARRIER: u32 = 0x0A;
+    let mut a = Asm::new();
+    if branched {
+        a.w(asm::sop2(S_BFE_U32, 8, 3, asm::LITERAL))
+            .w(0x18 | 4 << 16)
+            .w(asm::sopc(op::S_CMP_LG_U32, 8, int(0)))
+            .branch(op::S_CBRANCH_SCC1, "exports");
+    }
+    a.w(asm::sopp(S_BARRIER, 0)).label("exports");
+    for k in 1..=4 {
+        a.w(asm::vop1(op::V_MOV_B32, k, int(0)));
+    }
+    a.i(&exp(12, 0xF, 1)).i(&exp(20, 1, 1)).end();
+    let mut p = mesh_of(a.words(), 0);
+    if let StageIo::Ms(m) = &mut p.io {
+        m.threads = 128;
+        m.max_vertices = 128;
+        m.max_primitives = 128;
+    }
+    p
+}
+
+#[test]
+fn a_mesh_barrier_the_groups_waves_may_reach_apart_is_refused() {
+    let t = ok(&barrier_program(false), Options::default());
+    assert!(t.source.contains("GroupMemoryBarrierWithGroupSync();"));
+    compile(&t);
+    let r = translate(
+        &barrier_program(true),
+        Signatures::default(),
+        &Options::default(),
+    );
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::Flow(
+            "a group barrier the group's waves may reach apart"
+        ))
+    );
 }
 
 /// The (semantic, index, register) of each element of signature part

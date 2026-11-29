@@ -344,11 +344,14 @@ fn a_layout_blob_gives_formats_and_its_input_elements() {
 fn records_say_why_a_program_was_not_taken_and_reject_other_bytes() {
     let unread = Record::Unread {
         stage: HwStage::Ms,
-        reason: UNREAD_MESH,
+        reason: UNREAD_MESH_GROUP,
     };
     let back = Record::decode(&unread.encode().unwrap()).unwrap();
     assert_eq!(back, unread);
-    assert_eq!(back.into_program(), Err(RawError::Unread(UNREAD_MESH)));
+    assert_eq!(
+        back.into_program(),
+        Err(RawError::Unread(UNREAD_MESH_GROUP))
+    );
     let foreign = Record::Unread {
         stage: HwStage::Ms,
         reason: "a reason of no record",
@@ -367,7 +370,7 @@ fn records_say_why_a_program_was_not_taken_and_reject_other_bytes() {
 }
 
 #[test]
-fn blobs_of_unknown_layouts_are_errors_and_mesh_state_is_unread() {
+fn blobs_of_unknown_layouts_are_errors_and_each_layout_has_its_own_programs() {
     let mut state = vertex_state();
     state[4] = 5;
     assert!(matches!(
@@ -375,10 +378,13 @@ fn blobs_of_unknown_layouts_are_errors_and_mesh_state_is_unread() {
         Err(ContainerError::Version { .. })
     ));
     assert!(Registers::parse(&state[..0x40]).is_err());
-    state[4] = 6;
+    let vertex_blob = vertex_state();
+    let vertex = Registers::parse(&vertex_blob).unwrap();
+    assert_eq!(vertex.mesh_group(), Err(RawError::Unread(UNREAD_NO_MESH)));
+    let state = mesh_state(&[1]);
     let mesh = Registers::parse(&state).unwrap();
-    assert_eq!(mesh.ps_inputs(), Err(RawError::Unread(UNREAD_MESH_PIXEL)));
     assert_eq!(mesh.vs_rsrc1(), Err(RawError::Unread(UNREAD_NO_VERTEX)));
+    assert_eq!(mesh.ps_inputs(), Ok(vec![1]), "0x54 bytes later");
     assert!(matches!(
         resources(&bytes(&[7, 0, 0, 0])),
         Err(ContainerError::Version { .. })
@@ -386,4 +392,135 @@ fn blobs_of_unknown_layouts_are_errors_and_mesh_state_is_unread() {
     let mut odd = resource_blob(GRAPHICS_BLOB, &[]);
     odd[16] = 0x44;
     assert!(matches!(resources(&odd), Err(ContainerError::Malformed(_))));
+}
+
+/// A graphics state blob of the mesh layout: 32 VGPRs a stage, 12 user
+/// SGPRs, 512 bytes of LDS, groups of 128 vertices and 128 triangles,
+/// `PERSP_CENTER`, and a pixel input per `inputs` (its
+/// `SPI_PS_INPUT_CNTL`).
+fn mesh_state(inputs: &[u32]) -> Vec<u8> {
+    let mut words = vec![0u32; 0x1d8 / 4 + inputs.len()];
+    words[1] = 6;
+    words[0x04c / 4] = 7;
+    words[0x050 / 4] = 12 << 1;
+    words[0x060 / 4] = 7;
+    words[0x064 / 4] = 12 << 1 | 1 << 19;
+    words[0x070 / 4] = 128 | 128 << 11 | 128 << 22;
+    words[0x088 / 4] = 2;
+    words[0x0ac / 4] = 2;
+    words[0x0b0 / 4] = u32::try_from(inputs.len()).unwrap();
+    for (k, &cntl) in inputs.iter().enumerate() {
+        words[0x1c8 / 4 + k] = cntl;
+    }
+    bytes(&words)
+}
+
+/// The vertex program's exports, then `exp prim v1 done`: lane n's
+/// position, parameter 1 and primitive.
+fn mesh_code() -> Vec<u32> {
+    let mut code = vertex_code();
+    let end = code.pop();
+    assert_eq!(end, Some(0xBF81_0000));
+    code.extend([0x3E << 26 | 1 << 11 | 20 << 4 | 1, 1, 0xBF81_0000]);
+    code
+}
+
+#[test]
+fn a_mesh_and_a_pixel_program_link_by_parameter_number() {
+    let state = mesh_state(&[1]);
+    let registers = Registers::parse(&state).unwrap();
+    assert_eq!(registers.kind(), StateKind::Mesh);
+    let root = root_signature(&[Param::Table], 0);
+    let (ms_code, ps_code) = (bytes(&mesh_code()), bytes(&pixel_code()));
+    let blob = resource_blob(GRAPHICS_BLOB, &[used(3, 3, 0, 8, 0)]);
+    let parts = |code| Parts {
+        code,
+        resources: &blob,
+        root: &root,
+    };
+    let ms = mesh(&registers, parts(&ms_code)).unwrap();
+    let ps = pixel(&registers, parts(&ps_code)).unwrap();
+    assert_eq!(
+        (ms.stage, ms.wave, ms.vgprs),
+        (HwStage::Ms, WaveSize::Wave64, 32)
+    );
+    assert_eq!(ms.lds_bytes, Some(512));
+    assert_eq!(ms.user_data[0].user_data, GRAPHICS_USER_DATA);
+    let StageIo::Ms(io) = &ms.io else {
+        panic!("{:?}", ms.io)
+    };
+    assert_eq!(
+        (io.threads, io.max_vertices, io.max_primitives, io.topology),
+        (128, 128, 128, 2)
+    );
+    let layout = Layout::parse(&layout_blob(28, &[])).unwrap();
+    let targets = layout.targets.map(record::component_type);
+    let mt = translated(RawProgram {
+        program: ms,
+        targets,
+    });
+    let pt = translated(RawProgram {
+        program: ps,
+        targets,
+    });
+    let i = &mt.interface;
+    assert_eq!(
+        (i.stage, i.threads, i.wave_size),
+        (Stage::Mesh, [128, 1, 1], None)
+    );
+    let limits = i.mesh.expect("mesh limits");
+    assert_eq!((limits.vertices, limits.primitives), (128, 128));
+    assert_eq!(i.parameters, vec![1], "the exported parameter's row");
+    assert_eq!(pt.interface.parameters, vec![1], "the row it interpolates");
+    dxc_compile(&mt);
+    dxc_compile(&pt);
+}
+
+#[test]
+fn a_mesh_group_the_host_does_not_run_is_unread() {
+    let root = root_signature(&[], 0);
+    let code = bytes(&mesh_code());
+    let blob = resource_blob(GRAPHICS_BLOB, &[]);
+    let parts = Parts {
+        code: &code,
+        resources: &blob,
+        root: &root,
+    };
+    for onchip in [256 | 128 << 11, 128, 0] {
+        let mut state = mesh_state(&[]);
+        state[0x070..0x074].copy_from_slice(&u32::to_le_bytes(onchip));
+        let registers = Registers::parse(&state).unwrap();
+        assert_eq!(
+            mesh(&registers, parts).map(|_| ()),
+            Err(RawError::Unread(UNREAD_MESH_GROUP)),
+            "{onchip:#x}"
+        );
+    }
+}
+
+#[test]
+fn a_pixel_input_of_no_known_kind_is_left_out_unless_the_program_reads_it() {
+    let root = root_signature(&[], 0);
+    let blob = resource_blob(GRAPHICS_BLOB, &[]);
+    let state = mesh_state(&[1, SPECIAL_INPUT | 6]);
+    let registers = Registers::parse(&state).unwrap();
+    let code = bytes(&pixel_code());
+    let parts = |code| Parts {
+        code,
+        resources: &blob,
+        root: &root,
+    };
+    let ps = pixel(&registers, parts(&code)).unwrap();
+    let StageIo::Ps { inputs, .. } = &ps.io else {
+        panic!("{:?}", ps.io)
+    };
+    assert_eq!(inputs.len(), 1, "attribute 1 is not read");
+    assert_eq!((inputs[0].row, inputs[0].attr), (1, 0));
+    let swapped_blob = mesh_state(&[SPECIAL_INPUT | 6, 1]);
+    let swapped = Registers::parse(&swapped_blob).unwrap();
+    assert_eq!(
+        pixel(&swapped, parts(&code)).map(|_| ()),
+        Err(RawError::Unread(UNREAD_PIXEL_INPUT)),
+        "attribute 0 is"
+    );
 }

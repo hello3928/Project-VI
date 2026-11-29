@@ -20,7 +20,10 @@
 //!
 //! **Not done yet.** Signatures that change root arguments, and mesh
 //! dispatches, are refused when made (logged), and their executions are
-//! skipped.
+//! skipped. A mesh dispatch's group counts are the GPU's to read, so the
+//! host's limits on them (`crate::xbox::list_commands::mesh_groups_fit`)
+//! cannot be checked, and the title's are written by programs that may
+//! not run yet, so they may hold any count.
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_SIGNATURE_DESC, D3D12_INDIRECT_ARGUMENT_DESC, D3D12_INDIRECT_ARGUMENT_TYPE,
@@ -191,7 +194,7 @@ extern "system" fn execute(
         let (Some(host), Some((args, at))) =
             (body.host.clone(), buffer_at(arguments, offset, lists))
         else {
-            list_commands::skipped(list);
+            list_commands::skipped(list, body.kind);
             return;
         };
         let counted = buffer_at(count, count_offset, lists);

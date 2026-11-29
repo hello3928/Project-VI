@@ -27,15 +27,17 @@ use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT, D3D12_DRED_ENABLEMENT_FORCED_ON, D3D12_FEATURE,
     D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS1,
-    D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_D3D12_OPTIONS19,
-    D3D12_FEATURE_DATA_ARCHITECTURE1, D3D12_FEATURE_DATA_D3D12_OPTIONS,
-    D3D12_FEATURE_DATA_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS3,
+    D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_D3D12_OPTIONS16,
+    D3D12_FEATURE_D3D12_OPTIONS19, D3D12_FEATURE_DATA_ARCHITECTURE1,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
     D3D12_FEATURE_DATA_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS19,
     D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FORMAT_SUPPORT1_BUFFER,
     D3D12_FORMAT_SUPPORT1_RENDER_TARGET, D3D12_FORMAT_SUPPORT1_SHADER_LOAD,
     D3D12_FORMAT_SUPPORT1_TEXTURE2D, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
-    D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD, D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE, D3D12CreateDevice,
-    D3D12GetDebugInterface, ID3D12Device, ID3D12DeviceRemovedExtendedDataSettings,
+    D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD, D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE,
+    D3D12_MESH_SHADER_TIER_1, D3D12CreateDevice, D3D12GetDebugInterface, ID3D12Device,
+    ID3D12DeviceRemovedExtendedDataSettings,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32_UINT,
@@ -67,6 +69,10 @@ pub enum AdapterChoice {
 
 /// What the device can do, as the crate designs around it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a separate capability the device reports, not a state"
+)]
 pub struct Caps {
     /// The fewest lanes a wave has (32 on NVIDIA).
     pub wave_lanes_min: u32,
@@ -87,6 +93,9 @@ pub struct Caps {
     pub write_buffer_immediate: bool,
     /// Whether CPU and GPU share one memory (WARP, integrated GPUs).
     pub uma: bool,
+    /// Whether the device runs mesh shaders (mesh shader tier 1, options
+    /// 7), which mesh pipelines need.
+    pub mesh_shaders: bool,
     /// The GFX10 unified formats (bit `n` for format `n`) a typed buffer
     /// view can be read in, as a shader resource view.
     pub typed_srv_formats: u128,
@@ -417,6 +426,8 @@ fn query_caps(device: &ID3D12Device) -> Caps {
         feature(device, D3D12_FEATURE_D3D12_OPTIONS3).unwrap_or_default();
     let options16: D3D12_FEATURE_DATA_D3D12_OPTIONS16 =
         feature(device, D3D12_FEATURE_D3D12_OPTIONS16).unwrap_or_default();
+    let options7: D3D12_FEATURE_DATA_D3D12_OPTIONS7 =
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS7).unwrap_or_default();
     let architecture: D3D12_FEATURE_DATA_ARCHITECTURE1 =
         feature(device, D3D12_FEATURE_ARCHITECTURE1).unwrap_or_default();
     let reported =
@@ -433,6 +444,7 @@ fn query_caps(device: &ID3D12Device) -> Caps {
             & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT.0
             != 0,
         uma: architecture.UMA.as_bool(),
+        mesh_shaders: options7.MeshShaderTier.0 >= D3D12_MESH_SHADER_TIER_1.0,
         textures: texture_formats(device),
         typed_srv_formats: typed_formats(device, |_, s1, _| s1 & BUFFER_LOAD == BUFFER_LOAD),
         typed_uav_formats: typed_formats(device, |format, s1, s2| {

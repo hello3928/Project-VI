@@ -284,7 +284,7 @@ fn ask(waiting: &mut VecDeque<Arc<Build>>) -> bool {
 }
 
 /// A reason with its numbers dropped, so reasons group.
-fn reason_class(reason: &str) -> String {
+pub(crate) fn reason_class(reason: &str) -> String {
     let mut out = String::with_capacity(reason.len().min(120));
     let mut last_digit = false;
     for c in reason.chars().take(120) {

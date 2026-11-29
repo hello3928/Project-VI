@@ -24,7 +24,7 @@ use crate::xbox::object::Object;
 use crate::xbox::pipeline::StreamDesc;
 use crate::xbox::pipeline_state::GraphicsState;
 use crate::xbox::resource::tests::wait_fence;
-use crate::xbox::test_programs::{FLAT_COLOUR, FULL_SCREEN, MESH_FULL_SCREEN, installed};
+use crate::xbox::test_programs::{FLAT_COLOUR, FULL_SCREEN, installed};
 use crate::xbox::testing::{Status, device, iid, method, release, serial};
 
 type CreateCommitted = extern "system" fn(
@@ -57,7 +57,7 @@ const WIDTH: u32 = 64;
 const HEIGHT: u32 = 32;
 
 /// A 64 x 32 render target texture of the title's, RGBA8.
-fn target(device: This) -> This {
+pub(crate) fn target(device: This) -> This {
     texture(device, FLAG_RENDER_TARGET)
 }
 
@@ -105,7 +105,7 @@ fn push<T: Copy>(stream: &mut Vec<u8>, value: &T) {
 
 /// A subobject of `kind` holding `value` at +4 (or +8 for `at_8`),
 /// padded to 8 bytes.
-fn subobject<T: Copy>(stream: &mut Vec<u8>, kind: u32, value: &T, at_8: bool) {
+pub(crate) fn subobject<T: Copy>(stream: &mut Vec<u8>, kind: u32, value: &T, at_8: bool) {
     let start = stream.len();
     push(stream, &kind);
     if at_8 {
@@ -134,25 +134,8 @@ fn stream() -> Vec<u8> {
     stream
 }
 
-/// The stream of a mesh pipeline: [`MESH_FULL_SCREEN`] and the flat
-/// colour.
-fn mesh_stream() -> Vec<u8> {
-    let mut stream = Vec::new();
-    let code = |bytes: &'static [u8]| (bytes.as_ptr(), bytes.len());
-    subobject(&mut stream, 24, &code(MESH_FULL_SCREEN), true);
-    subobject(&mut stream, 2, &code(FLAT_COLOUR), true);
-    let mut state = GraphicsState::default();
-    state.rasterizer.CullMode = windows::Win32::Graphics::Direct3D12::D3D12_CULL_MODE_NONE;
-    state.depth.DepthEnable = false.into();
-    subobject(&mut stream, 10, &state.rasterizer, false);
-    subobject(&mut stream, 11, &state.depth, false);
-    let formats: ([u32; 8], u32) = ([28, 0, 0, 0, 0, 0, 0, 0], 1);
-    subobject(&mut stream, 15, &formats, false);
-    stream
-}
-
 /// The graphics pipeline of [`stream`].
-fn pipeline(device: This, stream: &[u8]) -> This {
+pub(crate) fn pipeline(device: This, stream: &[u8]) -> This {
     let desc = StreamDesc::new(stream);
     let mut out = core::ptr::null_mut();
     let create = method::<CreateStream>(device, 0x2b0);
@@ -167,7 +150,7 @@ fn pipeline(device: This, stream: &[u8]) -> This {
 }
 
 /// Waits, at most ten seconds, until the pipeline at `this` is ready.
-fn ready(this: This) {
+pub(crate) fn ready(this: This) {
     let deadline = Instant::now() + Duration::from_secs(10);
     // SAFETY: a live pipeline of the test's.
     while unsafe { crate::xbox::pipeline::request(this) }.is_err() {
@@ -177,7 +160,7 @@ fn ready(this: This) {
 }
 
 /// A render target view heap of one view on `device`, and its start.
-fn target_heap(device: This) -> (This, u64) {
+pub(crate) fn target_heap(device: This) -> (This, u64) {
     let desc = [2u32, 1, 0, 0];
     let mut heap = core::ptr::null_mut();
     let create = method::<CreateHeap>(device, 0x70);
@@ -192,7 +175,7 @@ fn target_heap(device: This) -> (This, u64) {
 }
 
 /// Records the frame into `list`: a blue clear, then the red draw.
-fn record(list: This, handle: u64, pipeline: This, draw: bool) {
+pub(crate) fn record(list: This, handle: u64, pipeline: This, draw: bool) {
     let blue = [0.0f32, 0.0, 1.0, 1.0];
     method::<Clear>(list, 0x1a0)(list, handle, &raw const blue, 0, core::ptr::null());
     method::<Targets>(list, 0x190)(list, 1, &raw const handle, 0, core::ptr::null());
@@ -218,7 +201,7 @@ fn record(list: This, handle: u64, pipeline: This, draw: bool) {
 }
 
 /// The host texture's pixels, read back through `queue`.
-fn read_back(queue: This, texture: &HostTexture) -> Vec<u8> {
+pub(crate) fn read_back(queue: This, texture: &HostTexture) -> Vec<u8> {
     read_resource(queue, texture.resource(), texture.desc())
 }
 
@@ -411,41 +394,6 @@ fn a_frame_is_cleared_drawn_and_presented_as_the_title_does_it() {
         .is_set();
     assert!(shown, "the frame reached a swap chain");
     drop(texture);
-    for object in [list, allocator, fence, queue, pipeline, heap, target] {
-        release(object, 1);
-    }
-    release(device, 1);
-}
-
-#[test]
-fn a_mesh_dispatch_is_run_as_a_draw_and_skipped_without_a_host_pipeline() {
-    type DispatchMesh = extern "system" fn(This, u32, u32, u32);
-    let _serial = serial();
-    if !installed() {
-        return;
-    }
-    let Some(device) = device() else {
-        return;
-    };
-    let target = target(device);
-    let (heap, handle) = target_heap(device);
-    method::<CreateRtv>(device, 0xa0)(device, target, core::ptr::null(), handle);
-    let pipeline = pipeline(device, &mesh_stream());
-    let (queue, allocator, list, fence) = crate::xbox::queue::tests::objects(device);
-    // SAFETY: the queue body, alive while the test holds the queue.
-    let gpu = unsafe { &Object::<crate::xbox::queue::QueueBody>::get(queue).body }
-        .device()
-        .gpu();
-    let skipped = gpu.skipped();
-    record(list, handle, pipeline, false);
-    // Mesh pipelines are not made yet (`crate::xbox::pipeline_state`): the
-    // dispatch goes through the binding as a draw and is skipped, counted.
-    method::<DispatchMesh>(list, 0x408)(list, 1, 1, 1);
-    assert_eq!(gpu.skipped(), skipped + 1);
-    assert_eq!(method::<Status>(list, 0x48)(list), S_OK);
-    method::<Execute>(queue, 0x50)(queue, 1, &raw const list);
-    assert_eq!(method::<Signal>(queue, 0x80)(queue, fence, 1), S_OK);
-    wait_fence(fence, 1);
     for object in [list, allocator, fence, queue, pipeline, heap, target] {
         release(object, 1);
     }

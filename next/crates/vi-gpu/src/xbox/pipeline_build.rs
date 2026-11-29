@@ -10,23 +10,32 @@
 //! never waited for. A pipeline whose shaders the translator refuses, or
 //! whose interfaces cannot be bound, is marked failed with the reason
 //! logged once at debug level.
+//!
+//! Mesh pipelines are made as pipeline state streams
+//! (`crate::xbox::pipeline_mesh`), on a device that runs mesh shaders; on
+//! one that does not they fail before anything is translated. What
+//! becomes of them is counted ([`MeshTally`]): made, and refused by
+//! reason, logged with the device's counter line when it changed.
 
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE, ID3D12Device, ID3D12PipelineState,
-    ID3D12RootSignature,
+    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE, ID3D12Device, ID3D12Device2,
+    ID3D12PipelineState, ID3D12RootSignature,
 };
+use windows::core::Interface as _;
 
 use crate::binding::{Interface, RootSignatures, StageSet, interface};
 use crate::breadcrumbs::ShaderHashes;
-use crate::device::TextureFormats;
+use crate::device::{Caps, TextureFormats};
 use crate::error::{GpuError, Result};
 use crate::shader::{Refusal, Stage, Translated};
+use crate::xbox::native_census::reason_class;
 use crate::xbox::pipeline::Shader;
+use crate::xbox::pipeline_mesh::{self, NO_MESH_SHADERS};
 use crate::xbox::pipeline_state::{self, GraphicsState};
 use crate::xbox::rectangles::RectangleShaders;
 
@@ -36,6 +45,91 @@ pub(crate) const BUILD_QUEUE: usize = 1_024;
 
 /// The most builder threads.
 pub(crate) const MAX_BUILDER_THREADS: usize = 8;
+
+/// The most distinct reasons [`MeshTally`] keeps; a refusal for another
+/// reason past them counts as [`OTHER_REASONS`].
+pub(crate) const MAX_MESH_REASONS: usize = 32;
+
+/// The reason a refusal past [`MAX_MESH_REASONS`] counts under.
+const OTHER_REASONS: &str = "other reasons";
+
+/// What became of the mesh pipelines the builder took: how many were made
+/// and, by reason (numbers dropped, so reasons group), how many were not.
+#[derive(Debug, Default)]
+pub(crate) struct MeshTally {
+    made: AtomicU32,
+    refused: AtomicU32,
+    /// Builds counted when the line was last logged.
+    logged: AtomicU32,
+    /// At most [`MAX_MESH_REASONS`] reasons and their counts.
+    reasons: Mutex<Vec<(String, u32)>>,
+}
+
+impl MeshTally {
+    /// Counts a mesh pipeline made.
+    fn made(&self) {
+        self.made.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a mesh pipeline not made, for `why`.
+    fn refused(&self, why: &NotMade) {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+        let class = reason_class(&why.to_string());
+        let mut reasons = self.reasons.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = if reasons.iter().any(|(r, _)| *r == class) || reasons.len() < MAX_MESH_REASONS {
+            class
+        } else {
+            OTHER_REASONS.to_owned()
+        };
+        match reasons.iter_mut().find(|(r, _)| *r == key) {
+            Some((_, n)) => *n += 1,
+            None => reasons.push((key, 1)),
+        }
+    }
+
+    /// Mesh pipelines made and refused so far.
+    pub(crate) fn counts(&self) -> (u32, u32) {
+        (
+            self.made.load(Ordering::Relaxed),
+            self.refused.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The reasons counted so far, most frequent first.
+    pub(crate) fn reasons(&self) -> Vec<(String, u32)> {
+        let mut reasons = self
+            .reasons
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        reasons
+    }
+
+    /// Logs the counts and reasons when they changed since the last line.
+    pub(crate) fn log_line(&self) {
+        let (made, refused) = self.counts();
+        if made + refused == self.logged.swap(made + refused, Ordering::Relaxed) {
+            return;
+        }
+        let reasons = self.reasons();
+        let listed: Vec<String> = reasons.iter().map(|(r, n)| format!("{n} {r}")).collect();
+        tracing::info!(
+            made,
+            refused,
+            reasons = %listed.join("; "),
+            "mesh pipelines made and refused"
+        );
+    }
+}
+
+/// What a builder thread makes pipelines on.
+struct Host {
+    device: ID3D12Device,
+    /// The device's mesh pipeline interface, where it runs mesh shaders.
+    mesh: Option<ID3D12Device2>,
+    textures: TextureFormats,
+}
 
 /// How many builder threads to run: the processors less two (for the
 /// title's own threads), at least one and at most
@@ -138,18 +232,20 @@ pub(crate) struct Builder {
     threads: Vec<JoinHandle<()>>,
     /// The queue the next pipeline tries first.
     next: AtomicUsize,
+    /// What became of mesh pipelines.
+    mesh: Arc<MeshTally>,
 }
 
 impl Builder {
-    /// The builder for host device `device`, whose textures can be
-    /// `textures`, binding with `roots`, with [`builder_threads`] threads.
+    /// The builder for host device `device`, which can do what `caps`
+    /// says, binding with `roots`, with [`builder_threads`] threads.
     ///
     /// # Errors
     /// [`GpuError::Thread`] when a thread cannot start (those started are
     /// ended).
     pub(crate) fn new(
         device: &ID3D12Device,
-        textures: TextureFormats,
+        caps: Caps,
         roots: &Arc<RootSignatures>,
     ) -> Result<Self> {
         let count = builder_threads();
@@ -157,19 +253,34 @@ impl Builder {
             jobs: Vec::with_capacity(count),
             threads: Vec::with_capacity(count),
             next: AtomicUsize::new(0),
+            mesh: Arc::default(),
         };
+        let mesh = caps
+            .mesh_shaders
+            .then(|| device.cast::<ID3D12Device2>().ok())
+            .flatten();
         for at in 0..count {
             let (jobs, received) = sync_channel(BUILD_QUEUE / count);
-            let device = device.clone();
+            let host = Host {
+                device: device.clone(),
+                mesh: mesh.clone(),
+                textures: caps.textures,
+            };
             let roots = Arc::clone(roots);
+            let tally = Arc::clone(&builder.mesh);
             let thread = std::thread::Builder::new()
                 .name(format!("vi-gpu pipelines {at}"))
-                .spawn(move || build_loop(&device, &textures, &roots, &received))
+                .spawn(move || build_loop(&host, &roots, &tally, &received))
                 .map_err(|_| GpuError::Thread { what: "pipeline" })?;
             builder.jobs.push(jobs);
             builder.threads.push(thread);
         }
         Ok(builder)
+    }
+
+    /// What became of mesh pipelines so far.
+    pub(crate) fn mesh_tally(&self) -> &MeshTally {
+        &self.mesh
     }
 
     /// Queues `build`; false when every queue is full (ask again later).
@@ -200,23 +311,26 @@ impl Drop for Builder {
 
 /// The builder's thread: makes each queued pipeline until the queue
 /// closes.
-fn build_loop(
-    device: &ID3D12Device,
-    textures: &TextureFormats,
-    roots: &RootSignatures,
-    jobs: &Receiver<Arc<Build>>,
-) {
+fn build_loop(host: &Host, roots: &RootSignatures, tally: &MeshTally, jobs: &Receiver<Arc<Build>>) {
     let mut rectangles = RectangleShaders::default();
     while let Ok(build) = jobs.recv() {
         let timed = crate::timing::PIPELINE_BUILD.start();
-        let made = make(device, textures, roots, &build, &mut rectangles);
+        let made = make(host, roots, &build, &mut rectangles);
         drop(timed);
+        let mesh = build.set == StageSet::Mesh;
         match made {
-            Ok(host) => {
-                let _ = build.host.set(host);
+            Ok(made) => {
+                if mesh {
+                    tally.made();
+                    tracing::debug!(shaders = ?build.hashes, "mesh pipeline made");
+                }
+                let _ = build.host.set(made);
                 build.set_status(Status::Ready);
             }
             Err(why) => {
+                if mesh {
+                    tally.refused(&why);
+                }
                 tracing::debug!(shaders = ?build.hashes, %why, "no host pipeline");
                 build.set_status(Status::Failed);
             }
@@ -253,15 +367,21 @@ fn translate(build: &Build) -> core::result::Result<(), NotMade> {
     Ok(())
 }
 
-/// The host pipeline of `build`, on a device whose textures can be
-/// `textures`.
+/// The host pipeline of `build`, on `host`.
 fn make(
-    device: &ID3D12Device,
-    textures: &TextureFormats,
+    host: &Host,
     roots: &RootSignatures,
     build: &Build,
     rectangles: &mut RectangleShaders,
 ) -> core::result::Result<ID3D12PipelineState, NotMade> {
+    let mesh_device = match build.set {
+        StageSet::Mesh => Some(
+            host.mesh
+                .as_ref()
+                .ok_or(NotMade::Unbindable(NO_MESH_SHADERS))?,
+        ),
+        StageSet::Compute | StageSet::Graphics => None,
+    };
     translate(build)?;
     let root = roots.get(build.set);
     let program = |stage: Stage| -> Option<&Translated> {
@@ -272,20 +392,24 @@ fn make(
             .and_then(|s| s.translated())
             .and_then(core::result::Result::ok)
     };
-    match build.set {
-        StageSet::Compute => {
-            let program = program(Stage::Compute).ok_or(NotMade::Unbindable("no program"))?;
-            compute_pipeline(device, root, program).map_err(NotMade::Host)
-        }
-        StageSet::Graphics | StageSet::Mesh => {
-            let state = build
-                .graphics
-                .as_ref()
-                .ok_or(NotMade::Unbindable("graphics state not kept"))?;
-            pipeline_state::make(
-                device, textures, root, build.set, state, &program, rectangles,
-            )
-        }
+    if build.set == StageSet::Compute {
+        let program = program(Stage::Compute).ok_or(NotMade::Unbindable("no program"))?;
+        return compute_pipeline(&host.device, root, program).map_err(NotMade::Host);
+    }
+    let state = build
+        .graphics
+        .as_ref()
+        .ok_or(NotMade::Unbindable("graphics state not kept"))?;
+    match mesh_device {
+        Some(device) => pipeline_mesh::make(device, &host.textures, root, state, &program),
+        None => pipeline_state::make(
+            &host.device,
+            &host.textures,
+            root,
+            state,
+            &program,
+            rectangles,
+        ),
     }
 }
 
@@ -307,4 +431,39 @@ fn compute_pipeline(
     let made = unsafe { device.CreateComputePipelineState::<ID3D12PipelineState>(&raw const desc) };
     drop(core::mem::ManuallyDrop::into_inner(desc.pRootSignature));
     made.map_err(|e| GpuError::call("CreateComputePipelineState", &e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unsupported(what: &str) -> NotMade {
+        NotMade::Refused(Refusal::Unsupported(what.to_owned()))
+    }
+
+    #[test]
+    fn mesh_refusals_group_by_reason_up_to_the_ceiling() {
+        let tally = MeshTally::default();
+        tally.made();
+        tally.refused(&NotMade::Unbindable(NO_MESH_SHADERS));
+        tally.refused(&NotMade::Unbindable(NO_MESH_SHADERS));
+        tally.refused(&unsupported("outputs of 40000 bytes"));
+        tally.refused(&unsupported("outputs of 50000 bytes"));
+        assert_eq!(tally.counts(), (1, 4));
+        let reasons = tally.reasons();
+        assert_eq!(reasons.len(), 2, "numbers dropped, so the two group");
+        assert_eq!(reasons[0].1, 2);
+        for n in 0..MAX_MESH_REASONS {
+            tally.refused(&unsupported(&format!("reason {}", "x".repeat(n))));
+        }
+        let reasons = tally.reasons();
+        assert_eq!(
+            reasons.len(),
+            MAX_MESH_REASONS + 1,
+            "the ceiling and the rest"
+        );
+        assert!(reasons.iter().any(|(r, n)| r == OTHER_REASONS && *n == 2));
+        let ceiling = u32::try_from(MAX_MESH_REASONS).unwrap();
+        assert_eq!(tally.counts().1, 4 + ceiling);
+    }
 }

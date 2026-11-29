@@ -40,7 +40,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_WRITEBUFFERIMMEDIATE_MODE,
     D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, ID3D12CommandAllocator, ID3D12Device,
-    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList2, ID3D12PipelineState,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList2, ID3D12GraphicsCommandList6,
+    ID3D12PipelineState,
 };
 use windows::core::{HSTRING, Interface};
 
@@ -78,6 +79,9 @@ pub(crate) struct ListShared {
 struct Entry {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList2,
+    /// The same list as the interface that records mesh dispatches, where
+    /// the runtime has it.
+    mesh: Option<ID3D12GraphicsCommandList6>,
     shared: Arc<ListShared>,
 }
 
@@ -334,6 +338,7 @@ impl CommandPool {
         }
         Ok(Recording {
             list: entry.list.clone(),
+            mesh: entry.mesh.clone(),
             shared: Arc::clone(&entry.shared),
             addresses: self.breadcrumbs.gpu_addresses(entry.shared.slot),
             markers: self.markers,
@@ -367,9 +372,11 @@ impl CommandPool {
                 return Err(error);
             }
         };
+        let mesh = list.cast::<ID3D12GraphicsCommandList6>().ok();
         let entry = slot.entry.get_or_init(|| Entry {
             allocator,
             list,
+            mesh,
             shared: Arc::new(ListShared {
                 slot: number,
                 retire_at: AtomicU64::new(0),
@@ -431,6 +438,7 @@ fn make_list(
 #[derive(Debug)]
 pub struct Recording {
     list: ID3D12GraphicsCommandList2,
+    mesh: Option<ID3D12GraphicsCommandList6>,
     shared: Arc<ListShared>,
     addresses: (u64, u64),
     markers: bool,
@@ -458,6 +466,13 @@ impl Recording {
     #[must_use]
     pub fn list(&self) -> &ID3D12GraphicsCommandList {
         &self.list
+    }
+
+    /// The same list as the interface that records mesh dispatches, or
+    /// `None` where the runtime has none.
+    #[must_use]
+    pub fn mesh_list(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        self.mesh.as_ref()
     }
 
     /// The list's slot in its pool and breadcrumb buffer.

@@ -12,6 +12,7 @@
 //! "PVIR" version stage wave vgprs lds(or u32::MAX)
 //! io: 0 vertex | 1 pixel: input_addr db_shader_control count,
 //!     then per input row attr flags | 2 compute: rsrc2 x y z
+//!     | 3 mesh: clip_cntl lanes vertices primitives topology
 //! 8 target component types (bytes, 0 none) as 2 dwords
 //! user-data count, then per parameter kind table_offset sgprs register
 //!     user_data slot
@@ -24,13 +25,13 @@
 //! reason ([`Record::Unread`]), so its pipeline is made and its draws are
 //! skipped with that reason, as for a container the translator refuses.
 //!
-//! A vertex program's outputs are not in the record: they are the
+//! A vertex or mesh program's outputs are not in the record: they are the
 //! parameters its code exports, each in the row of its number, listed
 //! when the record is read.
 
 use super::super::native::{
-    ComputeIo, HwStage, NativeProgram, PsInput, ResourceClass, RootKind, RootParam, StageIo, Usage,
-    UsedResource, VsOutput,
+    ComputeIo, HwStage, MeshIo, NativeProgram, PsInput, ResourceClass, RootKind, RootParam,
+    StageIo, Usage, UsedResource, VsOutput,
 };
 use super::super::{ContainerError, SignatureElement, limit};
 use super::{RawError, UNREAD};
@@ -341,6 +342,13 @@ fn encode_io(w: &mut Writer, io: &StageIo) -> Result<(), ContainerError> {
                 w.put(t);
             }
         }
+        StageIo::Ms(m) if m.outputs.is_empty() => {
+            w.put(3);
+            for v in [m.clip_cntl, m.threads, m.max_vertices, m.max_primitives] {
+                w.put(v);
+            }
+            w.put(m.topology.into());
+        }
         _ => return Err(ContainerError::Malformed("inputs a record does not hold")),
     }
     Ok(())
@@ -395,9 +403,7 @@ fn decode_program(
         .collect::<Result<_, ContainerError>>()?;
     let words = r.count(u32::try_from(MAX_CODE_BYTES / 4).unwrap_or(u32::MAX))?;
     let code = (0..words).map(|_| r.get()).collect::<Result<Vec<_>, _>>()?;
-    if let StageIo::Vs { outputs, .. } = &mut io {
-        *outputs = exported_parameters(&code, wave);
-    }
+    list_outputs(&mut io, &code, wave);
     let program = NativeProgram {
         stage,
         wave,
@@ -446,8 +452,26 @@ fn decode_io(r: &mut Reader<'_>) -> Result<StageIo, ContainerError> {
             rsrc2: r.get()?,
             threads: [r.get()?, r.get()?, r.get()?],
         }),
+        3 => StageIo::Ms(MeshIo {
+            outputs: Vec::new(),
+            clip_cntl: r.get()?,
+            threads: r.get()?,
+            max_vertices: r.get()?,
+            max_primitives: r.get()?,
+            topology: r.byte()?,
+        }),
         _ => return Err(ContainerError::Malformed("a record of unknown inputs")),
     })
+}
+
+/// Fills in a vertex or mesh program's outputs: the parameters its `code`
+/// exports.
+fn list_outputs(io: &mut StageIo, code: &[u32], wave: WaveSize) {
+    match io {
+        StageIo::Vs { outputs, .. } => *outputs = exported_parameters(code, wave),
+        StageIo::Ms(m) => m.outputs = exported_parameters(code, wave),
+        _ => {}
+    }
 }
 
 /// The parameters `code` exports (`exp param<n>`), each as its own row,

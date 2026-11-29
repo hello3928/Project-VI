@@ -15,8 +15,13 @@
 //! [`crate::xbox::indirect`]. A draw or dispatch runs only when its
 //! pipeline has a host pipeline ([`crate::xbox::pipeline::request`]) and
 //! its programs bind ([`crate::xbox::bind`]); otherwise it is skipped and
-//! counted, never waited for. Mesh dispatches (0x408, the console's
-//! 0x3f8 two slots later) run as the host's. A command that runs is
+//! counted, never waited for. A command runs only a pipeline of its kind
+//! (a dispatch a compute pipeline, a mesh dispatch a mesh pipeline, a draw
+//! a graphics pipeline). Mesh dispatches (0x408, the console's 0x3f8 two
+//! slots later, and the console's direct `DispatchMeshX`) are recorded on
+//! the host list's `ID3D12GraphicsCommandList6`, which the pool keeps for
+//! each list; one of more groups than the host takes is skipped, counted,
+//! and the frame line counts mesh dispatches recorded and skipped. A command that runs is
 //! recorded between breadcrumbs that carry its pipeline's shader hashes. Unordered access
 //! and aliasing barriers become host barriers on every resource; the
 //! title's transitions are not followed: buffers stay in the common state
@@ -27,6 +32,8 @@
 
 use std::sync::Arc;
 
+use vi_core::RateLimited;
+
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_TYPE,
@@ -34,8 +41,6 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_UAV_BARRIER, D3D12_VIEWPORT, ID3D12GraphicsCommandList,
     ID3D12GraphicsCommandList6,
 };
-
-use windows::core::Interface;
 
 use crate::binding::StageSet;
 use crate::binding::ring::Cursor;
@@ -282,6 +287,28 @@ pub(crate) fn run(
     values: DrawValues,
     record: impl FnOnce(&ID3D12GraphicsCommandList),
 ) {
+    run_on(this, kind, values, |list, _| record(list));
+}
+
+/// Whether a command of `kind` runs a pipeline of `set`: a dispatch a
+/// compute pipeline, a mesh dispatch a mesh pipeline, any draw a graphics
+/// pipeline.
+fn runs(kind: CommandKind, set: StageSet) -> bool {
+    match kind {
+        CommandKind::Dispatch => set == StageSet::Compute,
+        CommandKind::Mesh => set == StageSet::Mesh,
+        _ => set == StageSet::Graphics,
+    }
+}
+
+/// As [`run`], with `record` given the list's mesh interface too (for a
+/// mesh dispatch, which is skipped where the list has none).
+pub(crate) fn run_on(
+    this: This,
+    kind: CommandKind,
+    values: DrawValues,
+    record: impl FnOnce(&ID3D12GraphicsCommandList, Option<&ID3D12GraphicsCommandList6>),
+) {
     guard((), || {
         // SAFETY: called from list methods with the live list the title
         // passes.
@@ -298,13 +325,14 @@ pub(crate) fn run(
             let Ok(build) = build else {
                 return false;
             };
-            let compute = kind == CommandKind::Dispatch;
-            let Some(host) = build
-                .host()
-                .filter(|_| compute == (build.stage_set() == StageSet::Compute))
-            else {
+            let Some(host) = build.host().filter(|_| runs(kind, build.stage_set())) else {
                 return false;
             };
+            let mesh = (kind == CommandKind::Mesh).then(|| recording.mesh_list().cloned());
+            if mesh == Some(None) {
+                return false;
+            }
+            let mesh = mesh.flatten();
             let bound = crate::timing::BIND.start();
             let binding = bind::bind(gpu, recording, draw, &build, values);
             drop(bound);
@@ -315,22 +343,26 @@ pub(crate) fn run(
             recording.command(kind, build.hashes(), |list| {
                 // SAFETY: binds a live host pipeline on an open host list.
                 unsafe { list.SetPipelineState(host) };
-                record(list);
+                record(list, mesh.as_ref());
             });
-            gpu.note_recorded(compute);
+            gpu.note_recorded(kind);
             true
         });
         if ran != Some(true) {
-            skipped(this);
+            skipped(this, kind);
         }
     });
 }
 
-/// Counts a skipped draw or dispatch on the device of list `this`.
-pub(crate) fn skipped(this: This) {
+/// Counts a skipped command of `kind` on the device of list `this`.
+pub(crate) fn skipped(this: This, kind: CommandKind) {
     // SAFETY: called from list methods with the live list the title passes.
     let list = unsafe { crate::xbox::list::body(this) };
-    list.device().gpu().note_skipped(list_hashes(this));
+    let gpu = list.device().gpu();
+    if kind == CommandKind::Mesh {
+        gpu.note_mesh_skipped();
+    }
+    gpu.note_skipped(list_hashes(this));
 }
 
 /// The shader hashes of the pipeline list `this` has set.
@@ -398,17 +430,68 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
     dispatch(this, x, y, z);
 }
 
-/// `DispatchMesh(x, y, z)`: groups of the mesh pipeline set. A host
-/// list that cannot dispatch mesh work (no `ID3D12GraphicsCommandList6`)
-/// records nothing; the device made mesh pipelines only where it can.
+/// The most groups a host mesh dispatch takes in one dimension.
+pub(crate) const MAX_MESH_GROUPS: u32 = 65_535;
+
+/// The most groups a host mesh dispatch takes in all.
+pub(crate) const MAX_MESH_GROUPS_TOTAL: u64 = 1 << 22;
+
+/// Whether the host dispatches `x` by `y` by `z` mesh groups: none past
+/// [`MAX_MESH_GROUPS`] in a dimension or [`MAX_MESH_GROUPS_TOTAL`] in all,
+/// which D3D12 leaves undefined.
+pub(crate) fn mesh_groups_fit(x: u32, y: u32, z: u32) -> bool {
+    let total = u64::from(x)
+        .saturating_mul(u64::from(y))
+        .saturating_mul(u64::from(z));
+    x.max(y).max(z) <= MAX_MESH_GROUPS && total <= MAX_MESH_GROUPS_TOTAL
+}
+
+/// A mesh dispatch of more groups than the host takes was skipped.
+static MESH_TOO_LARGE: RateLimited =
+    RateLimited::new("a mesh dispatch of more groups than the host takes was skipped");
+
+/// `DispatchMesh(x, y, z)` (0x408 in the newer layout, PC's method of
+/// `ID3D12GraphicsCommandList6` at 0x3f8 two slots later, as the old
+/// runtime found it): recorded on the host list's mesh interface. A
+/// dispatch of no group is nothing; one of more groups than the host
+/// takes is skipped (counted, logged).
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
-    run(this, CommandKind::Mesh, DrawValues::default(), |list| {
-        if let Ok(mesh) = list.cast::<ID3D12GraphicsCommandList6>() {
-            // SAFETY: a mesh dispatch on an open host list with a mesh
-            // pipeline bound.
+    if x == 0 || y == 0 || z == 0 {
+        return;
+    }
+    if !mesh_groups_fit(x, y, z) {
+        if let Some(count) = MESH_TOO_LARGE.tick() {
+            tracing::debug!(x, y, z, count, "{}", MESH_TOO_LARGE.message());
+        }
+        guard((), || skipped(this, CommandKind::Mesh));
+        return;
+    }
+    run_on(this, CommandKind::Mesh, DrawValues::default(), |_, mesh| {
+        if let Some(mesh) = mesh {
+            // SAFETY: a mesh dispatch the host takes, on an open host
+            // list with a mesh pipeline bound.
             unsafe { mesh.DispatchMesh(x, y, z) };
         }
     });
+}
+
+/// A mesh dispatch whose group count is in GPU memory was skipped.
+static MESH_INDIRECT: RateLimited =
+    RateLimited::new("a console mesh dispatch whose group count is in GPU memory was skipped");
+
+/// The console's `DispatchMeshX(x, flags, indirect arguments, payload)`
+/// (0x320 in the newer layout, as the old runtime found it): a direct one
+/// is [`dispatch_mesh`] of `x` groups; one whose count the GPU reads
+/// (`indirect` not 0) is skipped, counted.
+extern "system" fn dispatch_mesh_x(this: This, x: u32, _flags: u64, indirect: u64, _payload: u64) {
+    if indirect != 0 {
+        if let Some(count) = MESH_INDIRECT.tick() {
+            tracing::debug!(count, "{}", MESH_INDIRECT.message());
+        }
+        guard((), || skipped(this, CommandKind::Mesh));
+        return;
+    }
+    dispatch_mesh(this, x, 1, 1);
 }
 
 /// A barrier as the title passes it: type, flags, then the type's fields.
@@ -559,6 +642,7 @@ pub(crate) const fn fill(table: &mut [*const (); crate::xbox::object::TABLE_SLOT
     table[26] = barrier as *const (); // 0xd0
     table[32] = set_heaps as *const (); // 0x100
     table[80] = dispatch_x as *const (); // 0x280 (0x270 + 2 slots)
+    table[100] = dispatch_mesh_x as *const (); // 0x320 (0x310 + 2 slots)
     table[129] = dispatch_mesh as *const (); // 0x408 (0x3f8 + 2 slots)
     table[131] = pipe_sync as *const (); // 0x418 top of pipe (0x408 + 2)
     table[132] = pipe_sync as *const (); // 0x420 bottom of pipe (0x410 + 2)
@@ -567,6 +651,29 @@ pub(crate) const fn fill(table: &mut [*const (); crate::xbox::object::TABLE_SLOT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_dispatches_fit_the_hosts_limits_per_dimension_and_in_all() {
+        assert!(mesh_groups_fit(1, 1, 1));
+        assert!(mesh_groups_fit(MAX_MESH_GROUPS, 64, 1));
+        assert!(!mesh_groups_fit(MAX_MESH_GROUPS + 1, 1, 1));
+        assert!(!mesh_groups_fit(1, 1, MAX_MESH_GROUPS + 1));
+        assert!(
+            !mesh_groups_fit(MAX_MESH_GROUPS, MAX_MESH_GROUPS, 1),
+            "in all"
+        );
+        assert!(!mesh_groups_fit(u32::MAX, u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    fn commands_run_only_pipelines_of_their_kind() {
+        assert!(runs(CommandKind::Mesh, StageSet::Mesh));
+        assert!(!runs(CommandKind::Mesh, StageSet::Graphics));
+        assert!(!runs(CommandKind::Draw, StageSet::Mesh));
+        assert!(!runs(CommandKind::DrawIndexed, StageSet::Compute));
+        assert!(runs(CommandKind::Dispatch, StageSet::Compute));
+        assert!(!runs(CommandKind::Dispatch, StageSet::Mesh));
+    }
 
     #[test]
     fn a_recording_keeps_each_mapping_once_until_its_notes_are_full() {

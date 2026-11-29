@@ -83,6 +83,7 @@ pub(crate) mod page_pool;
 pub(crate) mod page_views;
 pub(crate) mod pipeline;
 pub(crate) mod pipeline_build;
+pub(crate) mod pipeline_mesh;
 pub(crate) mod pipeline_state;
 pub(crate) mod present;
 pub(crate) mod query;
