@@ -4,7 +4,8 @@
 //! cannot sample, so it gets a host texture of the same shape, and its
 //! bytes are detiled into it: by the GPU pass (`crate::detile`, in
 //! `on_gpu`) when its memory lies in a section a title buffer has opened
-//! as a heap, else on the CPU with `vi-formats` through a staging buffer.
+//! as a heap, else on the CPU with `vi-formats` into staging memory. Both
+//! go through memory taken once and reused ([`upload_pool`]).
 //! A host texture in a wider format than the title's is detiled on the
 //! CPU, each detiled row widened in place ([`crate::widen`]).
 //!
@@ -21,9 +22,11 @@
 //! host writes on the title's behalf such as file reads, and by the hash
 //! check). CPU stores the title makes itself reach nothing we can see, so
 //! a texture not known to have changed is hashed at most once a frame,
-//! within a per-frame byte budget ([`HostTexture::check`]); a texture the
-//! GPU wrote (a render target, a written view) is never compared, since
-//! its host copy is the newer one, until the title's memory is reported
+//! within a per-frame byte budget ([`HostTexture::check`]), on a thread of
+//! its own ([`hasher`]), which also takes the hash of what an upload
+//! uploaded: the threads recording lists never hash. A texture the GPU
+//! wrote (a render target, a written view) is never compared, since its
+//! host copy is the newer one, until the title's memory is reported
 //! written again.
 //!
 //! **What it is not.** A texture in a swizzle mode `vi-formats` cannot
@@ -36,30 +39,46 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use vi_formats::{Layout, LinearPitch, Subresource, SurfaceDesc};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
+    ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use crate::error::{GpuError, Result};
 use crate::shader::shader_hash;
+use crate::submit::Stamp;
 use crate::submit::reclaim::{LIST_WORDS, Lists};
 use crate::widen::Widening;
 
+pub mod hasher;
 mod on_gpu;
 pub mod twin;
+pub mod upload_pool;
 
+pub use hasher::Hasher;
+pub use on_gpu::GpuPass;
 pub use twin::DepthTwin;
+pub use upload_pool::{UploadKind, UploadPools};
 
 /// The most subresources an upload covers.
 pub const MAX_SUBRESOURCES: usize = 256;
 
-/// The largest texture uploaded at once.
-pub const MAX_UPLOAD_BYTES: u64 = 256 << 20;
+/// The largest texture uploaded at once: an upload pool's size.
+pub const MAX_UPLOAD_BYTES: u64 = upload_pool::POOL_BYTES;
+
+/// What a texture's change check found ([`HostTexture::check`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Check {
+    /// Its title memory changed, or may have: upload it.
+    Upload,
+    /// Nothing to do now.
+    Unchanged,
+    /// Its title memory is to be hashed and compared, off the recording
+    /// thread ([`Hasher::compare`]).
+    Compare,
+}
 
 /// A title texture's host home.
 #[derive(Debug)]
@@ -85,6 +104,8 @@ pub struct HostTexture {
     checked: AtomicU64,
     /// An upload was refused for its layout, logged.
     refused: AtomicBool,
+    /// The title released it: its title memory is no longer read.
+    released: AtomicBool,
     /// The pool lists whose recordings used it, as bits
     /// (`crate::submit::Lists`): a released texture waits for them.
     users: [AtomicU64; LIST_WORDS],
@@ -157,6 +178,7 @@ impl HostTexture {
             hash: AtomicU64::new(0),
             checked: AtomicU64::new(0),
             refused: AtomicBool::new(false),
+            released: AtomicBool::new(false),
             users: [const { AtomicU64::new(0) }; LIST_WORDS],
             read_format: view_format,
             write_format: view_format,
@@ -288,6 +310,29 @@ impl HostTexture {
         self.changed.store(true, Ordering::Release);
     }
 
+    /// Whether its next use uploads it.
+    #[must_use]
+    pub fn is_changed(&self) -> bool {
+        self.changed.load(Ordering::Acquire)
+    }
+
+    /// Its host texture holds its title bytes as they are now.
+    pub fn mark_uploaded(&self) {
+        self.changed.store(false, Ordering::Release);
+    }
+
+    /// The title released it: its title memory is read no more
+    /// ([`Hasher::close_gate`]).
+    pub fn mark_released(&self) {
+        self.released.store(true, Ordering::Release);
+    }
+
+    /// Whether the title released it.
+    #[must_use]
+    pub fn is_released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
+
     /// The GPU wrote the host texture: title memory no longer says what it
     /// holds.
     pub fn mark_gpu_written(&self) {
@@ -295,28 +340,49 @@ impl HostTexture {
         self.changed.store(false, Ordering::Release);
     }
 
-    /// Whether the next use must upload it, hashing its title memory if it
-    /// was not hashed in `frame` and `budget` (bytes left to hash in the
-    /// frame, taken from) allows.
-    pub fn check(&self, frame: u64, budget: &AtomicU64) -> bool {
+    /// Whether the next use must upload it ([`Check::Upload`]), or its
+    /// title memory is to be compared with its hash, when it was not in
+    /// `frame` and `budget` (bytes left to hash in the frame, taken from)
+    /// allows ([`Check::Compare`]).
+    pub fn check(&self, frame: u64, budget: &AtomicU64) -> Check {
         let _timed = crate::timing::TEXTURE_CHECK.start();
         if self.gpu_written.load(Ordering::Acquire) {
-            return false;
+            return Check::Unchanged;
         }
         if self.changed.load(Ordering::Acquire) {
-            return true;
+            return Check::Upload;
         }
         if self.checked.swap(frame, Ordering::AcqRel) == frame {
-            return false;
+            return Check::Unchanged;
         }
         let taken = budget.fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
             left.checked_sub(self.bytes)
         });
         if taken.is_err() {
-            return false;
+            return Check::Unchanged;
         }
+        Check::Compare
+    }
+
+    /// Its title bytes as they are now become its hash: they were just
+    /// uploaded.
+    ///
+    /// # Safety
+    /// Its title memory is mapped: the title holds it.
+    pub unsafe fn settle_hash(&self) {
+        self.hash.store(self.title_hash(), Ordering::Release);
+    }
+
+    /// Marks it changed when its title bytes no longer have its hash and
+    /// the GPU has not written it since.
+    ///
+    /// # Safety
+    /// As [`HostTexture::settle_hash`].
+    pub unsafe fn compare_hash(&self) {
         let now = self.title_hash();
-        now != self.hash.load(Ordering::Acquire)
+        if now != self.hash.load(Ordering::Acquire) && !self.gpu_written.load(Ordering::Acquire) {
+            self.changed.store(true, Ordering::Release);
+        }
     }
 
     /// The hash of its title bytes.
@@ -336,87 +402,61 @@ impl HostTexture {
         unsafe { core::slice::from_raw_parts(at, usize::try_from(self.bytes).unwrap_or(0)) }
     }
 
-    /// Records the upload of its title bytes into `list`, the host
-    /// texture in the copy-destination state; the staging buffer, which
-    /// must live until the list has run. `None` when there is nothing to
-    /// upload: a layout `vi-formats` cannot address, or one whose
-    /// footprints the host texture's do not hold (past
-    /// [`MAX_UPLOAD_BYTES`] or [`MAX_SUBRESOURCES`], or a subresource that
-    /// does not detile into them). Such a texture is refused until its
-    /// title memory changes again, logged once: an upload that cannot be
-    /// made is not tried at every use.
-    ///
-    /// # Errors
-    /// [`GpuError::Call`] when D3D12 refuses the staging buffer or its
-    /// mapping.
+    /// Records the upload of its title bytes into `list`, the list of the
+    /// recording `stamp` names, the host texture in the copy-destination
+    /// state, through staging memory from `pools`, held for the recording;
+    /// whether it did. It does not when there is nothing to upload: a
+    /// layout `vi-formats` cannot address, or one whose footprints the
+    /// host texture's do not hold (past [`MAX_UPLOAD_BYTES`] or
+    /// [`MAX_SUBRESOURCES`], or a subresource that does not detile into
+    /// them); such a texture is refused until its title memory changes
+    /// again, logged once: an upload that cannot be made is not tried at
+    /// every use. Nor when no staging memory is free: the upload is put
+    /// off, and the texture stays changed.
     pub fn upload(
         &self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
-    ) -> Result<Option<ID3D12Resource>> {
+        pools: &UploadPools,
+        stamp: Stamp,
+    ) -> bool {
         let _timed = crate::timing::UPLOAD_CPU.start();
         if !self.is_addressable() {
             self.refuse(&"a texture in a layout not detiled on the CPU");
-            return Ok(None);
+            return false;
         }
         let mut footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); MAX_SUBRESOURCES];
         let (count, total) = match self.footprints(device, &mut footprints) {
             Ok(found) => found,
             Err(error) => {
                 self.refuse(&error);
-                return Ok(None);
+                return false;
             }
         };
-        let staging = staging_buffer(device, total)?;
-        let hash = self.title_hash();
-        let filled = self.fill(&staging, &footprints[..count]);
-        if let Err(error) = filled {
-            if let GpuError::Call { .. } = error {
-                return Err(error);
-            }
-            // Nothing was recorded: the staging buffer goes now.
-            self.hash.store(hash, Ordering::Release);
+        let footprints = &footprints[..count];
+        let Some(mut staging) = pools.take(UploadKind::Staging, total) else {
+            return false;
+        };
+        let Some(linear) = staging.mapped() else {
+            return false;
+        };
+        if let Err(error) = self.detile_into(linear, footprints) {
+            // Nothing was recorded: the lease goes back now.
             self.refuse(&error);
-            return Ok(None);
+            return false;
         }
-        for (index, footprint) in footprints[..count].iter().enumerate() {
-            copy(list, &self.resource, &staging, index, footprint);
+        for (index, footprint) in footprints.iter().enumerate() {
+            let at = with_offset(footprint, staging.offset());
+            copy(list, &self.resource, staging.resource(), index, &at);
         }
-        self.hash.store(hash, Ordering::Release);
-        self.changed.store(false, Ordering::Release);
-        Ok(Some(staging))
+        staging.hold(stamp);
+        self.mark_uploaded();
+        true
     }
 
-    /// Detiles its title bytes into `staging`, subresource by subresource
-    /// at `footprints`, widening the first plane's texels as its widening
-    /// says when the host's are wider.
-    fn fill(
-        &self,
-        staging: &ID3D12Resource,
-        footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
-    ) -> Result<()> {
-        let total = footprints.last().map_or(0, |f| {
-            f.Offset
-                + u64::from(f.Footprint.RowPitch)
-                    * u64::from(f.Footprint.Height)
-                    * u64::from(f.Footprint.Depth)
-        });
-        let len = usize::try_from(total).unwrap_or(0);
-        let mut mapped = core::ptr::null_mut();
-        let nothing_read = D3D12_RANGE { Begin: 0, End: 0 };
-        // SAFETY: maps a live upload buffer of at least `len` bytes.
-        unsafe { staging.Map(0, Some(&raw const nothing_read), Some(&raw mut mapped)) }
-            .map_err(|e| GpuError::call("Resource::Map(staging)", &e))?;
-        // SAFETY: the mapping holds the buffer's bytes, at least `len`, and
-        // nothing else reads or writes them until it is unmapped below.
-        let linear = unsafe { core::slice::from_raw_parts_mut(mapped.cast::<u8>(), len) };
-        let result = self.detile_into(linear, footprints);
-        // SAFETY: unmaps the mapping made above; `linear` is not used after.
-        unsafe { staging.Unmap(0, None) };
-        result
-    }
-
-    /// Detiles every subresource at `footprints` into `linear`.
+    /// Detiles every subresource at `footprints` into `linear`, widening
+    /// the first plane's texels as its widening says when the host's are
+    /// wider.
     fn detile_into(
         &self,
         linear: &mut [u8],
@@ -546,47 +586,6 @@ impl HostTexture {
 #[path = "texture_tests.rs"]
 mod tests;
 
-/// An upload buffer of `bytes`.
-fn staging_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource> {
-    let _timed = crate::timing::STAGING.start();
-    let props = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_UPLOAD,
-        ..Default::default()
-    };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: bytes,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: DXGI_FORMAT_UNKNOWN,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..Default::default()
-    };
-    let mut buffer: Option<ID3D12Resource> = None;
-    // SAFETY: a committed upload buffer on a live device; pointers outlive
-    // the call.
-    unsafe {
-        device.CreateCommittedResource(
-            &raw const props,
-            D3D12_HEAP_FLAG_NONE,
-            &raw const desc,
-            D3D12_RESOURCE_STATE_GENERIC_READ,
-            None,
-            &raw mut buffer,
-        )
-    }
-    .map_err(|e| GpuError::call("CreateCommittedResource(staging)", &e))?;
-    buffer.ok_or(GpuError::Call {
-        call: "CreateCommittedResource(staging)",
-        hresult: 0,
-    })
-}
-
 /// Widens, in place, every row of the subresource at `footprint` of
 /// `linear`, detiled there at the title's texel size.
 fn widen_rows(
@@ -608,6 +607,17 @@ fn widen_rows(
             return;
         };
         widening.widen_row(bytes, texels);
+    }
+}
+
+/// `footprint`, placed `offset` bytes further into its buffer.
+fn with_offset(
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    offset: u64,
+) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        Offset: footprint.Offset + offset,
+        ..*footprint
     }
 }
 
