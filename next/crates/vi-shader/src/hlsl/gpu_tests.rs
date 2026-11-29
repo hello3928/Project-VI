@@ -1799,6 +1799,118 @@ fn a_mask_test_of_lanes_outside_exec_is_refused_where_its_path_keeps_the_others(
     }
 }
 
+/// A 32-lane compute program of 64 threads with four user SGPRs whose
+/// root parameters lie in the spill table: a root descriptor at user-data
+/// dword 16 and three root constants at 18. Its code takes the table's
+/// address from s[0:1] (masked to 40 bits), loads the descriptor's
+/// address and constant 1 from the table, and adds the constant to each
+/// lane's dword of title memory.
+fn spilled_user_data_program() -> NativeProgram {
+    use crate::container::{ComputeIo, RootKind, RootParam};
+    const S_AND_B32: u32 = 0x0e;
+    const S_LOAD_DWORDX2: u32 = 0x01;
+    let mut a = Asm::new();
+    a.w(asm::sop2(S_AND_B32, 3, 1, LITERAL))
+        .w(0xFF)
+        .w(asm::sop1(op::S_MOV_B32, 2, 0))
+        .i(&asm::smem(S_LOAD_DWORDX2, 8, 2, 0))
+        .i(&asm::smem(S_LOAD_DWORD, 10, 2, 0xC))
+        .w(asm::vop2(V_LSHLREV_B32, 1, int(2), 0))
+        .i(&super::tests::global_load(2, 1, 8, 0))
+        .w(asm::vop2(0x25, 5, 10, 2))
+        .i(&super::tests::global_store(1, 5, 8, 768))
+        .end();
+    let param = |kind, sgprs, user_data, slot| RootParam {
+        kind,
+        table_offset_dwords: 0,
+        sgprs,
+        base_register: 0,
+        user_data,
+        slot,
+    };
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave: WaveSize::Wave32,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: Some(16),
+        lds_bytes: Some(0),
+        user_data: vec![
+            param(RootKind::Descriptor, 2, 16, 0),
+            param(RootKind::Constants, 3, 18, 1),
+        ],
+        resources: Vec::new(),
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 4 << 1,
+            threads: [64, 1, 1],
+        }),
+    }
+}
+
+#[test]
+fn root_arguments_in_the_spill_table_match_the_console_on_the_gpu() {
+    use super::interface::UserSource;
+    let p = spilled_user_data_program();
+    let t = ok(&p, Options::default());
+    // The spilled dwords take b0 dwords past the four user SGPRs.
+    let user: Vec<(u8, UserSource)> = t
+        .interface
+        .user_data
+        .iter()
+        .map(|u| (u.dword, u.source))
+        .collect();
+    assert_eq!(
+        user,
+        vec![
+            (
+                4,
+                UserSource::Address {
+                    parameter: 0,
+                    high: false
+                }
+            ),
+            (
+                5,
+                UserSource::Address {
+                    parameter: 0,
+                    high: true
+                }
+            ),
+            (
+                6,
+                UserSource::Constant {
+                    parameter: 1,
+                    offset: 1
+                }
+            ),
+        ]
+    );
+    let Some(host) = host() else {
+        eprintln!("spill table: no GPU host; skipped");
+        return;
+    };
+    let Some(dxil) = compile(&t) else {
+        eprintln!("spill table: no DXC; skipped");
+        return;
+    };
+    let ins = ints(101);
+    let mut memory = vec![0u32; TITLE_BYTES / 4];
+    memory[..LANES].copy_from_slice(&ins);
+    let mut h = host
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ran = h.run(&dxil, &[0, 0, 0, 0, TITLE_BASE, 0, 77], &mut memory, 1);
+    assert!(ran.is_ok(), "{ran:?}");
+    for (i, &a) in ins.iter().enumerate() {
+        assert_eq!(
+            memory[192 + i],
+            a.wrapping_add(77),
+            "lane {i}\n{}",
+            t.source
+        );
+    }
+}
+
 const GLOBAL_ATOMIC_CMPSWAP: u32 = 0x31;
 const GLOBAL_ATOMIC_ADD: u32 = 0x32;
 const GLOBAL_ATOMIC_FMIN: u32 = 0x3f;

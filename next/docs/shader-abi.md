@@ -36,6 +36,8 @@ How views are read, so the GPU side makes the matching host view at the slot:
 
 The vertex program's vertex index (the console's v0) is `SV_VertexID` plus host constant 2, as the console's includes the base vertex.
 
+A compute program has at most 16 user SGPRs. Where its root parameters lie at user-data dword 16 or past it, and none covers SGPRs 0 and 1, it reads them from the console's spill table: `s_load` from the 40-bit address in s[0:1] (the high dword masked to 8 bits), byte `4k` of the table being user-data dword `16 + k`, as every such program of the title's (its ray-tracing structure builder's) does. The host has no such table: each dword such a load reads is the root argument it holds, in a `b0` dword of its own past the program's user SGPRs, which `Interface::user_data` names as any other; s[0:1] themselves are 0 (an unmapped title address) wherever else the code uses them, and a load from the table at a computed offset is refused.
+
 ### The program's own host constants (dwords 4-7)
 
 | `HostConstant` | Dword holds |

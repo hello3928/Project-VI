@@ -351,6 +351,9 @@ pub(super) fn smem(
     if shape.base == 4 {
         return scalar_buffer(cx, at, op, data, &off);
     }
+    if let Some(first) = spill_table_dword(cx, at)? {
+        return spill_load(cx, op, data, first);
+    }
     let lo = cx.operand(op, base, 0)?;
     let hi = cx.operand(op, base, 1)?;
     let from_code =
@@ -377,6 +380,104 @@ pub(super) fn smem(
         out.def(v, e);
     }
     Ok(out)
+}
+
+/// A scalar load of `data` from a compute program's spill table, from
+/// its dword `first`: the root arguments those user-data dwords hold.
+fn spill_load(cx: &mut Cx<'_>, op: &Op, data: Operand, first: u32) -> Result<OpOut, Refusal> {
+    let mut out = OpOut::default();
+    for k in 0..data.count() {
+        let Some(v) = cx.dst(op, data, k)? else {
+            continue;
+        };
+        let e = match super::stage::spilled_user_dword(cx, first + u32::from(k)) {
+            Some(e) => e,
+            None if !cx.is_read(v) => "0u".into(),
+            None => {
+                return Err(Refusal::Input(
+                    "a spilled user-data dword no root parameter covers",
+                ));
+            }
+        };
+        out.def(v, e);
+    }
+    Ok(out)
+}
+
+/// For a scalar load from a compute program's spill table
+/// ([`super::stage::spills_user_data`]): the first table dword it reads.
+fn spill_table_dword(cx: &Cx<'_>, at: OpRef) -> Result<Option<u32>, Refusal> {
+    if !super::stage::spills_user_data(cx) {
+        return Ok(None);
+    }
+    let op = cx.op_at(at)?;
+    let Some(base) = (match cx.inst(op)?.fields {
+        Fields::Smem(s) => s.base,
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let first = cx.p.native.stage.user_sgpr(0);
+    for (dword, sgpr) in [(0, first), (1, first + 1)] {
+        let v = op_reg(base, dword).and_then(|r| cx.p.ir.read(op, r));
+        if v.and_then(|v| entry_sgpr_of(cx, v)) != Some(sgpr) {
+            return Ok(None);
+        }
+    }
+    let offset =
+        cx.p.resources
+            .scalar_loads()
+            .iter()
+            .find(|l| l.at == at)
+            .map(|l| l.offset);
+    match offset {
+        Some(crate::resource::Offset::Constant(c)) if c >= 0 && c % 4 == 0 => {
+            Ok(Some(u32::try_from(c / 4).map_err(|_| Refusal::TooLarge)?))
+        }
+        _ => Err(Refusal::Input(
+            "a spilled user-data dword at a computed or unaligned offset",
+        )),
+    }
+}
+
+/// Copies and masks (`s_mov_b32`, `s_and_b32` with a constant) a spill
+/// table's address goes through, at most.
+const MAX_ADDRESS_STEPS: usize = 8;
+
+/// The SGPR whose value on entry `v` is, through copies and masks with a
+/// constant (the 40-bit address's high dword masked to 8 bits).
+fn entry_sgpr_of(cx: &Cx<'_>, mut v: ValueId) -> Option<u16> {
+    let ir = cx.p.ir;
+    for _ in 0..MAX_ADDRESS_STEPS {
+        let info = ir.value(v)?;
+        let at = match info.def {
+            crate::ir::Def::Entry => return info.reg.sgpr_number().map(u16::from),
+            crate::ir::Def::Op(at) => at,
+            crate::ir::Def::Phi { .. } => return None,
+        };
+        let op = ir.op(at)?;
+        let inst = cx.inst(op).ok()?;
+        let Fields::Salu(x) = inst.fields else {
+            return None;
+        };
+        let regs: Vec<ValueId> = x
+            .src
+            .iter()
+            .flatten()
+            .filter_map(|&o| op_reg(o, 0).and_then(|r| ir.read(op, r)))
+            .collect();
+        let constants = x
+            .src
+            .iter()
+            .flatten()
+            .filter(|o| op_reg(**o, 0).is_none())
+            .count();
+        v = match (inst.name(), regs.as_slice(), constants) {
+            ("s_mov_b32", [s], 0) | ("s_and_b32", [s], 1) => *s,
+            _ => return None,
+        };
+    }
+    None
 }
 
 /// A descriptor load from a table: its byte address in the heap, kept in

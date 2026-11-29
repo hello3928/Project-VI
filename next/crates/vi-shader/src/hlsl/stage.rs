@@ -207,21 +207,73 @@ fn user_dword(cx: &mut Cx<'_>, dword: u8) -> Option<String> {
     }
     let source = user_source(cx, dword)?;
     cx.iface.add_user(dword, source);
+    Some(user_expr(dword, source))
+}
+
+/// What the program computes with from `b0` dword `dword` holding
+/// `source`: a table base back as a byte address, the rest as they are.
+fn user_expr(dword: u8, source: UserSource) -> String {
     let raw = format!("vi_ud({dword})");
-    Some(match source {
+    match source {
         UserSource::TableBase {
             samplers: false, ..
         } => format!("({raw} << 5)"),
         UserSource::TableBase { samplers: true, .. } => format!("({raw} << 4)"),
         UserSource::Constant { .. } | UserSource::Address { .. } => raw,
-    })
+    }
+}
+
+/// The first user-data dword of a compute program's spill table.
+const SPILL_FIRST: u8 = 16;
+
+/// Whether the compute program reads root arguments from a spill table:
+/// some lie at user-data dword [`SPILL_FIRST`] or past it, and no root
+/// parameter covers SGPRs 0 and 1, which hold the table's address.
+///
+/// GFX10 gives a compute program at most 16 user SGPRs. In the title's
+/// programs whose root parameters lie past them (each from dword 16), the
+/// code loads them with `s_load` from the 40-bit address in s[0:1] (the
+/// high dword masked to 8 bits): byte `4k` of the table is user-data
+/// dword `16 + k`. The host has no such table: such a load reads the
+/// dwords from `b0` instead ([`spilled_user_dword`]), and s[0:1] itself
+/// is 0, an unmapped title address, wherever else the code uses it.
+pub(super) fn spills_user_data(cx: &Cx<'_>) -> bool {
+    let native = cx.p.native;
+    let StageIo::Cs(c) = &native.io else {
+        return false;
+    };
+    c.user_sgprs() >= 2
+        && native.user_data.iter().any(|r| r.user_data >= SPILL_FIRST)
+        && user_source(cx, 0).is_none()
+        && user_source(cx, 1).is_none()
+}
+
+/// User-data dword `16 + k` of a compute program's spill table
+/// ([`spills_user_data`]): the root argument it holds, in a `b0` dword of
+/// its own, past those of the program's user SGPRs. `None` where no root
+/// parameter covers it, or `b0` has no free dword.
+pub(super) fn spilled_user_dword(cx: &mut Cx<'_>, k: u32) -> Option<String> {
+    let dword = u8::try_from(u32::from(SPILL_FIRST).checked_add(k)?).ok()?;
+    let source = user_source(cx, dword)?;
+    let (_, sgprs) = user_range(cx);
+    let taken = |cx: &Cx<'_>, d: u8| cx.iface.user_data.iter().any(|u| u.dword == d);
+    let index = match cx.iface.user_data.iter().find(|u| u.source == source) {
+        Some(u) => u.dword,
+        None => (u8::try_from(sgprs).ok()?..MAX_USER_DWORDS).find(|&d| !taken(cx, d))?,
+    };
+    cx.iface.add_user(index, source);
+    Some(user_expr(index, source))
 }
 
 /// The expression an SGPR holds on entry.
 fn sgpr_entry(cx: &mut Cx<'_>, n: u16) -> Option<String> {
     let (first, count) = user_range(cx);
     if n >= first && n - first < count {
-        return user_dword(cx, u8::try_from(n - first).ok()?);
+        let dword = u8::try_from(n - first).ok()?;
+        if dword < 2 && spills_user_data(cx) {
+            return Some("0u".into());
+        }
+        return user_dword(cx, dword);
     }
     match (&cx.p.native.io, cx.stage) {
         (StageIo::Cs(c), _) => {
