@@ -77,8 +77,8 @@ fn descriptor_loads(cx: &Cx<'_>) -> HashMap<OpRef, u8> {
 }
 
 /// The loads descriptors come from, with what each is for: a use's own
-/// load, and the loads a sampler's dwords are merged from by phis
-/// ([`super::image::find_sampler_phis`]).
+/// load, and the loads a sampler's or image's dwords are merged from by phis
+/// ([`super::image::find_table_phis`]).
 fn loaded_descriptors(cx: &Cx<'_>) -> Vec<(OpRef, Role)> {
     let res = cx.p.resources;
     let ir = cx.p.ir;
@@ -86,7 +86,7 @@ fn loaded_descriptors(cx: &Cx<'_>) -> Vec<(OpRef, Role)> {
     for u in res.uses() {
         match u.source {
             Source::Loaded { load, .. } => out.push((load, u.role)),
-            Source::Mixed if u.role == Role::Sampler => {
+            Source::Mixed if matches!(u.role, Role::Sampler | Role::Image) => {
                 for &w in &u.words {
                     let Some(crate::resource::Origin::Joined { value }) = res.origin(w) else {
                         continue;

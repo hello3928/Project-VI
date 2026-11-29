@@ -53,6 +53,8 @@ mod gpu_host;
 mod gpu_tests;
 
 #[cfg(test)]
+mod table_tests;
+#[cfg(test)]
 mod tests;
 
 pub use interface::{

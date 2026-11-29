@@ -793,7 +793,7 @@ fn copies(cx: &mut Cx<'_>, from: BlockId, to: BlockId) -> Result<Vec<String>, Re
             continue;
         }
         let address = cx
-            .sampler_phis
+            .table_phis
             .addresses
             .get(&phi.value)
             .and_then(|a| a.get(k))
