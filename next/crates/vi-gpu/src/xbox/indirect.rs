@@ -11,22 +11,26 @@
 //! the console's single-pass dispatch (105, run as a dispatch) (as the old
 //! runtime found them, `crates/pvi-gpu/src/signature.rs` and `list.rs`).
 //!
-//! **What we do.** A signature of one draw, indexed draw or dispatch
-//! argument becomes a host command signature of that argument and the
-//! title's stride, made with the signature; an execution binds the list's
-//! pipeline as a direct draw or dispatch does (`crate::xbox::bind`) and
-//! runs it over the arguments' and count's host homes. The host constants
-//! a draw passes (first vertex and instance) are 0 for an indirect one.
+//! **What we do.** A signature of one draw, indexed draw, dispatch or mesh
+//! dispatch argument becomes a host command signature of that argument
+//! and the title's stride, made with the signature (a mesh one only on a
+//! host with mesh shaders); an execution binds the list's pipeline as a
+//! direct command of its kind does (`crate::xbox::bind`), a mesh dispatch
+//! a mesh pipeline only, and runs it over the arguments' and count's host
+//! homes. The host constants a draw passes (first vertex and instance)
+//! are 0 for an indirect one.
 //!
-//! **Not done yet.** Signatures that change root arguments, and mesh
-//! dispatches, are refused when made (logged), and their executions are
-//! skipped.
+//! **Not done yet.** Signatures that change root arguments are refused
+//! when made (logged), and their executions are skipped. The group counts
+//! of an indirect mesh dispatch are the GPU's to read, so the host's
+//! limits on them (`crate::xbox::list_commands::mesh_groups_fit`) are not
+//! checked.
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_SIGNATURE_DESC, D3D12_INDIRECT_ARGUMENT_DESC, D3D12_INDIRECT_ARGUMENT_TYPE,
-    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
-    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, ID3D12CommandSignature, ID3D12DeviceChild,
-    ID3D12Object, ID3D12Pageable, ID3D12RootSignature,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+    ID3D12CommandSignature, ID3D12DeviceChild, ID3D12Object, ID3D12Pageable, ID3D12RootSignature,
 };
 use windows::core::{GUID, Interface};
 
@@ -74,6 +78,10 @@ fn argument(kind: u32) -> Option<(D3D12_INDIRECT_ARGUMENT_TYPE, CommandKind)> {
             CommandKind::DrawIndexed,
         )),
         2 | 105 => Some((D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, CommandKind::Dispatch)),
+        10 => Some((
+            D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+            CommandKind::Mesh,
+        )),
         _ => None,
     }
 }
@@ -191,7 +199,7 @@ extern "system" fn execute(
         let (Some(host), Some((args, at))) =
             (body.host.clone(), buffer_at(arguments, offset, lists))
         else {
-            list_commands::skipped(list);
+            list_commands::skipped(list, body.kind);
             return;
         };
         let counted = buffer_at(count, count_offset, lists);

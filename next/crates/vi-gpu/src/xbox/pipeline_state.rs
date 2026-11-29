@@ -26,8 +26,10 @@
 //! declares it reads (`Interface::vertex_inputs`), since a translated
 //! program may fetch its vertices itself.
 //!
-//! **Not done yet.** Mesh pipelines (they need a pipeline state stream on
-//! the host) are refused with that reason. Stream output is ignored.
+//! Mesh pipelines take the same state through a pipeline state stream
+//! (`crate::xbox::pipeline_mesh`).
+//!
+//! **Not done yet.** Stream output is ignored.
 
 use std::ffi::CString;
 
@@ -42,7 +44,6 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::PCSTR;
 
-use crate::binding::StageSet;
 use crate::device::TextureFormats;
 use crate::error::GpuError;
 use crate::shader::{Stage, Translated};
@@ -301,7 +302,11 @@ fn topology_type(kind: i32) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE {
 }
 
 /// `blend` with blending off on the render targets of integer `formats`.
-fn host_blend(mut blend: D3D12_BLEND_DESC, formats: &[u32; 8], count: u32) -> D3D12_BLEND_DESC {
+pub(crate) fn host_blend(
+    mut blend: D3D12_BLEND_DESC,
+    formats: &[u32; 8],
+    count: u32,
+) -> D3D12_BLEND_DESC {
     let independent = blend.IndependentBlendEnable.as_bool();
     let first = blend.RenderTarget[0];
     let count = usize::try_from(count).unwrap_or(0);
@@ -354,27 +359,47 @@ fn host_inputs(
 }
 
 /// Bytecode for `program`, or none.
-fn bytecode(program: Option<&Translated>) -> D3D12_SHADER_BYTECODE {
+pub(crate) fn bytecode(program: Option<&Translated>) -> D3D12_SHADER_BYTECODE {
     program.map_or_else(D3D12_SHADER_BYTECODE::default, |p| D3D12_SHADER_BYTECODE {
         pShaderBytecode: p.dxil.as_ptr().cast(),
         BytecodeLength: p.dxil.len(),
     })
 }
 
-/// The host pipeline of `state` and the programs `program` finds by
-/// stage, bound with `root`, on a device whose textures can be `textures`.
+/// The host render target formats of `state`, on a device whose textures
+/// can be `textures`.
+pub(crate) fn host_targets(state: &GraphicsState, textures: &TextureFormats) -> [DXGI_FORMAT; 8] {
+    let mut targets = [DXGI_FORMAT(0); 8];
+    for (to, &from) in targets.iter_mut().zip(&state.targets) {
+        *to = DXGI_FORMAT(formats::target_format(from, textures).cast_signed());
+    }
+    targets
+}
+
+/// The host depth format of `state`.
+pub(crate) fn host_depth_format(state: &GraphicsState) -> DXGI_FORMAT {
+    DXGI_FORMAT(formats::host_format(state.depth_format).cast_signed())
+}
+
+/// The host sample description of `state`: at least one sample.
+pub(crate) fn host_samples(state: &GraphicsState) -> DXGI_SAMPLE_DESC {
+    DXGI_SAMPLE_DESC {
+        Count: state.samples[0].max(1),
+        Quality: state.samples[1],
+    }
+}
+
+/// The host graphics pipeline (vertex programs) of `state` and the
+/// programs `program` finds by stage, bound with `root`, on a device whose
+/// textures can be `textures`.
 pub(crate) fn make<'a>(
     device: &ID3D12Device,
     textures: &TextureFormats,
     root: &ID3D12RootSignature,
-    set: StageSet,
     state: &GraphicsState,
     program: &dyn Fn(Stage) -> Option<&'a Translated>,
     rectangles: &mut RectangleShaders,
 ) -> Result<ID3D12PipelineState, NotMade> {
-    if set == StageSet::Mesh {
-        return Err(NotMade::Unbindable("mesh pipelines are not made yet"));
-    }
     let vertex = program(Stage::Vertex).ok_or(NotMade::Unbindable("no vertex program"))?;
     let geometry = match program(Stage::Geometry) {
         Some(own) => bytecode(Some(own)),
@@ -392,10 +417,6 @@ pub(crate) fn make<'a>(
         None => D3D12_SHADER_BYTECODE::default(),
     };
     let (inputs, input_count) = host_inputs(state, Some(vertex));
-    let mut targets = [DXGI_FORMAT(0); 8];
-    for (to, &from) in targets.iter_mut().zip(&state.targets) {
-        *to = DXGI_FORMAT(formats::target_format(from, textures).cast_signed());
-    }
     let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         pRootSignature: core::mem::ManuallyDrop::new(Some(root.clone())),
         VS: bytecode(Some(vertex)),
@@ -414,12 +435,9 @@ pub(crate) fn make<'a>(
         IBStripCutValue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE(state.strip_cut),
         PrimitiveTopologyType: topology_type(state.topology),
         NumRenderTargets: state.target_count,
-        RTVFormats: targets,
-        DSVFormat: DXGI_FORMAT(formats::host_format(state.depth_format).cast_signed()),
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: state.samples[0].max(1),
-            Quality: state.samples[1],
-        },
+        RTVFormats: host_targets(state, textures),
+        DSVFormat: host_depth_format(state),
+        SampleDesc: host_samples(state),
         ..Default::default()
     };
     // SAFETY: a description whose pointers (programs, input elements and

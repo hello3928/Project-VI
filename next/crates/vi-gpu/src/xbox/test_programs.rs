@@ -355,6 +355,18 @@ fn colour_interface() -> Interface {
     interface
 }
 
+/// What [`MESH_FULL_SCREEN`] declares: one thread, three vertices, one
+/// triangle.
+fn mesh_interface() -> Interface {
+    let mut interface = empty(ProgramStage::Mesh, 8);
+    interface.mesh = Some(vi_shader::hlsl::MeshLimits {
+        vertices: 3,
+        primitives: 1,
+        topology: 2,
+    });
+    interface
+}
+
 /// Translates the containers above, and raw program records with the
 /// HLSL translator; refuses the rest.
 struct TestTranslator {
@@ -389,7 +401,7 @@ fn programs() -> Option<Vec<(&'static [u8], Translated)>> {
         (FLAT_COLOUR, made(PIXEL_HLSL, "ps_6_6", colour_interface())?),
         (
             MESH_FULL_SCREEN,
-            made(MESH_HLSL, "ms_6_6", empty(ProgramStage::Mesh, 8))?,
+            made(MESH_HLSL, "ms_6_6", mesh_interface())?,
         ),
         (
             FIXED_SAMPLER_PROGRAM,

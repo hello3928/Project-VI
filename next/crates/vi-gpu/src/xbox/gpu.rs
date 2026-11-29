@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use crate::binding::page_table::PageTable;
 use crate::binding::ring::UserDataRing;
 use crate::binding::{RootSignatures, StageSet};
-use crate::breadcrumbs::ShaderHashes;
+use crate::breadcrumbs::{CommandKind, ShaderHashes};
 use crate::buffer::{BufferHome, HostBuffer};
 use crate::descriptor::{
     CacheKind, DescriptorCache, MAX_HOST_SAMPLER_SLOTS, SlotCounts, TableMemory,
@@ -111,38 +111,60 @@ pub struct GpuDiagnostics {
     pub ring_blocks: (usize, usize),
 }
 
-/// Draws and dispatches recorded since the last frame line, and the line.
+/// What the frame line counts: draws, dispatches and mesh dispatches
+/// recorded, and mesh dispatches skipped.
+const RECORDED_KINDS: usize = 4;
+
+/// Where [`Recorded`] counts mesh dispatches skipped.
+const MESH_SKIPPED: usize = 3;
+
+/// Draws, dispatches and mesh dispatches recorded since the last frame
+/// line, the mesh dispatches skipped, and the line.
 #[derive(Debug)]
 struct Recorded {
-    counts: [AtomicU64; 2],
+    counts: [AtomicU64; RECORDED_KINDS],
     line: RateLimited,
 }
 
 impl Default for Recorded {
     fn default() -> Self {
         Self {
-            counts: [AtomicU64::new(0), AtomicU64::new(0)],
+            counts: [const { AtomicU64::new(0) }; RECORDED_KINDS],
             line: RateLimited::new("draws and dispatches recorded"),
         }
     }
 }
 
 impl Recorded {
+    /// Where a command of `kind` is counted: a draw of any kind, a
+    /// dispatch, a mesh dispatch.
+    fn slot(kind: CommandKind) -> usize {
+        match kind {
+            CommandKind::Dispatch => 1,
+            CommandKind::Mesh => 2,
+            _ => 0,
+        }
+    }
+
     /// A frame was presented: logs the line once a second, with the
     /// counts since the last one and per frame.
     fn presented(&self) {
         let Some(frames) = self.line.tick() else {
             return;
         };
-        let draws = self.counts[0].swap(0, Ordering::Relaxed);
-        let dispatches = self.counts[1].swap(0, Ordering::Relaxed);
+        let [draws, dispatches, mesh, mesh_skipped] =
+            [0, 1, 2, MESH_SKIPPED].map(|k| self.counts[k].swap(0, Ordering::Relaxed));
         let per_frame = |n: u64| n / frames.max(1);
         tracing::info!(
             frames,
             draws,
             dispatches,
+            mesh,
+            mesh_skipped,
             draws_per_frame = per_frame(draws),
             dispatches_per_frame = per_frame(dispatches),
+            mesh_per_frame = per_frame(mesh),
+            mesh_skipped_per_frame = per_frame(mesh_skipped),
             "{}",
             self.line.message()
         );
@@ -278,7 +300,7 @@ impl Gpu {
             views: Mutex::new(views),
             samplers: Mutex::new(samplers),
             host_heaps,
-            builder: Builder::new(host.device(), host.caps().textures, &roots)?,
+            builder: Builder::new(host.device(), host.caps(), &roots)?,
             roots,
             ring: UserDataRing::new(host.device())?,
             pages: PageViews::new(host.device())?,
@@ -406,10 +428,16 @@ impl Gpu {
         self.recorded.presented();
     }
 
-    /// Counts a draw (or, with `compute`, a dispatch) recorded with its
-    /// pipeline bound, for the frame line.
-    pub(crate) fn note_recorded(&self, compute: bool) {
-        self.recorded.counts[usize::from(compute)].fetch_add(1, Ordering::Relaxed);
+    /// Counts a draw, dispatch or mesh dispatch (`kind`) recorded with
+    /// its pipeline bound, for the frame line.
+    pub(crate) fn note_recorded(&self, kind: CommandKind) {
+        self.recorded.counts[Recorded::slot(kind)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a mesh dispatch skipped, for the frame line (it is counted
+    /// with every skipped command too, [`Gpu::note_skipped`]).
+    pub(crate) fn note_mesh_skipped(&self) {
+        self.recorded.counts[MESH_SKIPPED].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Keeps `object` for the recording of `stamp`, which reads it, until
@@ -707,6 +735,7 @@ impl Gpu {
         if self.counters.due() {
             self.counters.log(&self.diagnostics());
             crate::xbox::native_census::log_line();
+            self.builder.mesh_tally().log_line();
         }
     }
 

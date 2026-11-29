@@ -46,7 +46,7 @@ pub enum CommandKind {
     Indirect,
     /// A compute dispatch.
     Dispatch,
-    /// A mesh dispatch.
+    /// A mesh dispatch (direct or indirect).
     Mesh,
     /// A copy.
     Copy,
