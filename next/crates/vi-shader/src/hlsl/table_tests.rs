@@ -124,6 +124,52 @@ fn a_sampler_a_path_loads_from_one_of_two_entries_is_the_tables_at_that_entry() 
     compile(&t);
 }
 
+#[test]
+fn a_table_descriptor_the_code_copies_is_bound_at_its_entry() {
+    // Sampler entry 2 in s[16:19], copied to s[20:23], which the sample
+    // of view entry 1 names: the copies hold the dwords' heap addresses,
+    // and only the sample reads them.
+    let mut a = tables();
+    a.i(&asm::smem(op::S_LOAD_DWORDX8, 24, 0, 0x20))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 16, 2, 0x20))
+        .w(asm::sop1(op::S_MOV_B64, 20, 16))
+        .w(asm::sop1(op::S_MOV_B64, 22, 18))
+        .i(&asm::mimg(op::IMAGE_SAMPLE, 4, 0, 24, 20))
+        .i(&asm::exp_mrt0(4))
+        .end();
+    let t = two_tables_pixel(a.words()).expect("translates");
+    let samplers: Vec<_> = t.interface.samplers.iter().map(|s| s.index).collect();
+    assert_eq!(samplers, vec![Some(2)], "{}", t.source);
+    assert!(!t.interface.page_table, "{}", t.source);
+    compile(&t);
+}
+
+#[test]
+fn a_pointer_the_code_copies_from_a_table_entry_is_read_as_data() {
+    // Dwords 0 and 1 of view entry 2, copied to s[20:21], which a scalar
+    // load takes as its address: their values from the title's heap, not
+    // their own heap addresses.
+    const S_LOAD_DWORD: u32 = 0x00;
+    let mut a = tables();
+    a.i(&asm::smem(op::S_LOAD_DWORDX4, 16, 0, 0x40))
+        .w(asm::sop1(op::S_MOV_B64, 20, 16))
+        .i(&asm::smem(S_LOAD_DWORD, 8, 20, 0));
+    for r in 4..8 {
+        a.w(asm::vop1(op::V_MOV_B32, r, 8));
+    }
+    a.i(&asm::exp_mrt0(4)).end();
+    let t = two_tables_pixel(a.words()).expect("translates");
+    let constants: Vec<_> = t.interface.host_constants.iter().map(|c| c.1).collect();
+    for high in [false, true] {
+        let heap = HostConstant::HeapAddress {
+            samplers: false,
+            high,
+        };
+        assert!(constants.contains(&heap), "{constants:?}\n{}", t.source);
+    }
+    compile(&t);
+}
+
 /// Reads the view s[24:31] that a uniform branch loads from view entry 1
 /// or 3 (or, with `upper`, as dwords 8-15 of an x16 load at entry 3:
 /// entry 4); then samples it with sampler entry 2, or loads from it.

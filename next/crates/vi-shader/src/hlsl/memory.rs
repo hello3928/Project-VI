@@ -171,19 +171,22 @@ pub(super) fn check_descriptor_values(cx: &mut Cx<'_>) -> Result<(), Refusal> {
 /// What a reader of descriptor dword `v` passes it on to; `None` when it
 /// reads it as data. A memory op reads it as a descriptor, except where
 /// `v` is a word of a buffer descriptor the code builds of words of other
-/// origins ([`Desc::Words`]), which reads its words as data.
+/// origins ([`Desc::Words`]), which reads its words as data, or is no word
+/// of a descriptor at all (a pointer the op loads through, an offset).
 fn descriptor_reader(cx: &Cx<'_>, at: OpRef, v: ValueId) -> Result<Option<Vec<ValueId>>, Refusal> {
     let ir = cx.p.ir;
     let op = cx.op_at(at)?;
     match op.class {
         OpClass::VectorMemory | OpClass::ScalarMemory => {
-            let built = cx.p.resources.uses().iter().any(|u| {
-                u.at == at
-                    && matches!(u.role, Role::Buffer | Role::ScalarBuffer)
+            let uses = || cx.p.resources.uses().iter().filter(|u| u.at == at);
+            let word = |role| register_words(cx, at, role).is_ok_and(|w| w.contains(&v));
+            let built = uses().any(|u| {
+                matches!(u.role, Role::Buffer | Role::ScalarBuffer)
                     && !matches!(u.source, Source::Loaded { .. } | Source::Constant)
-                    && register_words(cx, at, u.role).is_ok_and(|w| w.contains(&v))
+                    && word(u.role)
             });
-            Ok((!built).then(Vec::new))
+            let descriptor = uses().any(|u| u.role != Role::GlobalBase && word(u.role));
+            Ok((descriptor && !built).then(Vec::new))
         }
         OpClass::Scalar => {
             // An op other than a copy computes with the dwords: a
@@ -602,6 +605,23 @@ fn descriptor_load(
     out.pure.push(format!("d{} = {addr};", first.0));
     cx.addr_vars.push(first.0);
     if !cx.desc_data.contains(&at) {
+        // A dword the code copies (to other SGPRs, or through a phi) holds
+        // its own heap address there: only descriptor operands read it.
+        for k in 0..data.count() {
+            let Some(v) = cx.dst(op, data, k)? else {
+                continue;
+            };
+            let copied = cx.readers_of(v).iter().any(|r| match r {
+                Reader::Op(r) => cx.op_at(*r).is_ok_and(|o| {
+                    !matches!(o.class, OpClass::VectorMemory | OpClass::ScalarMemory)
+                        && !cx.dead.contains(r)
+                }),
+                Reader::Phi(_) | Reader::Branch(_) => true,
+            });
+            if copied {
+                out.def(v, format!("(d{} + {}u)", first.0, 4 * u32::from(k)));
+            }
+        }
         return Ok(out);
     }
     let table = cx.desc_loads.get(&at).copied().unwrap_or(0);
