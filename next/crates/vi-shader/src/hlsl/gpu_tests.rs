@@ -2222,3 +2222,69 @@ fn global_integer_atomics_match_the_console_on_the_gpu() {
         },
     );
 }
+
+/// Writes a to the lane's LDS dword, then reads it with the DS op `code`
+/// into v5 (which holds c) at the byte the low bits of b pick: `unit`
+/// bytes apart.
+fn lds_half_read(code: u32, unit: u32) -> Vec<u32> {
+    let mut a = Asm::new();
+    a.i(&ds(DS_WRITE_B32, 0, 1, 2, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .w(asm::vop2(0x1b, 6, int(if unit == 1 { 3 } else { 1 }), 3));
+    if unit == 2 {
+        a.w(asm::vop2(V_LSHLREV_B32, 6, int(1), 6));
+    }
+    a.w(asm::vop2(0x25, 6, v(6), 1)).i(&ds(code, 5, 6, 0, 0));
+    a.words()
+}
+
+/// The byte (`unit` 1, sign extended where `signed`) or short of `a` the
+/// low bits of `b` pick, as 16 bits, merged into the low or high half of
+/// `c`.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the model takes bytes and halves, as the hardware does"
+)]
+fn lds_half(a: u32, b: u32, c: u32, (unit, signed, high): (u32, bool, bool)) -> u32 {
+    let shift = 8 * unit * (b & if unit == 1 { 3 } else { 1 });
+    let value = a >> shift;
+    let half = match (unit, signed) {
+        (1, true) => u32::from(i16::from((value as u8).cast_signed()).cast_unsigned()),
+        (1, false) => value & 0xFF,
+        _ => value & 0xFFFF,
+    };
+    if high {
+        (c & 0xFFFF) | half << 16
+    } else {
+        (c & 0xFFFF_0000) | half
+    }
+}
+
+#[test]
+fn lds_reads_into_a_16_bit_half_match_the_console_on_the_gpu() {
+    let ins = [ints(91), ints(92), ints(93)];
+    let reads: [(&str, u32, Model); 6] = [
+        ("ds_read_u8_d16", 0xa2, |a, b, c, _| {
+            Some(lds_half(a, b, c, (1, false, false)))
+        }),
+        ("ds_read_u8_d16_hi", 0xa3, |a, b, c, _| {
+            Some(lds_half(a, b, c, (1, false, true)))
+        }),
+        ("ds_read_i8_d16", 0xa4, |a, b, c, _| {
+            Some(lds_half(a, b, c, (1, true, false)))
+        }),
+        ("ds_read_i8_d16_hi", 0xa5, |a, b, c, _| {
+            Some(lds_half(a, b, c, (1, true, true)))
+        }),
+        ("ds_read_u16_d16", 0xa6, |a, b, c, _| {
+            Some(lds_half(a, b, c, (2, false, false)))
+        }),
+        ("ds_read_u16_d16_hi", 0xa7, |a, b, c, _| {
+            Some(lds_half(a, b, c, (2, false, true)))
+        }),
+    ];
+    for (name, code, model) in reads {
+        let unit = if name.contains("16_d16") { 2 } else { 1 };
+        check_bits(name, &lds_half_read(code, unit), (&ins, &[]), model);
+    }
+}

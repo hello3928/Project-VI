@@ -1106,10 +1106,7 @@ fn lds_read(
 ) -> Result<(), Refusal> {
     let dst = d.dst.ok_or(Refusal::Inconsistent("ds_read destination"))?;
     if rest.contains("d16") {
-        return Err(Refusal::Form {
-            op: name,
-            what: "a 16-bit half",
-        });
+        return lds_read_half(cx, op, name, dst, a, rest, out);
     }
     let sub = [
         ("_u8", 1, false),
@@ -1135,6 +1132,38 @@ fn lds_read(
             out.def(v, format!("vi_lds_load({a} + {}u)", 4 * u32::from(k)));
         }
     }
+    Ok(())
+}
+
+/// `ds_read_{u8,i8,u16}_d16[_hi]`: a byte (zero or sign extended to 16
+/// bits) or a short read into the low half of the destination, or the
+/// high half with `_hi`; the other half keeps its value.
+fn lds_read_half(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    name: &'static str,
+    dst: Operand,
+    a: &str,
+    rest: &str,
+    out: &mut OpOut,
+) -> Result<(), Refusal> {
+    let (form, high) = match rest.strip_suffix("_hi") {
+        Some(f) => (f, true),
+        None => (rest, false),
+    };
+    let (bytes, signed) = match form {
+        "_u8_d16" => (1, false),
+        "_i8_d16" => (1, true),
+        "_u16_d16" => (2, false),
+        _ => return Err(Refusal::Opcode(name)),
+    };
+    let v = cx
+        .dst(op, dst, 0)?
+        .ok_or(Refusal::Inconsistent("ds_read destination"))?;
+    let value = extract(&format!("vi_lds_load({a} & ~3u)"), a, bytes, signed);
+    let half = format!("({value} & 0xFFFFu)");
+    let merged = super::valu::merge_half(cx, op, v, &half, high)?;
+    out.def(v, merged);
     Ok(())
 }
 
