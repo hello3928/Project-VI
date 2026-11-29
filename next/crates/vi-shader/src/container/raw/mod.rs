@@ -54,13 +54,6 @@
 //! parameters 0 up to `SPI_VS_OUT_CONFIG`'s count, none of them per
 //! primitive, so they link to the pixel program as a vertex program's do.
 //!
-//! **Pixel inputs of no known kind.** Some of the title's mesh pipelines'
-//! pixel programs have an input whose `SPI_PS_INPUT_CNTL` sets bits 12-14
-//! ([`SPECIAL_INPUT`]), always the last, reading parameter 6 whatever the
-//! mesh program exports. What it holds is not known: a program that reads
-//! it is refused ([`UNREAD_PIXEL_INPUT`]); one that does not is taken
-//! without it.
-//!
 //! **Unknown.** Which bit, if any, makes a vertex or mesh program 32 lanes
 //! wide: none of the title's vertex programs uses an instruction that
 //! tells, so they are taken as 64-lane programs; every one of its mesh
@@ -76,7 +69,7 @@ use super::native::{
     RootParam, StageIo, Usage, UsedResource,
 };
 use super::{Bytes, ContainerError, code_words, limit};
-use crate::isa::{Fields, Operand, Program, WaveSize};
+use crate::isa::WaveSize;
 
 pub use record::{RawProgram, Record};
 pub use state::{Layout, LayoutElement, MeshGroup, Registers, StateKind};
@@ -106,8 +99,6 @@ pub const VIEW_HEAP_INDEXED: u32 = 0x400;
 /// Root signature flag: programs index the sampler heap directly.
 pub const SAMPLER_HEAP_INDEXED: u32 = 0x800;
 
-/// The `SPI_PS_INPUT_CNTL` bits of a pixel input of no known kind.
-pub const SPECIAL_INPUT: u32 = 0x7000;
 /// The most lanes a host mesh program's group has.
 pub const MAX_MESH_LANES: u32 = 128;
 /// The most vertices or primitives a host mesh program outputs.
@@ -128,8 +119,6 @@ pub enum RawError {
 /// A mesh program whose group the host does not run.
 pub const UNREAD_MESH_GROUP: &str =
     "a mesh program of no vertices or primitives, or more lanes than a host group has";
-/// A pixel program that reads an input of no known kind.
-pub const UNREAD_PIXEL_INPUT: &str = "a pixel program that reads an input of no known kind";
 /// A mesh pipeline's state has no vertex program.
 pub const UNREAD_NO_VERTEX: &str = "a mesh pipeline's state has no vertex program";
 /// A vertex pipeline's state has no mesh program.
@@ -138,9 +127,8 @@ pub const UNREAD_NO_MESH: &str = "a vertex pipeline's state has no mesh program"
 pub const UNREAD_MALFORMED: &str = "a raw program whose blobs do not parse";
 /// Every reason [`RawError::Unread`] and [`Record::Unread`] carry, in
 /// their record numbers' order.
-pub const UNREAD: [&str; 5] = [
+pub const UNREAD: [&str; 4] = [
     UNREAD_MESH_GROUP,
-    UNREAD_PIXEL_INPUT,
     UNREAD_NO_VERTEX,
     UNREAD_NO_MESH,
     UNREAD_MALFORMED,
@@ -390,47 +378,22 @@ pub fn mesh(registers: &Registers, parts: Parts<'_>) -> Result<NativeProgram, Ra
     Ok(program)
 }
 
-/// Whether `code` reads interpolation attribute `attr` (`v_interp_*`);
-/// code that does not decode is taken to.
-fn reads_attribute(code: &[u32], wave: WaveSize, attr: u8) -> bool {
-    let Ok(program) = Program::decode(code, wave) else {
-        return true;
-    };
-    program.instructions().iter().any(|i| {
-        matches!(i.fields, Fields::Vintrp(v)
-            if matches!(v.attr, Operand::Attr { index, .. } if index == attr))
-    })
-}
-
 /// The pixel program of a graphics pipeline whose registers are
 /// `registers`: input `k` reads the vertex or mesh parameter
-/// `SPI_PS_INPUT_CNTL_k` names, which is its row. An input of no known
-/// kind ([`SPECIAL_INPUT`]) is left out where the code does not read it.
+/// `SPI_PS_INPUT_CNTL_k` names, which is its row.
 ///
 /// # Errors
-/// As [`vertex`]; [`RawError::Unread`] for a program that reads an input
-/// of no known kind ([`UNREAD_PIXEL_INPUT`]).
+/// As [`vertex`].
 pub fn pixel(registers: &Registers, parts: Parts<'_>) -> Result<NativeProgram, RawError> {
     let wave = if registers.ps_in_control()? >> 15 & 1 != 0 {
         WaveSize::Wave32
     } else {
         WaveSize::Wave64
     };
-    let cntls = registers.ps_inputs()?;
-    let special = |cntl: u32| cntl & SPECIAL_INPUT != 0;
-    if cntls.iter().any(|&c| special(c)) {
-        let code = code_words(parts.code)?;
-        let read = (0u8..)
-            .zip(&cntls)
-            .any(|(attr, &c)| special(c) && reads_attribute(&code, wave, attr));
-        if read {
-            return Err(RawError::Unread(UNREAD_PIXEL_INPUT));
-        }
-    }
-    let inputs = cntls
+    let inputs = registers
+        .ps_inputs()?
         .iter()
         .zip(0u8..)
-        .filter(|&(&cntl, _)| !special(cntl))
         .map(|(&cntl, attr)| PsInput {
             usage: Usage::Generic,
             row: u8::try_from(cntl & 0x3F).unwrap_or(0),
