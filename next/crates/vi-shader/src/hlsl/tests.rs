@@ -1779,6 +1779,48 @@ fn a_discard_in_a_branch_some_lanes_skip_reads_no_wave_test() {
     compile(&t);
 }
 
+/// A wave32 pixel program whose s9, the group of a waterfall loop over
+/// v0, is read after it; with `helpers`, whole quads run it (`s_wqm` of
+/// the live mask).
+fn waterfall_left_pixel(helpers: bool) -> NativeProgram {
+    const S_WQM_B32: u32 = 0x09;
+    const S_ANDN2_WREXEC_B32: u32 = 0x47;
+    let mut p = discard_in_a_branch(&[]);
+    let mut a = Asm::new();
+    if helpers {
+        a.w(asm::sop1(S_WQM_B32, EXEC, EXEC));
+    }
+    a.w(asm::sop1(op::S_MOV_B32, 18, EXEC))
+        .w(asm::sop1(op::S_MOV_B32, 20, EXEC))
+        .label("loop")
+        .w(asm::vop1(op::V_READFIRSTLANE_B32, 9, v(0)))
+        .w(asm::vopc(op::V_CMPX_EQ_U32, 9, 0))
+        .w(asm::sop1(S_ANDN2_WREXEC_B32, 20, 20))
+        .branch(op::S_CBRANCH_EXECNZ, "loop")
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 18));
+    for k in 2..6 {
+        a.w(asm::vop1(op::V_MOV_B32, k, 9));
+    }
+    a.i(&asm::exp_mrt0(2)).end();
+    p.code = a.words();
+    p
+}
+
+#[test]
+fn a_loops_scalar_is_not_taken_from_the_wave_where_helper_lanes_run() {
+    let t = mrt0_pixel(&waterfall_left_pixel(false)).expect("translates");
+    assert!(t.source.contains("WaveMatch("), "{}", t.source);
+    compile(&t);
+    // The last group's lane may be a helper, which the host's wave ops do
+    // not see.
+    assert_eq!(
+        mrt0_pixel(&waterfall_left_pixel(true)).map(|_| ()),
+        Err(Refusal::Flow(
+            "a loop's scalar taken from a lane that may be a helper"
+        ))
+    );
+}
+
 #[test]
 fn a_mask_copied_only_into_an_exec_nothing_reads_needs_no_ballot() {
     // s_wqm_b32 s4, s18; s_and_b32 exec, s22, s4: an EXEC the join sets
