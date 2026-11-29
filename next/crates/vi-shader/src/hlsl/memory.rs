@@ -194,15 +194,7 @@ pub(super) fn descriptor(cx: &mut Cx<'_>, at: OpRef, role: Role) -> Result<Desc,
             "an access without a traced descriptor",
         ))?;
     match u.source {
-        Source::Loaded { patched: true, .. } if role == Role::Sampler => Err(Refusal::Descriptor(
-            "a sampler loaded from a table and patched by the code",
-        )),
-        Source::Loaded { patched: true, .. } if role == Role::Image => Err(Refusal::Descriptor(
-            "an image descriptor loaded from a table and patched by the code",
-        )),
-        Source::Loaded { patched: true, .. } => Err(Refusal::Descriptor(
-            "a buffer descriptor loaded from a table and patched by the code",
-        )),
+        Source::Loaded { patched: true, .. } => Err(patched(role)),
         Source::Loaded { load, first, .. } => {
             let Some(&table) = cx.desc_loads.get(&load) else {
                 return Err(Refusal::Descriptor("a descriptor loaded from memory"));
@@ -252,6 +244,16 @@ pub(super) fn descriptor(cx: &mut Cx<'_>, at: OpRef, role: Role) -> Result<Desc,
             }
         }
     }
+}
+
+/// The refusal of a table descriptor of `role` the code patches: the host
+/// binds the table entry as it is.
+fn patched(role: Role) -> Refusal {
+    Refusal::Descriptor(match role {
+        Role::Sampler => "a sampler loaded from a table and patched by the code",
+        Role::Image => "an image descriptor loaded from a table and patched by the code",
+        _ => "a buffer descriptor loaded from a table and patched by the code",
+    })
 }
 
 /// The values of a descriptor operand's registers.
