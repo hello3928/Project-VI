@@ -13,6 +13,25 @@ use crate::xbox::object::{Hresult, S_OK, This, slot};
 /// One test at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// A test's hold on [`SERIAL`]. A test that fails leaves the references
+/// it held unreleased, and with them the process's one device and its
+/// state (its open recordings, its shaders, the page table's window);
+/// tests after it would get that device back from `create_device` and
+/// fail on what it holds. So a failing test's device is forgotten (left
+/// allocated) as the lock is let go, and the next test makes its own: one
+/// failure shows as one.
+pub(crate) struct Serial {
+    _held: MutexGuard<'static, ()>,
+}
+
+impl Drop for Serial {
+    fn drop(&mut self) {
+        if std::thread::panicking() && crate::xbox::device::forget_live_device() {
+            eprintln!("the failed test's device is left behind; the next test makes its own");
+        }
+    }
+}
+
 /// `IUnknown::QueryInterface` and every create-style call's tail.
 pub(crate) type Query = extern "system" fn(This, *const GUID, *mut This) -> Hresult;
 /// `AddRef`, `Release` and other calls of `this` that return a count.
@@ -21,8 +40,10 @@ pub(crate) type Count = extern "system" fn(This) -> u32;
 pub(crate) type Status = extern "system" fn(This) -> Hresult;
 
 /// The lock that keeps other object tests out.
-pub(crate) fn serial() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+pub(crate) fn serial() -> Serial {
+    Serial {
+        _held: SERIAL.lock().unwrap_or_else(PoisonError::into_inner),
+    }
 }
 
 /// The device as `ID3D12Device11` (as Grand Theft Auto VI makes it), or
