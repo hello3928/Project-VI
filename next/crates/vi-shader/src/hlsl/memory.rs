@@ -49,17 +49,23 @@ pub(super) enum Desc {
     Constant([u32; 4]),
 }
 
-/// The descriptor loads, by op, and the table each reads.
+/// The descriptor loads, by op, and the table each reads: every scalar
+/// load at a table's or heap's base, whether an access names it as its
+/// descriptor or the code builds one from its dwords (a heap holds
+/// descriptors only), except one that gives a global access its base.
 fn descriptor_loads(cx: &Cx<'_>) -> HashMap<OpRef, u8> {
     let res = cx.p.resources;
     let mut out = HashMap::new();
-    for (load, role) in loaded_descriptors(cx) {
-        if role == Role::GlobalBase {
+    let named = loaded_descriptors(cx);
+    let only_global = |load: OpRef| {
+        let roles = || named.iter().filter(move |(l, _)| *l == load);
+        roles().next().is_some() && roles().all(|&(_, role)| role == Role::GlobalBase)
+    };
+    for l in res.scalar_loads() {
+        if only_global(l.at) {
             continue;
         }
-        let Some(l) = res.scalar_loads().iter().find(|l| l.at == load) else {
-            continue;
-        };
+        let load = l.at;
         if let Base::UserData {
             sgpr,
             param: Some(p),
@@ -170,6 +176,16 @@ fn descriptor_reader(cx: &Cx<'_>, at: OpRef) -> Result<Option<Vec<ValueId>>, Ref
     match op.class {
         OpClass::VectorMemory | OpClass::ScalarMemory => Ok(Some(Vec::new())),
         OpClass::Scalar => {
+            // An op other than a copy computes with the dwords: a
+            // descriptor built from them in registers is decoded from
+            // their values, which the heap then has to give.
+            let copy = matches!(
+                cx.inst(op)?.name(),
+                "s_mov_b32" | "s_mov_b64" | "s_cselect_b32" | "s_cselect_b64"
+            );
+            if !copy {
+                return Ok(None);
+            }
             let mut next = Vec::new();
             for w in ir.writes(op) {
                 if w.reg == Reg::SCC && cx.is_read(w.value) {

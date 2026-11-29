@@ -228,6 +228,61 @@ fn record_copy_code() -> Vec<u32> {
     a.words()
 }
 
+/// [`table_store_code`] with the descriptor loaded from the table made a
+/// raw one in registers before the store, as the title's programs make a
+/// structured buffer's: its stride (`s_bfe_u32`) times its records, the
+/// stride cleared, raw bounds in dword 3.
+fn patched_table_store_code() -> Vec<u32> {
+    const S_MUL_I32: u32 = 0x26;
+    const S_BFE_U32: u32 = 0x27;
+    const S_AND_B32: u32 = 0x0e;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 5, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 8, 4, 0))
+        .w(asm::sop2(S_BFE_U32, 12, 9, asm::LITERAL))
+        .w(0x000e_0010)
+        .w(asm::sop2(S_MUL_I32, 10, 10, 12))
+        .w(asm::sop2(S_AND_B32, 9, 9, asm::LITERAL))
+        .w(0xc000_ffff)
+        .w(asm::sop2(op::S_OR_B32, 11, 11, asm::LITERAL))
+        .w(0x3000_0000)
+        .w(asm::vop1(op::V_MOV_B32, 1, int(7)))
+        .i(&asm::mubuf(BUFFER_STORE_DWORD, 1, 0, 8, int(0)))
+        .end();
+    a.words()
+}
+
+#[test]
+fn a_table_descriptor_the_code_computes_with_is_read_from_the_heap() {
+    let root = root_signature(&[Param::Table], 0);
+    let code = bytes(&patched_table_store_code());
+    let blob = resource_blob(COMPUTE_BLOB, &[used(3, 3, 0, 4, 0)]);
+    let parts = Parts {
+        code: &code,
+        resources: &blob,
+        root: &root,
+    };
+    let program = compute(&compute_state(), parts).unwrap();
+    let t = translated(RawProgram {
+        program,
+        targets: [0; 8],
+    });
+    let heap = |high| crate::hlsl::HostConstant::HeapAddress {
+        samplers: false,
+        high,
+    };
+    let constants: Vec<_> = t.interface.host_constants.iter().map(|c| c.1).collect();
+    assert!(
+        constants.contains(&heap(false)) && constants.contains(&heap(true)),
+        "its dwords come from the view heap through the page table: {constants:?}"
+    );
+    assert!(
+        t.interface.page_writes,
+        "the store goes through the page table"
+    );
+    dxc_compile(&t);
+}
+
 #[test]
 fn an_indexed_access_of_a_descriptor_in_registers_bounds_the_whole_record_by_its_index() {
     let root = root_signature(&[Param::Cbv], 0);
