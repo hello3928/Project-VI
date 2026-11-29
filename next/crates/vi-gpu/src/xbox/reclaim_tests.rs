@@ -122,14 +122,21 @@ fn record_uses(gpu: &Gpu, list: This, heap: &TitleHeap, index: u32, buffer: This
     assert!(recorded.is_some(), "the list records");
 }
 
-/// Waits, at most ten seconds, until no list of `gpu`'s pool is in flight,
-/// then lets go of what no list reads.
-fn settle(gpu: &Gpu) {
+/// Waits, at most ten seconds, until no list of `gpu`'s pool is in flight:
+/// the queue's completion thread has seen the GPU finish what was
+/// submitted, which it does on its own schedule after the fence the title
+/// waits on is reached.
+fn completed(gpu: &Gpu) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while gpu.pool().counts().in_flight > 0 {
         assert!(Instant::now() < deadline, "the GPU finished");
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Waits as [`completed`], then lets go of what no list reads.
+fn settle(gpu: &Gpu) {
+    completed(gpu);
     gpu.retire();
 }
 
@@ -166,6 +173,11 @@ fn a_recording_kept_open_holds_back_only_what_it_uses_for_thousands_of_frames() 
         release(buffer, 1);
         release(texture, 1);
         wait_fence(fence, frame);
+        // The frame is measured once the device knows its list completed:
+        // a completion thread kept off the CPU (a loaded machine) leaves
+        // lists in flight for frames after their fences, and what they
+        // hold with them, which is a delay, not a leak.
+        completed(gpu);
         let reset = method::<Reset>(list, 0x50);
         assert_eq!(reset(list, allocator, core::ptr::null_mut()), S_OK);
         let now = Held::of(gpu);
