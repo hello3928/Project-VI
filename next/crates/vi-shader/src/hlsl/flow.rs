@@ -747,7 +747,8 @@ fn open_arms(cx: &mut Cx<'_>, attr: &str, cond: &str) -> Result<(), Refusal> {
     )
 }
 
-/// The ops of `b`, then the wave-wide test its branch needs.
+/// The ops of `b`, then the wave-wide test its branch needs and the
+/// ballots taken there for later reads ([`super::outside`]).
 fn block(cx: &mut Cx<'_>, b: BlockId) -> Result<(), Refusal> {
     cx.block = b;
     let lane =
@@ -781,7 +782,7 @@ fn block(cx: &mut Cx<'_>, b: BlockId) -> Result<(), Refusal> {
         let any = super::lanes::branch_any(cx, &m)?;
         cx.out.line(&format!("a{atom} = {any};"))?;
     }
-    Ok(())
+    super::outside::take_at_end(cx, b)
 }
 
 /// The phi copies (and loop-mask assignments) on the edge `from` → `to`.
