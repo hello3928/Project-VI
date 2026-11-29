@@ -55,6 +55,28 @@ The title streams texture data into pages of the page pool it registers at boot 
 
 Measured (300-second run, RTX 3060): 18 calls map 2,634 pages, none refused, at about 37 us a page; 60 ms in the busiest second (the first burst at boot), 16 ms around the first scene load, and no calls once the menu shows. The menu screen's pixels did not change with them (312 colours before and after): what it draws so far does not sample streamed textures.
 
+## Copied buffers
+
+A title buffer whose memory opens as no heap gets a copied home (`vi-gpu/src/buffer.rs`): a host buffer copied in whole before each submission that reads it. The copy-in line (`xbox/copy_in.rs`, every ten seconds) counts what is copied per frame. At the menus (RTX 3060, driver 616.92, Ryzen 5 5600, 3 runs of `PVI_FRAME_TIMING`):
+
+- **One buffer is copied:** 182,452,224 bytes, once a frame. None of the frame's four list submissions copies it twice, and nothing else is copied. It costs the submitting thread 11.3 ms a frame (the `copy_in` span; main at `95441de`, medians of 3 runs taking turns with the copy-in line's build, which measured 11.6 ms, while another process's tests ran; 10.4 ms before that merge, on an idle machine). The same holds with the settings save in place, at 75 to 330 s: those runs did not reach the opening scene, and drew what the first-boot runs drew (2 draws and a dispatch a frame).
+- **It lies in physical pages**, one view per 64 KiB page (its first allocation is one 64 KiB mapping), from two sections. The pages under it did not change over 1,500 frames (a probe, not kept). Architecture's "every GPU buffer lies in committed memory" does not hold for this one.
+- **Almost none of it changes:** 3 to 17 KiB a frame, counted in 4 KiB pages by comparing all of it before the copy (a probe; 114 KiB a frame just after the scene load). The line samples 1 MiB of each copy while timing is on, so it shows the rate without the probe's cost.
+
+What does not make it cheaper:
+
+| Way | Measured | Why not |
+|---|---|---|
+| Copy each buffer once per frame or batch | 0 repeats a frame | It already is |
+| Copy only the pages written since the last copy, found by write watch | `VirtualAlloc2` refuses `MEM_WRITE_WATCH` with `MEM_RESERVE_PLACEHOLDER` (`ERROR_INVALID_PARAMETER`); `GetWriteWatch` fails on a view of a section | All of console memory is placeholders and views of sections |
+| The same, found by comparing with the home | Compare and copy: 20.5 ms a frame in the game; comparing alone 13.4 ms against the copy's 12.3 ms (`buffer::tests::copy_in_cost`) | Reading both costs more than the copy: both run at the memory's bandwidth |
+| Split the copy over threads | 2 threads 10.1 ms, 4 threads 9.8 ms, against 12.3 ms on one (`copy_in_cost`); slower than one thread while other processes load the memory | A fifth less time for the submitting thread, at two to four times the CPU time |
+| Streaming (non-temporal) stores | 12.5 ms against `memcpy`'s 11.7 ms (SSE2 stores, medians of 7 taking turns, median of 3 runs; a measurement not kept) | `memcpy` already copies at the memory's bandwidth |
+
+`copy_in_cost`'s figures are medians of 7, 3 runs, with another process's tests running; the copy is memory-bound, so they move with the machine's load, by up to double.
+
+What would remove it: the GPU reading the title's pages where they are, as for committed memory. Programs reach a buffer's memory by address through the page table, which maps each 64 KiB page on its own; its entries could name views of the two sections the buffer's pages lie in (each opened as a heap from a view of the whole section) instead of the copy. Views, root constant buffers, vertex and index buffers and copies need one host resource over the buffer, which a heap gives only within one section; for those, the buffer would need its pages from one section, or the copy. Either way, remapping pages under a live buffer must then update what the GPU reads, which a copy follows for free. Write tracking with page protection is the other road: `vi-memory` would protect every view of a page (aliases included), hear of kernel writes before they happen (`ReadFile` and `DirectStorage` already announce theirs to the write observer), and handle a second kind of fault, which the architecture's "Threads and locks" rule does not allow yet.
+
 ## Missing
 
 1. **What the XOR modes assume.** Their addresses are exact for a given GPU configuration, but the console's own configuration is not published; `swizzle/xor.rs` states what is taken and how sure it is, and making an XOR layout logs it at `debug`:

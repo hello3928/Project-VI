@@ -1,6 +1,7 @@
 //! The Win32 calls this crate makes outside D3D12, one small function
-//! each: an event that a fence sets, a bounded wait for it, and the
-//! extent of the mapping an address lies in.
+//! each: an event that a fence sets, a bounded wait for it, the extent
+//! of the mapping an address lies in, and, for logs, what the allocation
+//! there is made of.
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Memory::{
@@ -23,6 +24,53 @@ fn query(at: usize) -> Option<MEMORY_BASIC_INFORMATION> {
     // given; an address outside the user range fails and returns 0.
     let written = unsafe { VirtualQuery(address, &raw mut info, size_of_val(&info)) };
     (written != 0).then_some(info)
+}
+
+/// What the allocation holding `at` is made of, for logs: its base, its
+/// type (`MEM_MAPPED`, `MEM_PRIVATE` or `MEM_IMAGE`), and its committed
+/// and other bytes and regions, as far as [`MAX_REGIONS`] go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Allocation {
+    /// Its first byte's address.
+    pub(crate) base: usize,
+    /// Its type.
+    pub(crate) kind: u32,
+    /// Its committed bytes.
+    pub(crate) committed: usize,
+    /// Its reserved bytes.
+    pub(crate) other: usize,
+    /// Its regions walked.
+    pub(crate) regions: usize,
+}
+
+/// The allocation that holds `at`, as [`Allocation`] says; `None` for
+/// free memory.
+pub(crate) fn allocation_of(at: usize) -> Option<Allocation> {
+    let first = query(at)?;
+    let base = first.AllocationBase.expose_provenance();
+    if base == 0 {
+        return None;
+    }
+    let mut found = Allocation {
+        base,
+        kind: first.Type,
+        ..Allocation::default()
+    };
+    let mut next = base;
+    for _ in 0..MAX_REGIONS {
+        let Some(region) = query(next).filter(|r| r.AllocationBase.expose_provenance() == base)
+        else {
+            break;
+        };
+        if region.State == MEM_COMMIT {
+            found.committed += region.RegionSize;
+        } else {
+            found.other += region.RegionSize;
+        }
+        found.regions += 1;
+        next = next.saturating_add(region.RegionSize);
+    }
+    Some(found)
 }
 
 /// The mapping (a view of a section, or one private allocation) that

@@ -30,7 +30,8 @@
 //!   programs (machine code with register blobs), `native_state` their
 //!   fixed-function state and `native_census` what becomes of them.
 //! - `gpu`: what the device's children share on the host; `counters`:
-//!   the ten-second line of what its pools hold;
+//!   the ten-second line of what its pools hold; `copy_in`: the line of
+//!   what copying title bytes into copied homes costs;
 //!   `fixed_samplers`: the samplers programs' code fixes.
 //! - [`capture`]: `PVI_CAPTURE`, the presented frame written as a PNG
 //!   now and then (`capture_png`), outside the repository.
@@ -48,6 +49,7 @@ use vi_core::RateLimited;
 pub(crate) mod bind;
 pub mod capture;
 pub(crate) mod capture_png;
+pub(crate) mod copy_in;
 pub(crate) mod counters;
 pub(crate) mod descriptor_heap;
 pub(crate) mod device;

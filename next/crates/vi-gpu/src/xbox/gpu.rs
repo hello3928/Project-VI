@@ -42,6 +42,7 @@ use crate::section::{SectionBuffer, SectionCounts, SectionHeaps};
 use crate::submit::{CommandPool, Holders, Lists, MAX_COMMAND_LISTS, PoolCounts, Recording, Stamp};
 use crate::texture::HostTexture;
 use crate::xbox::capture;
+use crate::xbox::copy_in::{CopyInCounts, CopyNote, SAMPLE_BYTES};
 use crate::xbox::counters::CounterLine;
 use crate::xbox::fence_watch::FenceWatch;
 use crate::xbox::fixed_samplers::{FixedSamplers, MAX_DISTINCT_FIXED_SAMPLERS};
@@ -208,11 +209,20 @@ pub(crate) struct Gpu {
     detiler: OnceLock<Option<Detiler>>,
     /// Textures uploaded by it so far.
     detiles: AtomicU64,
+    /// Copies in: the lock they hold, and what they cost.
+    copies: Copies,
+}
+
+/// What copies in share.
+#[derive(Debug, Default)]
+struct Copies {
     /// Held shared while copied buffers' bytes are copied in, which is
     /// done with the resource table's lock let go; taken whole before
     /// title memory is freed ([`Gpu::free_title_memory`]), so no copy
     /// reads memory freed under it.
-    copying: RwLock<()>,
+    gate: RwLock<()>,
+    /// What copies in cost, for their line.
+    counts: CopyInCounts,
 }
 
 /// What the binding of draws counts, each logged at most once a second.
@@ -310,7 +320,7 @@ impl Gpu {
             capture: capture::Worker::from_env(),
             detiler: OnceLock::new(),
             detiles: AtomicU64::new(0),
-            copying: RwLock::new(()),
+            copies: Copies::default(),
         })
     }
 
@@ -404,6 +414,7 @@ impl Gpu {
         self.presents.fetch_add(1, Ordering::AcqRel);
         self.hash_budget.store(HASH_BUDGET, Ordering::Release);
         self.recorded.presented();
+        self.copies.counts.presented();
     }
 
     /// Counts a draw (or, with `compute`, a dispatch) recorded with its
@@ -645,7 +656,12 @@ impl Gpu {
     pub(crate) fn free_title_memory(&self, memory: crate::xbox::hle::TitleAllocation) {
         // Copies in under way end first; later ones no longer find the
         // released resource in the table.
-        drop(self.copying.write().unwrap_or_else(PoisonError::into_inner));
+        drop(
+            self.copies
+                .gate
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         let (at, bytes) = (memory.address(), memory.bytes());
         self.sections.free_when_closed(at, bytes, Box::new(memory));
     }
@@ -750,7 +766,23 @@ impl Gpu {
             }
             Err(error) => {
                 if let Some(count) = self.copied.tick() {
-                    tracing::debug!(%error, start, count, "{}", self.copied.message());
+                    let held = usize::try_from(start)
+                        .ok()
+                        .and_then(crate::os::allocation_of)
+                        .unwrap_or_default();
+                    tracing::debug!(
+                        %error,
+                        start,
+                        bytes,
+                        count,
+                        allocation = held.base,
+                        kind = format_args!("{:#x}", held.kind),
+                        committed = held.committed,
+                        other = held.other,
+                        regions = held.regions,
+                        "{}",
+                        self.copied.message()
+                    );
                 }
             }
         }
@@ -792,7 +824,11 @@ impl Gpu {
     /// wait for the copy.
     pub(crate) fn copy_in(&self, keys: &[ResourceKey]) {
         let _timed = crate::timing::COPY_IN.start();
-        let _copying = self.copying.read().unwrap_or_else(PoisonError::into_inner);
+        let _copying = self
+            .copies
+            .gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         for batch in keys.chunks(COPY_BATCH) {
             let mut homes: [Option<Arc<HostBuffer>>; COPY_BATCH] = [const { None }; COPY_BATCH];
             {
@@ -801,13 +837,37 @@ impl Gpu {
                     *home = resources.copied_home(key);
                 }
             }
+            let frame = self.presents.load(Ordering::Acquire);
             for home in homes.iter().flatten() {
                 // SAFETY: the resource was live in the table just now, and
-                // its title memory is freed only once `copying` is taken
+                // its title memory is freed only once the gate is taken
                 // whole (`free_title_memory`), which this hold keeps out.
-                let _ = unsafe { home.copy_in(0, home.bytes()) };
+                unsafe { self.copy_home(home, frame) };
             }
         }
+    }
+
+    /// Copies `home` in during frame `frame`, and counts it.
+    ///
+    /// # Safety
+    /// As [`HostBuffer::copy_in`].
+    unsafe fn copy_home(&self, home: &HostBuffer, frame: u64) {
+        let repeat = home.note_copied(frame);
+        let (sampled, changed) = if vi_core::timing::enabled() {
+            // SAFETY: promised by the caller.
+            unsafe { home.sample_changes(SAMPLE_BYTES) }
+        } else {
+            (0, 0)
+        };
+        // SAFETY: promised by the caller.
+        let copied = unsafe { home.copy_in(0, home.bytes()) };
+        self.copies.counts.add(CopyNote {
+            bytes: home.bytes(),
+            copied,
+            sampled,
+            changed,
+            repeat,
+        });
     }
 
     /// What it holds now, for the diagnostics line.
