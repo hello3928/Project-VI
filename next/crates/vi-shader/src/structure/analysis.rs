@@ -746,8 +746,12 @@ impl<'a> Analysis<'a> {
         })
     }
 
-    /// A loop is left at different iterations when an exit edge is a lane
-    /// branch, or leaves from a block not every lane in the loop reaches.
+    /// A loop is left at different iterations when a wave can have lanes
+    /// that take an exit edge and lanes that stay
+    /// ([`Analysis::leave_together`]): a branch on the lane's own bit, or an
+    /// exit from a block only some of the loop's lanes reach. A branch that
+    /// every lane of a wave decides alike, on lane conditions, is left
+    /// together.
     fn mark_divergent_loops(
         &mut self,
         mut list: Vec<super::LoopInfo>,
@@ -755,24 +759,39 @@ impl<'a> Analysis<'a> {
         for l in &mut list {
             let head = self.reach[l.header.index()];
             for &x in &l.blocks {
-                let block = self.ir.block(x).ok_or(StructureError::Inconsistent)?;
-                let leaves = self
+                let succs = self
                     .cfg
                     .block(x)
-                    .is_some_and(|c| c.succs.iter().any(|s| l.blocks.binary_search(s).is_err()));
-                if !leaves {
-                    continue;
-                }
-                let lane = matches!(
-                    (block.terminator, self.when[x.index()]),
-                    (Terminator::Branch { .. }, Some((_, BranchKind::Lane)))
-                );
-                if lane || !self.b.implies(head, self.reach[x.index()])? {
-                    l.divergent_exit = true;
+                    .map(|c| c.succs.clone())
+                    .unwrap_or_default();
+                for s in succs {
+                    if l.blocks.binary_search(&s).is_err() && !self.leave_together(head, x, s)? {
+                        l.divergent_exit = true;
+                    }
                 }
             }
         }
         Ok(list)
+    }
+
+    /// Whether the lanes of a wave in a loop whose header holds `head`
+    /// take its exit edge `x -> s` all at once or not at all: no wave has
+    /// a lane that takes it and a lane in the loop that does not. While
+    /// that holds of every exit, every lane that enters the loop is in each
+    /// iteration, and the lane conditions hold of any one iteration's
+    /// values.
+    fn leave_together(
+        &mut self,
+        head: Bool,
+        x: BlockId,
+        s: BlockId,
+    ) -> Result<bool, StructureError> {
+        let leave = self.edge(x, s)?;
+        let stay = self.b.not(leave)?;
+        let stay = self.b.and(head, stay)?;
+        let some_leave = self.b.exists_lane(leave)?;
+        let some_stay = self.b.exists_lane(stay)?;
+        Ok(self.b.and(some_leave, some_stay)? == Bool::FALSE)
     }
 
     fn lane_blocks(&self) -> Result<Vec<LaneBlock>, StructureError> {

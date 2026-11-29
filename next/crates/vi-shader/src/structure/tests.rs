@@ -864,3 +864,46 @@ fn a_long_chain_of_lane_conditions_keeps_the_diagrams_small() {
     assert_eq!(s.blocks()[depth + 1].reach, Bool::TRUE);
     assert_eq!(old.blocks()[depth + 1].reach, Bool::TRUE);
 }
+
+/// A counter loop left when some lane has `s8 > v2` (a wave test, VCC)
+/// or when the counter reaches 40, then v5 = s8; with `lane_exit` the
+/// first exit narrows EXEC per lane instead, and v5 = v2.
+fn wave_tested_loop(lane_exit: bool) -> Asm {
+    const V_CMP_GT_U32: u32 = 0xc4;
+    const S_CBRANCH_VCCNZ: u32 = 0x07;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B64, 2, EXEC))
+        .w(asm::sop1(op::S_MOV_B32, 8, int(0)))
+        .label("loop")
+        .w(asm::vopc(V_CMP_GT_U32, 8, 2));
+    if lane_exit {
+        a.w(asm::sop2(op::S_ANDN2_B64, EXEC, EXEC, VCC))
+            .branch(op::S_CBRANCH_EXECZ, "done");
+    } else {
+        a.branch(S_CBRANCH_VCCNZ, "done");
+    }
+    a.w(asm::sop2(op::S_ADD_U32, 8, 8, int(1)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(40)))
+        .branch(op::S_CBRANCH_SCC1, "loop")
+        .label("done")
+        .w(asm::sop1(op::S_MOV_B64, EXEC, 2))
+        .w(asm::vop1(
+            op::V_MOV_B32,
+            5,
+            if lane_exit { v(2) } else { 8 },
+        ))
+        .end();
+    a
+}
+
+#[test]
+fn a_loop_its_waves_leave_whole_is_not_divergent() {
+    // The wave test and the counter take every lane of the wave at once,
+    // though the latch is reached only where the wave test is false.
+    let (_, s) = ok(&wave_tested_loop(false), WaveSize::Wave64);
+    assert!(!s.loops()[0].divergent_exit);
+    assert!(s.loop_exits().is_empty());
+    // Lanes that leave by their own EXEC bit leave apart.
+    let (_, s) = ok(&wave_tested_loop(true), WaveSize::Wave64);
+    assert!(s.loops()[0].divergent_exit);
+}

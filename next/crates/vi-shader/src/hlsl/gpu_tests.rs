@@ -1061,6 +1061,60 @@ fn a_scalar_left_by_a_divergent_loop_is_the_waves_last_iteration() {
     }
 }
 
+/// `for (s8 = 0; s8 != 40; s8++) if (any lane has s8 > v2) break;`, then
+/// v5 = s8: the wave test (`s_cbranch_vccnz`) and the counter's exit take
+/// every lane of the wave at once, so the counter is the wave's,
+/// `min(min(v2) + 1, 40)` over the console wave.
+fn wave_tested_loop() -> Vec<u32> {
+    const V_CMP_GT_U32: u32 = 0xc4;
+    const S_CBRANCH_VCCNZ: u32 = 0x07;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 8, int(0)))
+        .label("loop")
+        .w(asm::vopc(V_CMP_GT_U32, 8, 2))
+        .branch(S_CBRANCH_VCCNZ, "done")
+        .w(asm::sop2(op::S_ADD_U32, 8, 8, int(1)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(40)))
+        .branch(op::S_CBRANCH_SCC1, "loop")
+        .label("done")
+        .w(asm::vop1(op::V_MOV_B32, 5, 8));
+    a.words()
+}
+
+/// The input [`wave_tested_loop`] reads in lane `l`: the smallest value
+/// of lanes 0-31 is 5, of lanes 32-63 12.
+fn wave_tested_input(l: usize) -> u32 {
+    let wave = u32::from(l >= 32);
+    5 + 7 * wave + u32::try_from(l * 13 % 23).unwrap_or(0)
+}
+
+#[test]
+fn a_loop_a_wave_test_leaves_hands_on_the_waves_counter_on_the_gpu() {
+    let a: Vec<u32> = (0..LANES).map(wave_tested_input).collect();
+    let ins = [a, ints(71), ints(72)];
+    let p = compute(lanes_program(&wave_tested_loop()), WaveSize::Wave32, 64, 0);
+    let t = ok(&p, Options::default());
+    assert!(!t.source.contains("WaveReadLaneAt"), "{}", t.source);
+    // Each 32-lane wave counts to its own smallest value.
+    check(
+        "wave-tested loop, wave32",
+        &wave_tested_loop(),
+        WaveSize::Wave32,
+        &ins,
+        |_, _, _, l| Some(if l < 32 { 6 } else { 13 }),
+        Options::default(),
+    );
+    // A split 64-lane wave counts to the smallest of both halves.
+    check(
+        "wave-tested loop, split wave64",
+        &wave_tested_loop(),
+        WaveSize::Wave64,
+        &ins,
+        |_, _, _, _| Some(6),
+        Options::default(),
+    );
+}
+
 /// In the lanes with `3 < (a & 7)`, a loop of four iterations whose
 /// counter (s8) starts at 0 and is compared with 0 (`s_cmp_eq_u32`, a
 /// mask test's form on a 32-lane wave): v5 is the sum of the counts past
