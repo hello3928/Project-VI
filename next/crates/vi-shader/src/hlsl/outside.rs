@@ -170,7 +170,7 @@ fn seen_by_ballots(cx: &Cx<'_>, bits: Bool) -> Result<bool, Refusal> {
 }
 
 /// Whether every loop around `p` is around `from` too.
-fn loops_within(cx: &Cx<'_>, p: BlockId, from: BlockId) -> bool {
+pub(super) fn loops_within(cx: &Cx<'_>, p: BlockId, from: BlockId) -> bool {
     cx.p.structured
         .loops()
         .iter()
