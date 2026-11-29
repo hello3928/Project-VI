@@ -1,7 +1,16 @@
 //! Per-lane booleans as reduced ordered binary decision diagrams: equal
 //! functions are equal nodes, so implication is a test for `FALSE`.
 //!
-//! Variables are [`Atom`]s, ordered by when they are first named. Every
+//! Variables are [`Atom`]s, ordered by when they are first named
+//! ([`Order`]). The analysis names a compare's atom when it reaches the
+//! compare, so a lane condition mostly grows by atoms newer than any it
+//! tests: with the newest atom nearest the root, adding one to a path's
+//! condition is one node, where at the bottom it rebuilds the whole
+//! diagram above it (a program of a few thousand blocks then fills the
+//! node table with conditions the analysis no longer holds). Code that
+//! tests old values late (a dispatch on values compared at entry) does
+//! better the other way round, so the analysis runs again with the oldest
+//! atom nearest the root where the first order reaches the ceiling. Every
 //! operation walks the diagrams with an explicit task stack and a step
 //! bound; the node table has a ceiling, past which operations fail with
 //! [`TooComplex`] rather than grow. The operation caches evict by clearing
@@ -161,9 +170,20 @@ impl std::hash::Hasher for WordHasher {
 /// A map keyed by node and variable numbers.
 pub(crate) type WordMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<WordHasher>>;
 
+/// Which atoms lie nearest the root of the diagrams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Order {
+    /// The atom named last (the usual order: see the module comment).
+    #[default]
+    NewestFirst,
+    /// The atom named first.
+    OldestFirst,
+}
+
 /// The diagrams of one program.
 #[derive(Debug, Clone)]
 pub struct Bools {
+    order: Order,
     /// Nodes 0 and 1 are the constants (their `var` is `u32::MAX`).
     nodes: Vec<Node>,
     unique: WordMap<(u32, Bool, Bool), Bool>,
@@ -191,15 +211,22 @@ enum Task {
 }
 
 impl Bools {
-    /// Empty diagrams: only the constants.
+    /// Empty diagrams: only the constants, in the usual order.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_order(Order::NewestFirst)
+    }
+
+    /// Empty diagrams in `order`.
+    #[must_use]
+    pub fn with_order(order: Order) -> Self {
         let terminal = |b| Node {
             var: TERMINAL,
             lo: b,
             hi: b,
         };
         Bools {
+            order,
             nodes: vec![terminal(Bool::FALSE), terminal(Bool::TRUE)],
             unique: WordMap::default(),
             cache: WordMap::default(),
@@ -209,6 +236,12 @@ impl Bools {
             tasks: Vec::new(),
             results: Vec::new(),
         }
+    }
+
+    /// The order of the variables.
+    #[must_use]
+    pub fn order(&self) -> Order {
+        self.order
     }
 
     /// Nodes in use, including the constants.
@@ -275,6 +308,15 @@ impl Bools {
         Ok(b)
     }
 
+    /// Of two variables (or [`TERMINAL`]), the one nearer the root.
+    fn top(&self, x: u32, y: u32) -> u32 {
+        match (x, y, self.order) {
+            (TERMINAL, v, _) | (v, TERMINAL, _) => v,
+            (_, _, Order::NewestFirst) => x.max(y),
+            (_, _, Order::OldestFirst) => x.min(y),
+        }
+    }
+
     /// The cofactors of `b` for variable `var` (both `b` if it does not
     /// test `var` at its root).
     fn cofactors(&self, b: Bool, var: u32) -> (Bool, Bool) {
@@ -337,7 +379,7 @@ impl Bools {
                     } else if let Some(&r) = self.cache.get(&(op, a, b)) {
                         results.push(r);
                     } else {
-                        let var = self.var(a).min(self.var(b));
+                        let var = self.top(self.var(a), self.var(b));
                         let (a0, a1) = self.cofactors(a, var);
                         let (b0, b1) = self.cofactors(b, var);
                         tasks.push(Task::Make(var, a, b));
@@ -623,5 +665,57 @@ mod tests {
             Bool::FALSE
         );
         assert_eq!(bs.exists_atoms(either, &|_| false).unwrap(), either);
+    }
+
+    /// A path's condition as a chain of `n` compares, each conjoined as
+    /// it is named.
+    fn chain(order: Order, n: u32) -> Bools {
+        let mut b = Bools::with_order(order);
+        let mut path = Bool::TRUE;
+        for i in 0..n {
+            let a = b.atom(Atom::Lane(ValueId(i))).unwrap();
+            path = b.and(path, a).unwrap();
+        }
+        b
+    }
+
+    #[test]
+    fn a_condition_grown_by_new_atoms_takes_a_node_per_atom() {
+        let n = 1000;
+        let newest = chain(Order::NewestFirst, n);
+        assert!(newest.len() < 2 * n as usize + 2, "{}", newest.len());
+        // With the oldest atom at the root each step rebuilds the chain.
+        let oldest = chain(Order::OldestFirst, n);
+        assert!(oldest.len() > 100 * n as usize, "{}", oldest.len());
+    }
+
+    #[test]
+    fn both_orders_give_the_same_functions() {
+        for order in [Order::NewestFirst, Order::OldestFirst] {
+            let mut bs = Bools::with_order(order);
+            assert_eq!(bs.order(), order);
+            let (x, y, u) = atoms(&mut bs);
+            let xy = bs.and(x, y).unwrap();
+            assert_eq!(xy, bs.and(y, x).unwrap());
+            let nx = bs.not(x).unwrap();
+            let ny = bs.not(y).unwrap();
+            let or = bs.or(nx, ny).unwrap();
+            assert_eq!(bs.not(xy).unwrap(), or);
+            assert!(bs.implies(xy, x).unwrap() && !bs.implies(x, xy).unwrap());
+            let xu = bs.and(x, u).unwrap();
+            assert_eq!(bs.exists_lane(xu).unwrap(), u);
+            let either = bs.or(xy, u).unwrap();
+            let first = |a: &Atom| *a == Atom::Lane(ValueId(1));
+            let want = bs.or(y, u).unwrap();
+            assert_eq!(bs.exists_atoms(either, &first).unwrap(), want);
+            // Every node tests a variable nearer the root than its children.
+            for i in 2..bs.len() {
+                let node = bs.node(Bool(u32::try_from(i).unwrap())).unwrap();
+                for child in [node.lo, node.hi].into_iter().filter_map(|c| bs.node(c)) {
+                    assert_ne!(node.var, child.var);
+                    assert_eq!(bs.top(node.var, child.var), node.var, "{order:?}");
+                }
+            }
+        }
     }
 }

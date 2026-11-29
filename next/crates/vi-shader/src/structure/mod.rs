@@ -65,7 +65,7 @@ mod stale;
 #[cfg(test)]
 mod tests;
 
-pub use bools::{Atom, Bool, Bools, MAX_NODES, Node, TooComplex};
+pub use bools::{Atom, Bool, Bools, MAX_NODES, Node, Order, TooComplex};
 
 use crate::cfg::{BlockId, Cfg};
 use crate::ir::{Ir, OpRef, Reg, ValueId};
@@ -336,13 +336,18 @@ pub struct Structured {
 }
 
 impl Structured {
-    /// Structures `ir`, the SSA form of `program` over `cfg`.
+    /// Structures `ir`, the SSA form of `program` over `cfg`: with the
+    /// diagrams' newest atoms nearest the root, and again with the oldest
+    /// where that grows past the limits ([`Order`]).
     ///
     /// # Errors
     ///
     /// [`StructureError`] for what cannot be structured.
     pub fn build(program: &Program, cfg: &Cfg, ir: &Ir) -> Result<Structured, StructureError> {
-        analysis::run(program, cfg, ir)
+        match analysis::run(program, cfg, ir, Order::NewestFirst) {
+            Err(StructureError::TooComplex) => analysis::run(program, cfg, ir, Order::OldestFirst),
+            r => r,
+        }
     }
 
     /// The per-lane booleans every [`Bool`] here is a node of.

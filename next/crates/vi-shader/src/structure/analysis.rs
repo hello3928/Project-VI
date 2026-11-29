@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::bools::{Atom, Bool, Bools};
+use super::bools::{Atom, Bool, Bools, Order};
 use super::{
     BranchKind, Discard, JoinCopy, LaneBlock, LaneExit, LoopInfo, MAX_ROUNDS, StructureError,
     Structured, discard, lanes, loops,
@@ -101,14 +101,20 @@ pub(super) fn block_id(i: usize) -> BlockId {
     BlockId(u32::try_from(i).unwrap_or(u32::MAX))
 }
 
-pub(super) fn run(program: &Program, cfg: &Cfg, ir: &Ir) -> Result<Structured, StructureError> {
+/// The analysis with the diagrams' variables in `order`.
+pub(super) fn run(
+    program: &Program,
+    cfg: &Cfg,
+    ir: &Ir,
+    order: Order,
+) -> Result<Structured, StructureError> {
     check_reducible(cfg)?;
     let kills = discard::find(program, ir);
     let mut forced = HashMap::new();
     // Each round starts again from the program, but keeps the diagrams
     // and their caches: a node is the same function in every round, so
     // what a round recomputes is mostly found in the caches.
-    let mut bools = Bools::new();
+    let mut bools = Bools::with_order(order);
     let mut wave_joins: Vec<JoinCopy> = Vec::new();
     let mut mixed = HashSet::new();
     for round in 1..=MAX_ROUNDS {
@@ -138,7 +144,7 @@ pub(super) fn run(program: &Program, cfg: &Cfg, ir: &Ir) -> Result<Structured, S
                         forced.insert(k, Forced::Data);
                         wave_joins.push(j);
                     }
-                    bools = Bools::new();
+                    bools = Bools::with_order(order);
                     continue;
                 }
                 r => return r,

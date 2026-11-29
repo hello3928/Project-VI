@@ -822,3 +822,45 @@ fn a_scalar_the_same_in_every_iteration_may_leave_a_divergent_loop() {
     let (_, s) = ok(&a, WaveSize::Wave64);
     assert!(s.loops()[0].divergent_exit);
 }
+
+/// `depth` compares in turn, each narrowing EXEC to the lanes that pass
+/// it and leaving for `end` when none does: the condition of reaching
+/// the `k`th is the first `k` compares.
+fn narrowing_chain(depth: usize) -> Asm {
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B64, 2, EXEC));
+    for _ in 0..depth {
+        a.w(asm::vopc(op::V_CMP_LT_F32, v(0), 1))
+            .w(asm::sop2(op::S_AND_B64, EXEC, EXEC, VCC))
+            .branch(op::S_CBRANCH_EXECZ, "end")
+            .w(asm::vop2(op::V_ADD_F32, 0, 0, 1));
+    }
+    a.label("end")
+        .w(asm::sop1(op::S_MOV_B64, EXEC, 2))
+        .i(&asm::exp_mrt0(0))
+        .end();
+    a
+}
+
+#[test]
+fn a_long_chain_of_lane_conditions_keeps_the_diagrams_small() {
+    let depth = 300;
+    let (program, cfg) = narrowing_chain(depth).build(WaveSize::Wave64);
+    let ir = Ir::build(&program, &cfg, IrOptions::default()).expect("the IR builds");
+    let s = Structured::build(&program, &cfg, &ir).expect("the program is structured");
+    assert_eq!(s.bools().order(), Order::NewestFirst);
+    assert!(s.bools().len() < 40 * depth, "{} nodes", s.bools().len());
+    // The other order rebuilds each condition to add a compare at its
+    // bottom: quadratic in the depth.
+    let old = analysis::run(&program, &cfg, &ir, Order::OldestFirst).expect("structured");
+    assert!(
+        old.bools().len() > depth * depth / 2,
+        "{} nodes",
+        old.bools().len()
+    );
+    // Both orders find the same lane conditions.
+    let last = s.blocks()[depth].reach;
+    assert_ne!(last, Bool::TRUE);
+    assert_eq!(s.blocks()[depth + 1].reach, Bool::TRUE);
+    assert_eq!(old.blocks()[depth + 1].reach, Bool::TRUE);
+}
