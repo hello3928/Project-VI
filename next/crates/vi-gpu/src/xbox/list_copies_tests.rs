@@ -172,3 +172,61 @@ fn title_memory_is_copied_between_buffers_in_list_order() {
     }
     release(device, 1);
 }
+
+#[test]
+fn whole_copies_take_other_uses_and_formats_of_one_group_but_not_other_shapes() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+    let desc = |format: i32, width: u64| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: width,
+        Height: 1440,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT(format),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    let target = D3D12_RESOURCE_DESC {
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..desc(28, 2560)
+    };
+    let written = D3D12_RESOURCE_DESC {
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..desc(27, 2560)
+    };
+    assert!(
+        whole_copy_takes(&written, &target),
+        "typeless from UNORM, other uses"
+    );
+    assert!(
+        whole_copy_takes(&desc(29, 2560), &desc(28, 2560)),
+        "sRGB from UNORM"
+    );
+    assert!(
+        whole_copy_takes(&desc(91, 2560), &desc(87, 2560)),
+        "BGRA sRGB from UNORM"
+    );
+    assert!(
+        !whole_copy_takes(&desc(87, 2560), &desc(28, 2560)),
+        "BGRA from RGBA"
+    );
+    assert!(
+        !whole_copy_takes(&desc(28, 2560), &desc(28, 1280)),
+        "another size"
+    );
+    assert!(
+        !whole_copy_takes(&desc(24, 2560), &desc(28, 2560)),
+        "another group"
+    );
+    assert!(
+        !whole_copy_takes(&desc(26, 2560), &desc(24, 2560)),
+        "R11G11B10 alone"
+    );
+}

@@ -17,7 +17,8 @@
 //! queue makes after the list (`crate::xbox::queue`). A write into a
 //! title buffer that lives in title memory
 //! (a section home) is a host `WriteBufferImmediate` at the bottom of the
-//! pipe, one per 32-bit word, so CPU and GPU see it where the console
+//! pipe, one per 32-bit word, its buffer in the copy destination state
+//! that command needs (`crate::xbox::buffer_states`), so CPU and GPU see it where the console
 //! would. Anything else (memory no buffer resource holds, or a buffer
 //! with a copied home) is written by the CPU when the command is
 //! recorded, which is early, counted. Timestamps are the system time in
@@ -33,7 +34,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATE_COPY_DEST,
+};
 
 use crate::buffer::BufferHome;
 use crate::xbox::list::with_recording;
@@ -128,10 +131,16 @@ fn write_on_gpu(this: This, address: u64, words: &[u32]) -> bool {
     if !matches!(home, BufferHome::Section { .. }) || end > home.bytes() {
         return false;
     }
-    with_recording(this, |recording, _| {
+    with_recording(this, |recording, draw| {
+        let after = draw.buffers.require(
+            recording.list(),
+            home.resource(),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
         for (at, &word) in words.iter().enumerate() {
             recording.write_when_done(home.gpu_address(offset + 4 * at as u64), word);
         }
+        after.record(recording.list());
     })
     .is_some()
 }
