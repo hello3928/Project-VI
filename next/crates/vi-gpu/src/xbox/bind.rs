@@ -26,13 +26,16 @@
 //!    the user-data ring for the other stages;
 //! 4. its host constants: the page table's base, the draw's first vertex
 //!    and instance, and in dwords 4-7 its own (the host slot of a sampler
-//!    its code fixes, the title address of a heap).
+//!    its code fixes, the title address of a heap, the base vertex the
+//!    console passes a vertex program).
 //!
 //! A vertex program that fetches its own vertices reads in user-data
-//! dwords 0 to 2 the address of the draw's vertex buffer table and its
-//! base vertex, as the console passes them: the table is written from the
-//! buffers the list set (`crate::xbox::vertex_tables`), once a recording
-//! until they change; a draw with no memory for it is skipped.
+//! dwords 0 and 1 the address of the draw's vertex buffer table, as the
+//! console passes it: the table is written from the buffers the list set
+//! (`crate::xbox::vertex_tables`), once a recording until they change; a
+//! draw with no memory for it is skipped. Its base vertex is one of its
+//! own host constants, which an indirect draw sets per record
+//! (`crate::xbox::indirect_draws`).
 //!
 //! Then the slot tables of the list's two heaps (the view heap's two: its
 //! shader resource views, and its unordered access views in the
@@ -103,8 +106,9 @@ pub(crate) struct DrawValues {
     /// The first vertex, or base vertex of an indexed draw.
     pub(crate) vertex_base: u32,
     /// What the console passes a vertex program as its base vertex (user
-    /// data 2), which the program adds to its vertex index: an indexed
-    /// draw's base vertex, a non-indexed draw's first vertex.
+    /// data 2, a host constant of the program's), which the program adds
+    /// to its vertex index: an indexed draw's base vertex, a non-indexed
+    /// draw's first vertex.
     pub(crate) base_vertex: u32,
     /// The first instance.
     pub(crate) instance_base: u32,
@@ -151,7 +155,6 @@ pub(crate) fn bind(
     }
     let inputs = DrawInputs {
         vertex_table: vertex_table(gpu, recording, draw, build)?,
-        base_vertex: values.base_vertex,
     };
     let mut copied = CopiedViews::default();
     for interface in build.interfaces() {
@@ -641,11 +644,13 @@ fn set_root_srv(list: &ID3D12GraphicsCommandList, set: StageSet, parameter: u32,
     }
 }
 
-/// The value of one of a program's own host constants (dwords 4-7).
+/// The value of one of a program's own host constants (dwords 4-7), for
+/// a draw of `values`.
 fn program_constant(
     gpu: &Gpu,
     constant: HostConstant,
     heaps: &ListHeaps,
+    values: DrawValues,
 ) -> core::result::Result<u32, Unbound> {
     let half = |address: u64, high: bool| {
         let half = if high { address >> 32 } else { address };
@@ -662,6 +667,7 @@ fn program_constant(
             let heap = heap.ok_or(Unbound::NoHeap(what))?;
             Ok(half(heap.span.start, high))
         }
+        HostConstant::BaseVertex => Ok(values.base_vertex),
         HostConstant::PageBaseLow
         | HostConstant::PageBaseHigh
         | HostConstant::VertexBase
@@ -691,7 +697,7 @@ fn bind_host_constants(
         if constant.fixed_dword().is_none()
             && let Some(to) = constants.get_mut(usize::from(dword))
         {
-            *to = program_constant(gpu, constant, heaps)?;
+            *to = program_constant(gpu, constant, heaps, values)?;
         }
     }
     let count = u32::try_from(HOST_CONSTANT_DWORDS).unwrap_or(0);

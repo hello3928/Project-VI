@@ -22,7 +22,7 @@
 use super::emit::{Cx, OpOut, op_reg};
 use super::text::hex;
 use super::valu::{self, V};
-use super::{Halves, HostWave, Refusal, bools};
+use super::{Halves, HostWave, Refusal, bools, spill};
 use crate::cfg::BlockId;
 use crate::ir::{Op, OpClass, OpRef, RegFile, ValueId};
 use crate::isa::{Dpp8, Dpp16, Fields, Instruction, ValuExt};
@@ -656,6 +656,9 @@ fn read_first(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
     Ok(out)
 }
 
+/// `v_readlane_b32`: a read at a constant lane of a register lane writes
+/// made takes the scalar the latest write to that lane kept
+/// ([`super::spill`]); any other reads the lane from its thread.
 fn read_lane_op(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
     let mut out = OpOut {
         unguarded: true,
@@ -665,17 +668,27 @@ fn read_lane_op(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
         return Ok(out);
     };
     let o = x.fields.src[0].ok_or(Refusal::Inconsistent("v_readlane source"))?;
-    let s = cx.operand(x.op, o, 0)?;
-    let lane = cx.operand(
-        x.op,
-        x.fields.src[1].ok_or(Refusal::Inconsistent("v_readlane lane"))?,
-        0,
-    )?;
+    let lane_o = x.fields.src[1].ok_or(Refusal::Inconsistent("v_readlane lane"))?;
+    let mut source = match op_reg(o, 0) {
+        Some(_) => Some(src_value(cx, x, 0)?),
+        None => None,
+    };
+    if let (Some(v), Some(k)) = (source, spill::constant_lane(cx, x.op, lane_o)) {
+        match spill::resolve(cx, v, k, cx.block)? {
+            spill::Resolved::Kept(name) => {
+                out.def(dst, name);
+                return Ok(out);
+            }
+            spill::Resolved::Before(b) => source = Some(b),
+            spill::Resolved::Unseen => {}
+        }
+    }
+    let s = match source {
+        Some(v) => cx.val(v)?,
+        None => cx.operand(x.op, o, 0)?,
+    };
+    let lane = cx.operand(x.op, lane_o, 0)?;
     if exchanges(cx) {
-        let source = match op_reg(o, 0) {
-            Some(_) => Some(src_value(cx, x, 0)?),
-            None => None,
-        };
         let _ = share_lanes(cx, &s, source)?;
         out.def(dst, format!("vi_wx[vi_wave_base() + ({lane} & 63u)]"));
         return Ok(out);
@@ -685,6 +698,10 @@ fn read_lane_op(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
     Ok(out)
 }
 
+/// `v_writelane_b32`: the lane's thread takes the write where it runs;
+/// the scalar is kept per thread for lane reads at a constant lane, and a
+/// write whose lane may not run is refused unless only such reads see it
+/// ([`super::spill`]).
 fn write_lane(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
     let mut out = OpOut {
         unguarded: true,
@@ -698,11 +715,14 @@ fn write_lane(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
         x.fields.src[0].ok_or(Refusal::Inconsistent("v_writelane value"))?,
         0,
     )?;
-    let lane = cx.operand(
-        x.op,
-        x.fields.src[1].ok_or(Refusal::Inconsistent("v_writelane lane"))?,
-        0,
-    )?;
+    let lane_o = x.fields.src[1].ok_or(Refusal::Inconsistent("v_writelane lane"))?;
+    let k = spill::constant_lane(cx, x.op, lane_o);
+    spill::check_write(cx, dst, k)?;
+    let lane = cx.operand(x.op, lane_o, 0)?;
+    if k.is_some() {
+        spill::declare(cx, x.at);
+        out.pure.push(format!("{} = {s};", spill::kept(x.at)));
+    }
     let old = valu::merge_half(cx, x.op, dst, "0u", false)
         .map(|_| ())
         .and_then(|()| old_of(cx, x.op, dst))?;

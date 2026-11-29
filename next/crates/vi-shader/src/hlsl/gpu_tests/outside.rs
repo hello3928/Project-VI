@@ -20,7 +20,7 @@ const V_WRITELANE_B32: u32 = 0x361;
 const V_CMP_NE_U32: u32 = 0xc5;
 
 /// Lane `i`'s a: 0.0 on every third lane from 0, else 1.0.
-fn a_of(i: usize) -> u32 {
+pub(super) fn a_of(i: usize) -> u32 {
     if i.is_multiple_of(3) {
         0
     } else {
@@ -29,7 +29,7 @@ fn a_of(i: usize) -> u32 {
 }
 
 /// The inputs: [`a_of`], and integers for b and c.
-fn inputs() -> [Vec<u32>; 3] {
+pub(super) fn inputs() -> [Vec<u32>; 3] {
     [(0..64).map(a_of).collect(), ints(201), ints(202)]
 }
 
@@ -43,7 +43,7 @@ fn outside(first: usize, n: usize) -> u64 {
 }
 
 /// The low dword of `m`.
-fn low(m: u64) -> u32 {
+pub(super) fn low(m: u64) -> u32 {
     u32::try_from(m & 0xFFFF_FFFF).unwrap_or(0)
 }
 
@@ -72,13 +72,22 @@ fn from_s10(first: u32) -> Vec<u32> {
     vec![first, asm::vop1(op::V_MOV_B32, 5, 10)]
 }
 
+/// `s<sgpr>` written to lane `lane` of v4 (`v_writelane_b32`) and read
+/// back from it into v5 (`v_readlane_b32`).
+fn written_and_read(sgpr: u32, lane: i32) -> Vec<u32> {
+    let mut words = asm::vop3(V_WRITELANE_B32, 4, [sgpr, int(lane), 0]).to_vec();
+    words.extend(asm::vop3(op::V_READLANE_B32, 10, [asm::v(4), int(lane), 0]));
+    words.push(asm::vop1(op::V_MOV_B32, 5, 10));
+    words
+}
+
 /// The lanes of lane `i`'s console wave of `n` lanes outside the branch.
-fn wave_outside(i: usize, n: usize) -> u64 {
+pub(super) fn wave_outside(i: usize, n: usize) -> u64 {
     outside(i / n * n, n)
 }
 
 /// Lane `i` in the branch takes `want`; the others keep c.
-fn inside(i: usize, c: u32, want: u32) -> u32 {
+pub(super) fn inside(i: usize, c: u32, want: u32) -> u32 {
     if f(a_of(i)) > 0.5 { want } else { c }
 }
 
@@ -106,16 +115,9 @@ fn reads_of_lanes_outside_the_branch_match_the_console_on_a_32_lane_wave_on_the_
             |_, _, c, i| Some(inside(i, c, 1)),
         ),
         (
-            "written to lane 2",
-            asm::vop3(V_WRITELANE_B32, 5, [8, int(2), 0]).to_vec(),
-            // Lane 2 of each wave is in the branch.
-            |_, _, c, i| {
-                Some(if i % 32 == 2 {
-                    low(wave_outside(i, 32))
-                } else {
-                    c
-                })
-            },
+            "written to lane 2 and read back",
+            written_and_read(8, 2),
+            |_, _, c, i| Some(inside(i, c, low(wave_outside(i, 32)))),
         ),
     ];
     for (name, read, model) in cases {
@@ -163,16 +165,9 @@ fn reads_of_lanes_outside_the_branch_match_the_console_on_a_split_64_lane_wave_o
             |_, _, c, i| Some(inside(i, c, 1)),
         ),
         (
-            "its high dword written to lane 34",
-            asm::vop3(V_WRITELANE_B32, 5, [9, int(34), 0]).to_vec(),
-            // Lane 34 is in the branch, in the high half.
-            |_, _, c, i| {
-                Some(if i == 34 {
-                    low(outside(0, 64) >> 32)
-                } else {
-                    c
-                })
-            },
+            "its high dword written to lane 33 and read back",
+            written_and_read(9, 33),
+            |_, _, c, i| Some(inside(i, c, low(outside(0, 64) >> 32))),
         ),
     ];
     for (name, read, model) in cases {
