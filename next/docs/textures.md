@@ -52,17 +52,19 @@ Every draw shaded no pixel, or wrote nothing that showed, for five reasons, each
 
 Each upload made a committed buffer (staging, or rows for the GPU pass), and the recording thread hashed the whole texture, at every upload and at every change check. Now the buffers are two pools made at the first upload and handed out in 1 MiB chunks (`texture/upload_pool.rs`), and a thread of its own does every hash (`texture/hasher.rs`): after an upload it takes the hash of what was uploaded; a change check only queues a comparison, and a texture whose bytes moved is uploaded at a use after. A texture the title releases is hashed no more: the release waits for a hash under way. A CPU store the title makes between an upload and its hash is not seen until the memory changes again.
 
-Measured in the first scene load (the first 60 s from the first upload past 60 s with a frame over 500 ms), `PVI_FRAME_TIMING`, RTX 3060, driver 616.92, while other processes built and tested:
+Measured in the first scene load: the 60 s from the first ten-second line past 60 s with 20 uploads or more, `PVI_FRAME_TIMING`, RTX 3060, driver 616.92, Windows 11, `PVI_FPS_OVERLAY=0`, while other processes built and tested. Before and after are both at the merge of main into this work (`615c5d2`, and `3f3ecab` with pools of 256 MiB), medians of 3 runs each; runs that did not reach the scene in 230 s are left out (2 of 5 before). Times are summed over the window, on the threads that record lists unless named.
 
-| Span | Before (3 runs, medians) | Before, at the merge of main (1 run) | After (1 run) |
-|---|---|---|---|
-| `staging_alloc`: buffers made | 323 buffers, 2,380 ms (7.4 ms each) | 289, 2,633 ms | none (`upload_lease`: 320 leases, under 0.1 ms in all) |
-| `tex_hash` | 1,339 ms, on the recording threads | 1,124 ms | 434 ms, on the hashing thread |
-| `tex_check` | 624 ms | 368 ms | 2.7 ms |
-| `upload_gpu` (recording the pass) | 1,126 ms | 1,003 ms | 77 ms |
-| `upload_cpu` (detiling included) | 6,242 ms | 9,463 ms | 2,949 ms |
+| Span | Before | After |
+|---|---|---|
+| Upload buffers made (`staging_alloc`) | 276 buffers, 2,877 ms (7 to 17 ms each) | none; 308 leases (`upload_lease`), under 0.1 ms in all |
+| `tex_hash` | 996 ms | none; 439 ms on the hashing thread |
+| `tex_check` | 305 ms | 2.8 ms |
+| `upload_gpu` (recording the GPU pass) | 1,173 ms (3.6 to 8.7 ms an upload) | 38 ms (0.07 to 0.66 ms) |
+| `upload_cpu` (detiling included) | 8,509 ms | 4,723 ms |
 
-The after run had pools of 128 MiB: both were all in flight at times, and 72 uploads were put off. The pools are 256 MiB each now, the largest upload made before them; the title's largest upload seen is 58 MiB, and its uploads add up to about 2 GiB in a 230-second run.
+`upload_cpu` moves most from run to run: one detile of 1.5 to 2.8 s, the largest texture, is in every window. One of the after runs reached the scene only 230 s in, so its window holds fewer uploads (186 by the pass against about 305); a fourth after run, which reached it 170 s in and was cut off, gave the same picture (no buffers, no hashing on the recording threads, 164 ms of `upload_gpu`). The same spans in 3 runs before the depth fix and the merge (`3c1077d`): 322 buffers in 2,264 ms, `tex_hash` 1,247 ms, `tex_check` 485 ms, `upload_gpu` 1,029 ms, `upload_cpu` 6,313 ms.
+
+**At the ceiling.** With pools of 128 MiB (one run) both were all in flight at times and 72 uploads were put off. At 256 MiB, the largest upload made before the pools (the title's largest seen is 58 MiB, and its uploads add up to about 2 GiB in a 230-second run), the rows pool peaked at 73 to 122 chunks, but the staging pool still filled in 3 of 4 runs, putting off 20, 43 and 36 uploads (none in the fourth). A put-off upload is made at a later use of its texture. What holds the staging chunks that long (leases of recordings the title keeps open, or a burst of CPU uploads) is not measured yet.
 
 ### Depth with stencil
 
