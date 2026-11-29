@@ -12,8 +12,11 @@
 //! console runs the groups in the order of their first lanes. The latest
 //! record is found one loop at a time (the largest count, then the
 //! largest of the next among the lanes with it) over the lanes that
-//! entered the loop, which meet after it. On a split 64-lane wave this is
-//! refused: the records of the other half are not exchanged.
+//! entered the loop, which meet after it. On a split 64-lane wave each
+//! largest key is the larger of the halves' (exchanged,
+//! [`super::lanes::split_max`]), and the copy is the first lane's with
+//! all of them ([`super::lanes::split_wave_copy`]); a record that counts
+//! a waterfall loop is refused there (`WaveMatch` sees one half).
 //!
 //! A join some of whose edges leave a loop ([`JoinCopy::leaves`]) orders
 //! its lanes' edges the same way: each lane records the edge it came by
@@ -243,6 +246,35 @@ fn left(cx: &Cx<'_>, b: BlockId) -> Option<BlockId> {
         .find_map(|c: &JoinCopy| c.leaves)
 }
 
+/// Whether the program is a pixel program that may turn on helper lanes
+/// (it has an `s_wqm`, of the live mask or any other). The console's wave
+/// holds them, so the lane that ran a block last may be one; shader model
+/// 6.6's wave ops do not see the host's.
+fn runs_helper_lanes(cx: &Cx<'_>) -> bool {
+    let wqm = |inst: u32| {
+        usize::try_from(inst)
+            .ok()
+            .and_then(|i| cx.p.program.instructions().get(i))
+            .is_some_and(|i| i.name().starts_with("s_wqm"))
+    };
+    let ops = cx.p.ir.blocks().iter().flat_map(|b| &b.ops);
+    cx.stage == super::interface::Stage::Pixel && ops.into_iter().any(|op| wqm(op.inst))
+}
+
+/// Fails where a program that runs helper lanes takes a scalar from the
+/// wave by its lanes' records or by a loop's edges into a join.
+pub(super) fn check_helpers(cx: &Cx<'_>) -> Result<(), Refusal> {
+    let st = cx.p.structured;
+    let taken = st.loop_exits().iter().any(|e| e.at.is_some())
+        || st.join_copies().iter().any(|c| c.leaves.is_some());
+    if taken && runs_helper_lanes(cx) {
+        return Err(Refusal::Flow(
+            "a loop's scalar taken from a lane that may be a helper",
+        ));
+    }
+    Ok(())
+}
+
 /// The declarations of the extra keys of the joins whose edges leave a
 /// loop.
 pub(super) fn declare_joins(cx: &mut Cx<'_>) -> Result<(), Refusal> {
@@ -295,15 +327,135 @@ pub(super) fn join_keys(
     ]))
 }
 
+/// The condition, over both halves of a split wave, that a lane holds
+/// the largest of each of `keys` in turn (among the lanes with the
+/// earlier ones).
+fn split_latest(cx: &mut Cx<'_>, keys: &[String]) -> Result<String, Refusal> {
+    let mut held = String::from("true");
+    for key in keys {
+        let m = super::lanes::split_max(cx, &format!("(({held}) ? {key} : 0u)"))?;
+        held = format!("{held} && {key} == {m}");
+    }
+    Ok(format!("(({held}) ? 1u : 0u)"))
+}
+
+/// On a split wave, at join `b` whose edges leave a loop: `values` become
+/// the copies of the first lane with the latest edge, from both halves.
+/// `false` where the join is not such a join or the wave is not split.
+pub(super) fn split_join(cx: &mut Cx<'_>, b: BlockId, values: &[ValueId]) -> Result<bool, Refusal> {
+    let Some(header) = left(cx, b) else {
+        return Ok(false);
+    };
+    if !super::lanes::exchanges(cx) {
+        return Ok(false);
+    }
+    let n = b.0;
+    let keys = [format!("o{n}"), format!("oi{n}"), format!("on{n}")];
+    let names = values
+        .iter()
+        .map(|&v| cx.val(v))
+        .collect::<Result<Vec<_>, _>>()?;
+    // The exchanges go where the group gets to the join, as it gets to the
+    // block before it whose lanes all come to it.
+    let at = gathered(cx, b, header)?.unwrap_or(b);
+    let here = std::mem::replace(&mut cx.block, at);
+    let copied =
+        split_latest(cx, &keys).and_then(|key| super::lanes::split_wave_copy(cx, &key, &names));
+    cx.block = here;
+    copied.map(|()| true)
+}
+
+/// The immediate dominator of join `b`, if the lanes that reach it are
+/// those that come to `b`: every lane at `b` came by an edge from before
+/// the loop headed by `header`, or entered the loop, which ends nowhere and
+/// is left only into `b`; the lane conditions name the lanes that enter
+/// the loop, not those that leave it in its first iteration, so they are
+/// taken from its header.
+fn gathered(cx: &mut Cx<'_>, b: BlockId, header: BlockId) -> Result<Option<BlockId>, Refusal> {
+    let too = |_| Refusal::Flow("a lane condition too large");
+    let st = cx.p.structured;
+    let l = index(cx, header)?;
+    let lp = &st.loops()[l];
+    let ends = lp.blocks.iter().any(|x| {
+        matches!(
+            st.blocks().get(x.index()).map(|k| k.exit),
+            Some(crate::structure::LaneExit::Stop)
+        )
+    });
+    let Some(d) = cx.p.cfg.idom(b).filter(|&d| d != b) else {
+        return Ok(None);
+    };
+    if ends {
+        return Ok(None);
+    }
+    let preds =
+        cx.p.cfg
+            .block(b)
+            .map(|x| x.preds.clone())
+            .unwrap_or_default();
+    let mut reach = st.blocks()[header.index()].reach;
+    for p in preds
+        .into_iter()
+        .filter(|p| lp.blocks.binary_search(p).is_err())
+    {
+        let from = &st.blocks()[p.index()];
+        let edge = match from.exit {
+            crate::structure::LaneExit::Branch {
+                when,
+                taken,
+                not_taken,
+                ..
+            } if taken != not_taken => {
+                let w = if taken == b {
+                    when
+                } else {
+                    cx.bools.not(when).map_err(too)?
+                };
+                cx.bools.and(from.reach, w).map_err(too)?
+            }
+            _ => from.reach,
+        };
+        reach = cx.bools.or(reach, edge).map_err(too)?;
+    }
+    Ok((reach == st.blocks()[d.index()].reach).then_some(d))
+}
+
+/// On a split wave, after loop `l` (headed by `header`), as the group
+/// gets to the block the loop is entered from: each recorded value
+/// becomes the copy of the first lane with the latest record, from both
+/// halves. A record that counts a waterfall loop is refused.
+pub(super) fn split_copies(cx: &mut Cx<'_>, header: BlockId, l: usize) -> Result<(), Refusal> {
+    for (h, at) in records(cx).into_iter().filter(|r| r.0 == header) {
+        let chain = chain(cx, h, at)?;
+        if chain.iter().any(|&i| waterfall(cx, i)) {
+            return Err(Refusal::CrossHalf(LaneOpKind::ReadLane));
+        }
+        let keys: Vec<String> = (0..chain.len()).map(|k| record(l, at, k)).collect();
+        let mut names = Vec::new();
+        for e in cx.p.structured.loop_exits() {
+            if e.header == header && e.at == Some(at) {
+                if cx.is_mask(e.value) {
+                    return Err(Refusal::Mask("a lane mask left by a divergent loop"));
+                }
+                names.push(e.value);
+            }
+        }
+        let names = names
+            .into_iter()
+            .map(|v| cx.val(v))
+            .collect::<Result<Vec<_>, _>>()?;
+        let key = split_latest(cx, &keys)?;
+        super::lanes::split_wave_copy(cx, &key, &names)?;
+    }
+    Ok(())
+}
+
 /// At join `b` whose edges leave a loop: the lines that find the first
-/// lane with the latest edge, and its name; `None` for other joins. On a
-/// split wave it is refused.
+/// lane with the latest edge, and its name; `None` for other joins (and
+/// on a split wave, which [`split_join`] takes).
 pub(super) fn join_lane(cx: &mut Cx<'_>, b: BlockId) -> Result<Option<String>, Refusal> {
     if left(cx, b).is_none() {
         return Ok(None);
-    }
-    if super::lanes::exchanges(cx) {
-        return Err(Refusal::CrossHalf(LaneOpKind::ReadLane));
     }
     super::lanes::cross(cx, LaneOpKind::ReadLane)?;
     let n = b.0;
