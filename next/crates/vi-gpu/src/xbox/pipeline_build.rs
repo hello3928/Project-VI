@@ -322,6 +322,7 @@ fn build_loop(host: &Host, roots: &RootSignatures, tally: &MeshTally, jobs: &Rec
             Ok(made) => {
                 if mesh {
                     tally.made();
+                    tracing::debug!(shaders = ?build.hashes, "mesh pipeline made");
                 }
                 let _ = build.host.set(made);
                 build.set_status(Status::Ready);
