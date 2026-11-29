@@ -200,6 +200,39 @@ impl Build {
         self.status.store(status as u8, Ordering::Release);
     }
 
+    /// Asks for its host pipeline, once: claims it (unrequested to
+    /// queued) and hands it to `queue`, which gives it to the builder, or
+    /// says the builder is full (false: it is unrequested again, to be
+    /// asked for later). True when this call queued it; false too when it
+    /// was asked for already.
+    ///
+    /// It is claimed before it is queued: a builder thread may make or
+    /// refuse it before `queue` returns (the requesting thread descheduled
+    /// meanwhile), and the status that thread sets must not be overwritten
+    /// with "queued", which nothing would ever change again. Two threads
+    /// asking at once queue it once.
+    pub(crate) fn ask(self: &Arc<Self>, queue: impl FnOnce(&Arc<Self>) -> bool) -> bool {
+        let unrequested = Status::Unrequested as u8;
+        let claimed = self
+            .status
+            .compare_exchange(
+                unrequested,
+                Status::Queued as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok();
+        if !claimed {
+            return false;
+        }
+        if queue(self) {
+            return true;
+        }
+        // No builder thread has it: the claim is given back.
+        self.set_status(Status::Unrequested);
+        false
+    }
+
     /// Its stage set.
     pub(crate) fn stage_set(&self) -> StageSet {
         self.set
@@ -480,6 +513,37 @@ mod tests {
 
     fn unsupported(what: &str) -> NotMade {
         NotMade::Refused(Refusal::Unsupported(what.to_owned()))
+    }
+
+    /// The interleaving a loaded CPU makes: a builder thread takes the
+    /// build and refuses it before the thread that queued it runs again.
+    /// Its status stays the builder's; it was left "queued" for good when
+    /// the status was set after queueing.
+    #[test]
+    fn a_build_finished_before_its_asker_runs_again_keeps_its_status() {
+        let build = Arc::new(Build::new(Vec::new(), None));
+        let queued = build.ask(|taken| {
+            assert_eq!(taken.status(), Status::Queued, "claimed first");
+            taken.set_status(Status::Failed);
+            true
+        });
+        assert!(queued);
+        assert_eq!(build.status(), Status::Failed);
+        assert!(!build.ask(|_| unreachable!("asked for once")));
+        assert_eq!(build.status(), Status::Failed);
+    }
+
+    #[test]
+    fn a_build_the_full_builder_refuses_is_asked_for_again_and_once_at_a_time() {
+        let build = Arc::new(Build::new(Vec::new(), None));
+        assert!(!build.ask(|_| false), "full");
+        assert_eq!(build.status(), Status::Unrequested, "given back");
+        let queued = build.ask(|taken| {
+            assert!(!taken.ask(|_| unreachable!("claimed")), "a second asker");
+            true
+        });
+        assert!(queued);
+        assert_eq!(build.status(), Status::Queued);
     }
 
     #[test]

@@ -229,9 +229,8 @@ pub(crate) unsafe fn request(this: This) -> core::result::Result<Arc<Build>, Sta
         Status::Ready if build.host().is_some() => Ok(Arc::clone(build)),
         Status::Ready => Err(Status::Failed),
         Status::Unrequested => {
-            if body.device.gpu().builder().queue(build) {
-                build.set_status(Status::Queued);
-            }
+            let builder = body.device.gpu().builder();
+            build.ask(|build| builder.queue(build));
             Err(Status::Queued)
         }
         other => Err(other),
