@@ -27,8 +27,11 @@
 //! **Uploads.** A use first uploads the texture if its title memory may
 //! have changed ([`crate::texture::HostTexture::check`]): by the GPU
 //! detiling pass where it can (`crate::xbox::gpu::Gpu::upload_on_gpu`),
-//! else on the CPU. What the upload went through is kept until the list
-//! has run (`crate::xbox::gpu::Gpu::keep`).
+//! else on the CPU (`crate::xbox::gpu::Gpu::upload_on_cpu`), through
+//! upload memory held until the list has run
+//! (`crate::texture::upload_pool`). The hash of what was uploaded, and the
+//! check's comparisons, are left to the hashing thread
+//! (`crate::texture::hasher`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -49,7 +52,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use crate::device::TextureFormats;
 use crate::error::{GpuError, Result};
 use crate::submit::Stamp;
-use crate::texture::HostTexture;
+use crate::texture::{Check, HostTexture};
 use crate::widen::Widening;
 use crate::xbox::formats;
 use crate::xbox::gpu::Gpu;
@@ -297,6 +300,10 @@ pub(crate) fn make_home(
             footprint.surface,
             plan.widening,
         );
+        let made = made.map(|t| match footprint.stencil {
+            Some(plane) => t.with_stencil(plane.offset, &plane.surface),
+            None => t,
+        });
         let made = made.map(|t| match plan.views {
             Some((read, write)) => t.with_view_formats(read, write),
             None => t,
@@ -397,13 +404,10 @@ impl TextureStates {
     ) -> Result<()> {
         texture.note_use(stamp.lists);
         let at = self.entry(texture)?;
-        if texture.check(gpu.frame(), gpu.hash_budget()) {
-            self.move_to(list, at, D3D12_RESOURCE_STATE_COPY_DEST);
-            if !gpu.upload_on_gpu(list, stamp, texture)?
-                && let Some(staging) = texture.upload(gpu.device(), list)?
-            {
-                gpu.keep(stamp, staging);
-            }
+        match texture.check(gpu.frame(), gpu.hash_budget()) {
+            Check::Upload => self.upload(gpu, list, stamp, texture, at)?,
+            Check::Compare => gpu.hasher().compare(texture),
+            Check::Unchanged => {}
         }
         let writes_through_view = state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         if let Some(twin) = texture.made_twin() {
@@ -424,6 +428,31 @@ impl TextureStates {
             return Ok(());
         }
         self.move_to(list, at, state);
+        Ok(())
+    }
+
+    /// Uploads `texture`, entry `at`, on `list`, the list of the
+    /// recording `stamp` names: by the GPU pass where it can, else on the
+    /// CPU. Unless the upload was put off, what it uploaded is hashed.
+    ///
+    /// # Errors
+    /// What the GPU pass's upload fails with.
+    fn upload(
+        &mut self,
+        gpu: &Gpu,
+        list: &ID3D12GraphicsCommandList,
+        stamp: Stamp,
+        texture: &Arc<HostTexture>,
+        at: usize,
+    ) -> Result<()> {
+        self.move_to(list, at, D3D12_RESOURCE_STATE_COPY_DEST);
+        let uploaded =
+            gpu.upload_on_gpu(list, stamp, texture)? || gpu.upload_on_cpu(list, stamp, texture);
+        // Uploaded, or refused until its memory changes: either way, what
+        // its memory holds now is what the next check compares with.
+        if uploaded || !texture.is_changed() {
+            gpu.hasher().settle(texture);
+        }
         Ok(())
     }
 

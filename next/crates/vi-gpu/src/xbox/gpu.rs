@@ -40,7 +40,8 @@ use crate::device::{Caps, HostDevice};
 use crate::error::Result;
 use crate::section::{SectionBuffer, SectionCounts, SectionHeaps};
 use crate::submit::{CommandPool, Holders, Lists, MAX_COMMAND_LISTS, PoolCounts, Recording, Stamp};
-use crate::texture::HostTexture;
+use crate::texture::upload_pool::UploadCounts;
+use crate::texture::{GpuPass, Hasher, HostTexture, UploadKind, UploadPools};
 use crate::xbox::capture;
 use crate::xbox::copy_in::{CopyInCounts, CopyNote, SAMPLE_BYTES};
 use crate::xbox::counters::CounterLine;
@@ -70,7 +71,8 @@ const BURY_BATCH: usize = 256;
 /// Title texture bytes hashed per frame to find CPU stores into textures.
 pub(crate) const HASH_BUDGET: u64 = 32 << 20;
 
-/// The most staging buffers waiting for the GPU.
+/// The most objects kept for the recordings that read them (the placed
+/// buffers of the GPU detiling pass's sources) waiting for the GPU.
 pub(crate) const MAX_KEPT: usize = 4_096;
 
 /// The most copied buffers whose homes one look at the resource table
@@ -105,8 +107,11 @@ pub struct GpuDiagnostics {
     /// Mappings of title memory viewed by the page table, and forgotten
     /// ones whose views are kept for the GPU.
     pub page_views: (usize, usize),
-    /// Staging buffers kept for the GPU.
+    /// Objects kept for the recordings that read them.
     pub staging: usize,
+    /// The upload pools, staging then rows (zeros before the first
+    /// upload makes them).
+    pub uploads: [UploadCounts; 2],
     /// Title buffers in physical pages read in place (`crate::paged`).
     pub paged_homes: usize,
     /// What became of title textures' host textures so far.
@@ -189,6 +194,38 @@ fn starts_a_page(host: &HostBuffer) -> bool {
         .is_multiple_of(crate::xbox::layout::KIB_64)
 }
 
+/// What texture uploads share: the hash budget, upload memory and the
+/// thread that hashes title textures.
+#[derive(Debug)]
+struct Uploading {
+    /// Title texture bytes still to hash this frame.
+    hash_budget: AtomicU64,
+    /// Texture upload memory, made at the first upload (`None`: D3D12
+    /// refused it, and textures are not uploaded).
+    pools: OnceLock<Option<UploadPools>>,
+    /// The thread that hashes title textures.
+    hasher: Hasher,
+}
+
+impl Uploading {
+    /// The budget full, no upload memory yet, and the thread started.
+    ///
+    /// # Errors
+    /// [`crate::GpuError::Thread`] when the thread cannot start.
+    fn new() -> Result<Self> {
+        Ok(Self {
+            hash_budget: AtomicU64::new(HASH_BUDGET),
+            pools: OnceLock::new(),
+            hasher: Hasher::new()?,
+        })
+    }
+
+    /// The upload memory, if the first upload made it.
+    fn made(&self) -> Option<&UploadPools> {
+        self.pools.get().and_then(Option::as_ref)
+    }
+}
+
 /// The device-wide host state.
 #[derive(Debug)]
 pub(crate) struct Gpu {
@@ -217,9 +254,9 @@ pub(crate) struct Gpu {
     recorded: Recorded,
     /// What the pools hold, every ten seconds.
     counters: CounterLine,
-    /// Title texture bytes still to hash this frame.
-    hash_budget: AtomicU64,
-    /// Staging buffers recordings use, with their stamps.
+    /// What texture uploads share.
+    uploading: Uploading,
+    /// Objects recordings read, with their stamps.
     kept: Mutex<VecDeque<(Stamp, ID3D12Resource)>>,
     shaders: Mutex<Shaders>,
     builder: Builder,
@@ -337,7 +374,7 @@ impl Gpu {
             presents: AtomicU64::new(0),
             recorded: Recorded::default(),
             counters: CounterLine::new(host.device()),
-            hash_budget: AtomicU64::new(HASH_BUDGET),
+            uploading: Uploading::new()?,
             kept: Mutex::new(VecDeque::with_capacity(MAX_KEPT)),
             shaders: Mutex::new(Shaders::default()),
             pool_full: RateLimited::new(
@@ -441,7 +478,7 @@ impl Gpu {
 
     /// The title texture bytes still to hash this frame.
     pub(crate) fn hash_budget(&self) -> &AtomicU64 {
-        &self.hash_budget
+        &self.uploading.hash_budget
     }
 
     /// A frame was presented: the hash budget starts again. Once a
@@ -449,7 +486,9 @@ impl Gpu {
     /// logged, with their count per frame.
     pub(crate) fn presented(&self) {
         self.presents.fetch_add(1, Ordering::AcqRel);
-        self.hash_budget.store(HASH_BUDGET, Ordering::Release);
+        self.uploading
+            .hash_budget
+            .store(HASH_BUDGET, Ordering::Release);
         self.recorded.presented();
         self.copies.counts.presented();
     }
@@ -491,7 +530,40 @@ impl Gpu {
         drop(early);
     }
 
-    /// Lets go of the staging buffers `holders` frees, after the lock:
+    /// The thread that hashes title textures.
+    pub(crate) fn hasher(&self) -> &Hasher {
+        &self.uploading.hasher
+    }
+
+    /// Texture upload memory, made now if it is not yet; `None` (logged
+    /// once) when D3D12 refused it.
+    fn uploads(&self) -> Option<&UploadPools> {
+        self.uploading
+            .pools
+            .get_or_init(|| {
+                UploadPools::new(&self.device)
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "no texture upload memory; textures are not uploaded");
+                    })
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    /// Records the upload of `texture` into `list`, the list of the
+    /// recording `stamp` names, detiled on the CPU; whether it did
+    /// (`crate::texture::HostTexture::upload`).
+    pub(crate) fn upload_on_cpu(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        stamp: Stamp,
+        texture: &HostTexture,
+    ) -> bool {
+        self.uploads()
+            .is_some_and(|pools| texture.upload(&self.device, list, pools, stamp))
+    }
+
+    /// Lets go of the objects `holders` frees, after the lock:
     /// [`BURY_BATCH`] at most, of as many looked at; those still read go
     /// to the back.
     fn release_kept(&self, holders: &Holders) {
@@ -518,7 +590,7 @@ impl Gpu {
         drop(done);
     }
 
-    /// Staging buffers kept for the GPU.
+    /// Objects kept for the GPU.
     fn kept_count(&self) -> usize {
         self.kept
             .lock()
@@ -611,6 +683,10 @@ impl Gpu {
         let Some((home, users)) = removed else {
             return;
         };
+        if let Home::Texture(texture) = &home {
+            texture.mark_released();
+            self.uploading.hasher.close_gate();
+        }
         match &home {
             Home::Buffer(BufferHome::Section { buffer, .. }) => self.release_section(buffer, epoch),
             Home::Buffer(BufferHome::Copied(host)) => self.unmap_copy(host, epoch),
@@ -628,8 +704,8 @@ impl Gpu {
     ///
     /// Only a section a title buffer has opened already is used, counted
     /// once more for the upload and released at once after; its placed
-    /// buffer, which keeps the heap and the memory, and the buffer of rows
-    /// are kept until the list has run. A section is not opened for a
+    /// buffer, which keeps the heap and the memory, is kept until the list
+    /// has run, as the rows' lease is held. A section is not opened for a
     /// texture alone yet (`docs/textures.md`); title memory freed under an
     /// open heap waits for it ([`Gpu::free_title_memory`]), so one could
     /// be.
@@ -651,7 +727,7 @@ impl Gpu {
                 .inspect_err(|error| tracing::warn!(%error, "textures are detiled on the CPU"))
                 .ok()
         });
-        let Some(detiler) = detiler.as_ref() else {
+        let (Some(detiler), Some(pools)) = (detiler.as_ref(), self.uploads()) else {
             return Ok(false);
         };
         let (at, bytes) = texture.title();
@@ -663,15 +739,18 @@ impl Gpu {
         // them before such a root signature); setting the same heaps
         // again changes nothing a draw bound.
         crate::xbox::bind::set_host_heaps(self, list);
-        let restore = Some(self.roots.get(StageSet::Compute));
-        let uploaded = texture.upload_on_gpu(&self.device, list, detiler, &section, restore);
+        let pass = GpuPass {
+            detiler,
+            restore: Some(self.roots.get(StageSet::Compute)),
+            pools,
+            stamp,
+        };
+        let uploaded = texture.upload_on_gpu(&self.device, list, &pass, &section);
         let placed = section.resource().clone();
         self.release_section(&section, stamp.epoch);
         drop(section);
-        let rows = uploaded?;
-        let done = rows.is_some();
-        if let Some(rows) = rows {
-            self.keep(stamp, rows);
+        let done = uploaded?;
+        if done {
             self.keep(stamp, placed);
             if self.detiles.fetch_add(1, Ordering::Relaxed) == 0 {
                 tracing::info!("a title texture was detiled on the GPU");
@@ -771,6 +850,9 @@ impl Gpu {
         }
         self.pages.retire(self, &holders);
         self.release_kept(&holders);
+        if let Some(pools) = self.uploading.made() {
+            pools.release(&holders);
+        }
         // Here rather than at a present: a title that submits without
         // presenting (a loading screen that hangs) still gets the line.
         if self.counters.due() {
@@ -941,6 +1023,12 @@ impl Gpu {
             dying_tables,
             page_views: self.pages.counts(),
             staging: self.kept_count(),
+            uploads: self
+                .uploading
+                .made()
+                .map_or_else(Default::default, |pools| {
+                    [UploadKind::Staging, UploadKind::Rows].map(|k| pools.counts(k))
+                }),
             paged_homes: self.copies.paged.count(),
             textures: self.texture_counts.tally(),
             ring_blocks: self.ring.counts(self.pool()),

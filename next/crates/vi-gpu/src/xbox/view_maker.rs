@@ -12,7 +12,11 @@
 //! typed view ([`Access::TypedRead`], [`Access::TypedWrite`]) is of the
 //! descriptor's format, an element of that format's size per record. A
 //! view whose offset in its home is not a whole number of elements, or
-//! that runs past its buffer, gets a null view. Image views find their
+//! that runs past its buffer, gets a null view, and so does a raw view
+//! whose offset is not a multiple of 16 bytes ([`RAW_VIEW_ALIGN`]):
+//! D3D12 removes the device for such a view, and the program reads its
+//! view from the descriptor's base, which the host view cannot start
+//! below. Image views find their
 //! texture's host texture (`crate::texture`). Memory no resource holds
 //! and null views get a null view. The slot names the resource it reads,
 //! so the cache retires it when the resource dies.
@@ -27,6 +31,7 @@
 //! The maker runs with no lock of the caches held (`crate::xbox::bind`);
 //! it takes the resource table's lock only to look the address up.
 
+use vi_core::RateLimited;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
@@ -49,6 +54,17 @@ use crate::descriptor::{
 use crate::error::{GpuError, Result};
 use crate::xbox::gpu::Gpu;
 use crate::xbox::image_views;
+
+/// The byte alignment D3D12 asks of a raw buffer view's first element:
+/// a view description that breaks it is invalid, and the runtime removes
+/// the device for it (`DXGI_ERROR_INVALID_CALL`), since view creation
+/// returns nothing.
+pub(crate) const RAW_VIEW_ALIGN: u64 = 16;
+
+/// A raw buffer view whose first byte is not on a [`RAW_VIEW_ALIGN`]
+/// boundary of its home got a null view.
+static RAW_UNALIGNED: RateLimited =
+    RateLimited::new("a raw buffer view not on a 16-byte boundary of its home got a null view");
 
 /// Resolves console views against the device's resources.
 pub(crate) struct TitleViews<'a> {
@@ -97,10 +113,11 @@ impl<'a> TitleViews<'a> {
         offset: u64,
         dest: D3D12_CPU_DESCRIPTOR_HANDLE,
     ) -> bool {
-        let element = if self.access.writes() || view.stride == 0 {
-            4
+        let raw = self.access.writes() || view.stride == 0;
+        let (element, align) = if raw {
+            (4, RAW_VIEW_ALIGN)
         } else {
-            u64::from(view.stride)
+            (u64::from(view.stride), u64::from(view.stride))
         };
         let Some(end) = offset.checked_add(buffer_bytes(view)) else {
             return false;
@@ -108,7 +125,10 @@ impl<'a> TitleViews<'a> {
         if end > host.bytes() {
             return false;
         }
-        let Some((resource, first)) = whole_elements(host, offset, end - offset, element) else {
+        let Some((resource, first)) = whole_elements(host, offset, end - offset, align) else {
+            if raw && let Some(count) = RAW_UNALIGNED.tick() {
+                tracing::debug!(base = view.base, count, "{}", RAW_UNALIGNED.message());
+            }
             return false;
         };
         if self.access.writes() {
@@ -193,22 +213,24 @@ impl<'a> TitleViews<'a> {
 }
 
 /// The host resource holding bytes `offset..offset + len` of the buffer
-/// whose home is `host`, and their first byte in it, when that is a whole
-/// number of `element`s (a view counts in elements): where the home
-/// places the range, else, for a paged home's run, the home's whole
-/// resource (its copy, used from then on).
+/// whose home is `host`, and their first byte in it, when that is a
+/// multiple of `align` (a view counts in elements, and a raw view's first
+/// element must be on [`RAW_VIEW_ALIGN`]): where the home places the
+/// range, else, for a paged home's run, the home's whole resource (its
+/// copy, used from then on).
 fn whole_elements(
     host: &BufferHome,
     offset: u64,
     len: u64,
-    element: u64,
+    align: u64,
 ) -> Option<(&ID3D12Resource, u64)> {
+    debug_assert!(align > 0, "an alignment of at least a byte");
     let placed = host.place(offset, len);
-    if placed.offset.is_multiple_of(element) {
+    if placed.offset.is_multiple_of(align) {
         return Some((placed.resource, placed.offset));
     }
     let first = host.offset() + offset;
-    (placed.zero_copy && first.is_multiple_of(element)).then(|| (host.resource(), first))
+    (placed.zero_copy && first.is_multiple_of(align)).then(|| (host.resource(), first))
 }
 
 /// The DXGI format, element count and element bytes of a typed view of
@@ -388,3 +410,7 @@ impl ViewMaker for TitleViews<'_> {
         Ok(made)
     }
 }
+
+#[cfg(test)]
+#[path = "view_maker_tests.rs"]
+mod tests;

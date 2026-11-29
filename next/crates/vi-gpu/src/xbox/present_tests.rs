@@ -401,7 +401,7 @@ fn a_frame_is_cleared_drawn_and_presented_as_the_title_does_it() {
 }
 
 /// Uploads `texture` by using it as a copy source in a list of its own on
-/// `queue`, as a draw's use would.
+/// `queue`, as a draw's use would, and waits for the hashing thread.
 fn use_once(queue: This, texture: &std::sync::Arc<HostTexture>) {
     // SAFETY: a live queue of the test's.
     let body = unsafe { crate::xbox::queue::body(queue) };
@@ -422,6 +422,7 @@ fn use_once(queue: This, texture: &std::sync::Arc<HostTexture>) {
     let ticket = body.host().submit([recording]).unwrap();
     body.host().wait(ticket, Duration::from_secs(10)).unwrap();
     gpu.retire();
+    gpu.hasher().wait_idle();
 }
 
 #[test]
@@ -449,9 +450,11 @@ fn a_tiled_title_texture_is_detiled_and_again_when_its_memory_changes() {
     layout.tile_surface(tiled, &pattern).unwrap();
     use_once(queue, &host);
     assert_eq!(read_back(queue, &host), pattern, "detiled on first use");
-    // A store the title makes itself is found by the hash, next frame.
+    // A store the title makes itself is found by the hash, next frame:
+    // that use compares, and the use after uploads.
     tiled.fill(0);
     gpu.presented();
+    use_once(queue, &host);
     use_once(queue, &host);
     assert!(
         read_back(queue, &host).iter().all(|&b| b == 0),
@@ -544,6 +547,7 @@ fn a_texture_beside_a_buffer_is_detiled_on_the_gpu() {
         tiled.fill(0);
         gpu.presented();
         use_once(queue, &host);
+        use_once(queue, &host);
         assert_eq!(gpu.detiled_on_gpu(), before + 2, "again on the GPU");
         let zeros = read_back(queue, &host).iter().all(|&b| b == 0);
         assert!(zeros, "uploaded again");
@@ -611,3 +615,6 @@ fn a_texture_the_host_holds_wider_is_detiled_into_its_wider_texels() {
 
 #[path = "twin_tests.rs"]
 mod twin;
+
+#[path = "depth_planes_tests.rs"]
+mod depth_planes;
