@@ -327,7 +327,7 @@ fn atom_expr(cx: &mut Cx<'_>, i: usize) -> Result<String, Refusal> {
 
 /// Whether the `s_wqm` whose result is `v` is a pixel program's of the
 /// live mask on entry: its helpers are the host's helper lanes.
-fn live_helpers(cx: &Cx<'_>, v: ValueId) -> bool {
+pub(super) fn live_helpers(cx: &Cx<'_>, v: ValueId) -> bool {
     let ir = cx.p.ir;
     let source = match ir.value(v).map(|i| i.def) {
         Some(Def::Op(at)) => ir.op(at).and_then(|op| ir.read(op, Reg::EXEC_LO)),
