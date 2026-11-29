@@ -139,6 +139,7 @@ pub(super) fn emit_body(cx: &mut Cx<'_>) -> Result<(), Refusal> {
     for b in joins {
         cx.out.line(&format!("uint o{} = 0u;", b.0))?;
     }
+    super::exits::check_helpers(cx)?;
     super::exits::declare_joins(cx)?;
     super::exits::declare(cx)?;
     let bound = n.saturating_mul(TASKS_PER_BLOCK).saturating_add(16);

@@ -246,6 +246,35 @@ fn left(cx: &Cx<'_>, b: BlockId) -> Option<BlockId> {
         .find_map(|c: &JoinCopy| c.leaves)
 }
 
+/// Whether the program is a pixel program that may turn on helper lanes
+/// (it has an `s_wqm`, of the live mask or any other). The console's wave
+/// holds them, so the lane that ran a block last may be one; shader model
+/// 6.6's wave ops do not see the host's.
+fn runs_helper_lanes(cx: &Cx<'_>) -> bool {
+    let wqm = |inst: u32| {
+        usize::try_from(inst)
+            .ok()
+            .and_then(|i| cx.p.program.instructions().get(i))
+            .is_some_and(|i| i.name().starts_with("s_wqm"))
+    };
+    let ops = cx.p.ir.blocks().iter().flat_map(|b| &b.ops);
+    cx.stage == super::interface::Stage::Pixel && ops.into_iter().any(|op| wqm(op.inst))
+}
+
+/// Fails where a program that runs helper lanes takes a scalar from the
+/// wave by its lanes' records or by a loop's edges into a join.
+pub(super) fn check_helpers(cx: &Cx<'_>) -> Result<(), Refusal> {
+    let st = cx.p.structured;
+    let taken = st.loop_exits().iter().any(|e| e.at.is_some())
+        || st.join_copies().iter().any(|c| c.leaves.is_some());
+    if taken && runs_helper_lanes(cx) {
+        return Err(Refusal::Flow(
+            "a loop's scalar taken from a lane that may be a helper",
+        ));
+    }
+    Ok(())
+}
+
 /// The declarations of the extra keys of the joins whose edges leave a
 /// loop.
 pub(super) fn declare_joins(cx: &mut Cx<'_>) -> Result<(), Refusal> {
