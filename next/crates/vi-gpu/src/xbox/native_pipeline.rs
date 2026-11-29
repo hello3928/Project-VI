@@ -29,7 +29,9 @@
 //! (`crate::xbox::pipeline_mesh`). A program the intake does not take
 //! (`raw::UNREAD`) is a record of why, so its pipeline is made and its
 //! draws are skipped and counted, as for a container the translator
-//! refuses (`crate::xbox::native_census`).
+//! refuses (`crate::xbox::native_census`). The first pipeline with a
+//! vertex program makes the memory draws write vertex buffer tables in
+//! (`crate::xbox::vertex_tables`), here, where no lock is held.
 //!
 //! **Unknown.** Whether the graphics description has stage pairs past the
 //! third: none of the title's had a fourth, and it is not read.
@@ -294,6 +296,10 @@ pub(crate) extern "system" fn create_graphics(
             })
             .collect();
         records.sort_by_key(|(stage, _)| *stage == Stage::Pixel);
+        if has(&records, Stage::Vertex) {
+            // SAFETY: the title calls the device's methods on the device.
+            unsafe { crate::xbox::device::gpu_of(device) }.make_vertex_tables();
+        }
         if records.is_empty() || (registers.kind() == StateKind::Mesh) != has(&records, Stage::Mesh)
         {
             native_census::note_refused();

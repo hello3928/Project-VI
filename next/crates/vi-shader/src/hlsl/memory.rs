@@ -197,7 +197,7 @@ pub(super) fn descriptor(cx: &mut Cx<'_>, at: OpRef, role: Role) -> Result<Desc,
         Source::Loaded { patched: true, .. } => Err(patched(role)),
         Source::Loaded { load, first, .. } => {
             let Some(&table) = cx.desc_loads.get(&load) else {
-                return Err(Refusal::Descriptor("a descriptor loaded from memory"));
+                return vertex_table_entry(cx, (at, role), load);
             };
             // The load keeps its address in `d<dword 0>` ([`descriptor_load`]);
             // a descriptor from dword `first` lies `4 * first` bytes on.
@@ -244,6 +244,85 @@ pub(super) fn descriptor(cx: &mut Cx<'_>, at: OpRef, role: Role) -> Result<Desc,
             }
         }
     }
+}
+
+/// The descriptor of `role` at `at` that scalar load `load` read from
+/// memory, not from a table: a vertex buffer table entry
+/// ([`from_vertex_table`]) is the dwords the load read, through the page
+/// table like any other load from title memory ([`smem`]); any other is
+/// refused. The host's table carries no format, so a fetch that takes
+/// its format from the descriptor is refused too.
+fn vertex_table_entry(
+    cx: &mut Cx<'_>,
+    (at, role): (OpRef, Role),
+    load: OpRef,
+) -> Result<Desc, Refusal> {
+    if !(from_vertex_table(cx, load) && role == Role::Buffer) {
+        return Err(Refusal::Descriptor("a descriptor loaded from memory"));
+    }
+    let name = cx.inst(cx.op_at(at)?)?.name();
+    if name.starts_with("buffer_") && name.contains("_format_") {
+        return Err(Refusal::Descriptor(
+            "a vertex fetch that takes its format from the vertex buffer table",
+        ));
+    }
+    Ok(Desc::Words(register_words(cx, at, role)?))
+}
+
+/// Copies an address is followed through to the vertex buffer table.
+const MAX_TABLE_COPIES: usize = 8;
+
+/// Whether scalar load `load` reads a vertex program's vertex buffer
+/// table: its address's low dword is user-data dword 0 on entry, which
+/// no root parameter covers (`UserSource::VertexTable`), or a copy of it
+/// (`s_mov_b32`, `s_mov_b64`).
+fn from_vertex_table(cx: &Cx<'_>, load: OpRef) -> bool {
+    if cx.stage != super::interface::Stage::Vertex
+        || cx.p.native.user_data.iter().any(|r| r.user_data == 0)
+    {
+        return false;
+    }
+    let ir = cx.p.ir;
+    let table = u8::try_from(cx.p.native.stage.user_sgpr(0))
+        .ok()
+        .and_then(Reg::sgpr);
+    let base = |op: &Op| match cx.inst(op).ok()?.fields {
+        Fields::Smem(s) => ir.read(op, op_reg(s.base?, 0)?),
+        _ => None,
+    };
+    let Some(mut value) = cx.op_at(load).ok().and_then(base) else {
+        return false;
+    };
+    for _ in 0..MAX_TABLE_COPIES {
+        let Some(info) = ir.value(value) else {
+            return false;
+        };
+        let at = match info.def {
+            crate::ir::Def::Entry => return Some(info.reg) == table,
+            crate::ir::Def::Op(at) => at,
+            crate::ir::Def::Phi { .. } => return false,
+        };
+        let Some(next) = copied_from(cx, at, info.reg) else {
+            return false;
+        };
+        value = next;
+    }
+    false
+}
+
+/// What the scalar copy at `at` copied into `reg`.
+fn copied_from(cx: &Cx<'_>, at: OpRef, reg: Reg) -> Option<ValueId> {
+    let op = cx.op_at(at).ok()?;
+    let inst = cx.inst(op).ok()?;
+    let Fields::Salu(s) = inst.fields else {
+        return None;
+    };
+    if !matches!(inst.name(), "s_mov_b32" | "s_mov_b64") {
+        return None;
+    }
+    let (dst, src) = (s.dst?, s.src[0]?);
+    let dword = (0..dst.count()).find(|&k| op_reg(dst, k) == Some(reg))?;
+    cx.p.ir.read(op, op_reg(src, dword)?)
 }
 
 /// The refusal of a table descriptor of `role` the code patches: the host

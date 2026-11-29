@@ -55,6 +55,7 @@ use crate::xbox::pipeline_build::Builder;
 use crate::xbox::resources::{Home, MAX_RESOURCES, ResourceKey, Resources};
 use crate::xbox::targets::TargetHeaps;
 use crate::xbox::textures::{TextureCounts, TextureTally};
+use crate::xbox::vertex_tables::VertexTables;
 use paged_homes::PagedHomes;
 
 /// Host view slots: well above what a frame references, and a sixteenth
@@ -118,6 +119,9 @@ pub struct GpuDiagnostics {
     pub textures: TextureTally,
     /// User-data ring blocks held by recordings, and the ring's blocks.
     pub ring_blocks: (usize, usize),
+    /// Vertex buffer table blocks held by recordings, and the pool's
+    /// blocks (0 before the pool is made).
+    pub vertex_table_blocks: (usize, usize),
 }
 
 /// What the frame line counts: draws, dispatches and mesh dispatches
@@ -273,10 +277,9 @@ pub(crate) struct Gpu {
     texture_counts: TextureCounts,
     /// `PVI_CAPTURE`'s worker (`crate::xbox::capture`).
     capture: Option<capture::Worker>,
-    /// The GPU detiling pass, compiled at its first use (`None`: it
-    /// could not be, and textures are detiled on the CPU).
-    detiler: OnceLock<Option<Detiler>>,
-    /// Textures uploaded by it so far.
+    /// What is made at its first use.
+    on_use: OnUse,
+    /// Textures uploaded by the detiling pass so far.
     detiles: AtomicU64,
     /// Copies in: the lock they hold, what they cost, and the paged homes
     /// they look at.
@@ -297,6 +300,18 @@ struct Copies {
     /// whose copies are copied in only once something reads them, and
     /// whose runs are looked at again before a submission.
     paged: PagedHomes,
+}
+
+/// What the device makes at its first use.
+#[derive(Debug, Default)]
+struct OnUse {
+    /// The GPU detiling pass, compiled at its first use (`None`: it
+    /// could not be, and textures are detiled on the CPU).
+    detiler: OnceLock<Option<Detiler>>,
+    /// Where vertex buffer tables are written, made with the first raw
+    /// vertex program (`None`: it could not be, and vertex table draws
+    /// are skipped).
+    vertex_tables: OnceLock<Option<VertexTables>>,
 }
 
 /// What the binding of draws counts, each logged at most once a second.
@@ -392,7 +407,7 @@ impl Gpu {
             ),
             texture_counts: TextureCounts::default(),
             capture: capture::Worker::from_env(),
-            detiler: OnceLock::new(),
+            on_use: OnUse::default(),
             detiles: AtomicU64::new(0),
             copies: Copies::default(),
         })
@@ -439,6 +454,20 @@ impl Gpu {
     /// The page table.
     pub(crate) fn page_table(&self) -> &PageTable {
         self.pages.table()
+    }
+
+    /// Makes the pool of vertex buffer tables if it is not made: called
+    /// where no lock is held, as opening its memory as a heap calls
+    /// D3D12.
+    pub(crate) fn make_vertex_tables(&self) {
+        self.on_use
+            .vertex_tables
+            .get_or_init(|| VertexTables::new(self));
+    }
+
+    /// The pool of vertex buffer tables, if it is made.
+    pub(crate) fn vertex_tables(&self) -> Option<&VertexTables> {
+        self.on_use.vertex_tables.get().and_then(Option::as_ref)
     }
 
     /// The registered page pools, locked; nothing else is done under it.
@@ -722,7 +751,7 @@ impl Gpu {
             return Ok(false);
         }
         let _timed = crate::timing::UPLOAD_GPU.start();
-        let detiler = self.detiler.get_or_init(|| {
+        let detiler = self.on_use.detiler.get_or_init(|| {
             Detiler::new(&self.device)
                 .inspect_err(|error| tracing::warn!(%error, "textures are detiled on the CPU"))
                 .ok()
@@ -1032,6 +1061,9 @@ impl Gpu {
             paged_homes: self.copies.paged.count(),
             textures: self.texture_counts.tally(),
             ring_blocks: self.ring.counts(self.pool()),
+            vertex_table_blocks: self
+                .vertex_tables()
+                .map_or((0, 0), |t| t.counts(self.pool())),
             lists: self.pool().counts(),
             resources,
             kept_for_gpu: kept,

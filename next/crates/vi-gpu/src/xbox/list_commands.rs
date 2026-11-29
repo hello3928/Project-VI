@@ -45,6 +45,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use crate::binding::StageSet;
 use crate::binding::ring::Cursor;
 use crate::binding::user_data::RootArgs;
+use crate::binding::vertex_table::{VertexView, VertexViews};
 use crate::breadcrumbs::{CommandKind, ShaderHashes};
 use crate::buffer::BufferHome;
 use crate::submit::Recording;
@@ -102,6 +103,12 @@ pub(crate) struct DrawState {
     /// The sampler tables read at computed indices this recording has
     /// made whole.
     pub(crate) sampler_tables: SamplerTables,
+    /// The vertex buffers the list set, for vertex buffer tables.
+    pub(crate) vertex_views: VertexViews,
+    /// Where the recording writes its next vertex buffer table.
+    pub(crate) table_cursor: Cursor,
+    /// The table of the buffers set now, if this recording wrote one.
+    pub(crate) vertex_table: Option<u64>,
 }
 
 impl DrawState {
@@ -129,6 +136,9 @@ impl DrawState {
         self.signals = Signals::default();
         self.mappings = [0; MAX_LIST_MAPPINGS];
         self.sampler_tables.clear();
+        self.vertex_views.clear();
+        self.table_cursor = Cursor::default();
+        self.vertex_table = None;
     }
 
     /// Whether the mapping whose placed buffer is at `placed` must be kept
@@ -167,6 +177,15 @@ impl DrawState {
         self.host_heaps_set = false;
         self.bound_set = None;
         self.mappings = [0; MAX_LIST_MAPPINGS];
+        self.table_cursor = Cursor::default();
+        self.vertex_table = None;
+    }
+
+    /// Sets vertex buffer slots `start` on to `views`; the next draw that
+    /// reads them writes a new table.
+    pub(crate) fn set_vertex_views(&mut self, start: u32, views: &[VertexView]) {
+        self.vertex_views.set(start, views);
+        self.vertex_table = None;
     }
 
     /// Notes that the list uses buffer `key`, whose home is `home`: a
@@ -386,11 +405,13 @@ extern "system" fn draw(
     first: u32,
     first_instance: u32,
 ) {
-    // The host's vertex id of a non-indexed draw already counts from the
-    // first vertex, as the console's does: nothing to add.
+    // The host's vertex id of a non-indexed draw counts from 0, not from
+    // the first vertex (D3D12's `SV_VertexID`, as the GPU gives it). A
+    // program that adds the base vertex itself gets the first vertex.
     let values = DrawValues {
         vertex_base: 0,
         instance_base: first_instance,
+        base_vertex: first,
     };
     run(this, CommandKind::Draw, values, |list| {
         // SAFETY: a draw on an open host list with a pipeline bound.
@@ -410,6 +431,7 @@ extern "system" fn draw_indexed(
     let values = DrawValues {
         vertex_base: base.cast_unsigned(),
         instance_base: first_instance,
+        base_vertex: base.cast_unsigned(),
     };
     run(this, CommandKind::DrawIndexed, values, |list| {
         // SAFETY: a draw on an open host list with a pipeline bound.

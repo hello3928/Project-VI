@@ -216,8 +216,14 @@ fn record_copy_code() -> Vec<u32> {
         .w(asm::sop1(op::S_MOV_B32, 10, asm::LITERAL))
         .w(4)
         .w(asm::sop1(op::S_MOV_B32, 11, int(0)))
-        .i(&[0x38 << 26 | 0x0e << 18 | 1 << 13, 0x80 << 24 | 2 << 16 | 4 << 8])
-        .i(&[0x38 << 26 | 0x1e << 18 | 1 << 13, 0x80 << 24 | 2 << 16 | 4 << 8])
+        .i(&[
+            0x38 << 26 | 0x0e << 18 | 1 << 13,
+            0x80 << 24 | 2 << 16 | 4 << 8,
+        ])
+        .i(&[
+            0x38 << 26 | 0x1e << 18 | 1 << 13,
+            0x80 << 24 | 2 << 16 | 4 << 8,
+        ])
         .end();
     a.words()
 }
@@ -637,5 +643,108 @@ fn a_pixel_program_reads_its_integer_position_from_sv_position() {
     assert_eq!(
         translate(&raw.program, sigs, &Options::default()).map(|_| ()),
         Err(crate::hlsl::Refusal::Entry(crate::ir::Reg::vgpr(2)))
+    );
+}
+
+/// Vertex code that fetches its position as the title's raw vertex
+/// programs do: the descriptor of table entry `slot` loaded from the
+/// vertex buffer table (user data 0 and 1, copied first), read at the
+/// vertex index plus the base vertex (user data 2) with `fetch`; then
+/// `exp pos0` of it and `exp param1` of a constant.
+fn fetching_vertex_code(slot: u32, fetch: [u32; 2]) -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B64, 12, 0))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 12, 12, 16 * slot))
+        // v_add_nc_u32 v0, s2, v0.
+        .w(asm::vop2(0x25, 0, 2, 0))
+        .i(&fetch);
+    for r in 8..12 {
+        a.w(asm::vop1(op::V_MOV_B32, r, int(1)));
+    }
+    a.i(&[
+        0x3E << 26 | 1 << 11 | 12 << 4 | 0xF,
+        4 | 5 << 8 | 6 << 16 | 7 << 24,
+    ])
+    .i(&[0x3E << 26 | 33 << 4 | 0xF, 8 | 9 << 8 | 10 << 16 | 11 << 24])
+    .end();
+    a.words()
+}
+
+/// `buffer_load_dwordx4 v[4:7], v0, s[12:15], 0 idxen`.
+const FETCH_DWORDX4: [u32; 2] = [
+    0x38 << 26 | 0x0e << 18 | 1 << 13,
+    0x80 << 24 | 3 << 16 | 4 << 8,
+];
+
+/// `buffer_load_format_xyzw v[4:7], v0, s[12:15], 0 idxen`: the format
+/// from the descriptor.
+const FETCH_FORMAT: [u32; 2] = [
+    0x38 << 26 | 0x03 << 18 | 1 << 13,
+    0x80 << 24 | 3 << 16 | 4 << 8,
+];
+
+/// The raw vertex program of `code`, with no root parameters.
+fn raw_vertex(code: &[u32]) -> RawProgram {
+    let root = root_signature(&[], 0);
+    let blob = resource_blob(GRAPHICS_BLOB, &[]);
+    let state = vertex_state();
+    let registers = Registers::parse(&state).unwrap();
+    let code = bytes(code);
+    let parts = Parts {
+        code: &code,
+        resources: &blob,
+        root: &root,
+    };
+    RawProgram {
+        program: vertex(&registers, parts).unwrap(),
+        targets: [0; 8],
+    }
+}
+
+#[test]
+fn a_vertex_program_reads_its_vertex_buffer_table_and_base_vertex_from_the_console() {
+    let t = translated(raw_vertex(&fetching_vertex_code(1, FETCH_DWORDX4)));
+    let sources: Vec<_> = t
+        .interface
+        .user_data
+        .iter()
+        .map(|u| (u.dword, u.source))
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            (0, UserSource::VertexTable { high: false }),
+            (1, UserSource::VertexTable { high: true }),
+            (2, UserSource::BaseVertex),
+        ]
+    );
+
+    assert!(
+        t.interface.page_table,
+        "the table and the buffer through it"
+    );
+    assert!(
+        t.source.contains("= vi_vid;") && !t.source.contains("vi_vid +"),
+        "the program adds the base vertex itself: {}",
+        t.source
+    );
+    assert!(
+        t.source.contains("0x00000010u"),
+        "entry 1, 16 bytes on: {}",
+        t.source
+    );
+    dxc_compile(&t);
+    let format = raw_vertex(&fetching_vertex_code(0, FETCH_FORMAT));
+    let outputs = format.outputs();
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    assert_eq!(
+        translate(&format.program, sigs, &Options::default()).map(|_| ()),
+        Err(crate::hlsl::Refusal::Descriptor(
+            "a vertex fetch that takes its format from the vertex buffer table"
+        )),
+        "the host's table has no format"
     );
 }

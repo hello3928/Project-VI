@@ -102,6 +102,7 @@ pub(crate) mod test_programs;
 pub(crate) mod testing;
 pub(crate) mod textures;
 pub(crate) mod topology;
+pub(crate) mod vertex_tables;
 pub(crate) mod view_maker;
 pub(crate) mod views;
 

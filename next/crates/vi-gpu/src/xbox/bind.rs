@@ -28,6 +28,12 @@
 //!    and instance, and in dwords 4-7 its own (the host slot of a sampler
 //!    its code fixes, the title address of a heap).
 //!
+//! A vertex program that fetches its own vertices reads in user-data
+//! dwords 0 to 2 the address of the draw's vertex buffer table and its
+//! base vertex, as the console passes them: the table is written from the
+//! buffers the list set (`crate::xbox::vertex_tables`), once a recording
+//! until they change; a draw with no memory for it is skipped.
+//!
 //! Then the slot tables of the list's two heaps (the view heap's two: its
 //! shader resource views, and its unordered access views in the
 //! written-view slot table), the page table and the view-stride table,
@@ -50,7 +56,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use crate::binding::interface::{
     HostConstant, Interface, MAX_USER_DATA, UserSource, ViewKind, host_stage,
 };
-use crate::binding::user_data::{Heaps, RootArgs, assemble};
+use crate::binding::user_data::{DrawInputs, Heaps, RootArgs, assemble};
+use crate::binding::vertex_table::MAX_TABLE_BYTES;
 use crate::binding::{HOST_CONSTANT_DWORDS, StageSet};
 use crate::descriptor::{
     Access, CacheKind, HostSlot, SamplerRef, TitleHeapId, ViewMaker, ViewRef, ViewWords,
@@ -80,6 +87,10 @@ pub(crate) enum Unbound {
     /// The pipeline's stage set has no user data for a program's stage.
     #[error("a program of a stage its pipeline's root signature has no user data for")]
     NoStage,
+    /// A vertex program reads the vertex buffer table, and there is no
+    /// memory to write it in.
+    #[error("a vertex program reads the vertex buffer table, and no table memory is made")]
+    NoVertexTables,
     /// A host call or a pool failed.
     #[error("{0}")]
     Host(#[from] GpuError),
@@ -90,6 +101,10 @@ pub(crate) enum Unbound {
 pub(crate) struct DrawValues {
     /// The first vertex, or base vertex of an indexed draw.
     pub(crate) vertex_base: u32,
+    /// What the console passes a vertex program as its base vertex (user
+    /// data 2), which the program adds to its vertex index: an indexed
+    /// draw's base vertex, a non-indexed draw's first vertex.
+    pub(crate) base_vertex: u32,
     /// The first instance.
     pub(crate) instance_base: u32,
 }
@@ -130,6 +145,10 @@ pub(crate) fn bind(
         set_root_signature(gpu, list, set);
         draw.bound_set = Some(set);
     }
+    let inputs = DrawInputs {
+        vertex_table: vertex_table(gpu, recording, draw, build)?,
+        base_vertex: values.base_vertex,
+    };
     let mut copied = CopiedViews::default();
     for interface in build.interfaces() {
         let args = if set == StageSet::Compute {
@@ -144,7 +163,7 @@ pub(crate) fn bind(
             copied: &mut copied,
             sampler_tables: &mut draw.sampler_tables,
         };
-        let data = program_data(gpu, uses, interface, args, &heaps)?;
+        let data = program_data(gpu, uses, interface, (args, &heaps, inputs))?;
         for key in copied.take() {
             draw.touch(key);
         }
@@ -154,6 +173,35 @@ pub(crate) fn bind(
     bind_tables(gpu, recording, set, build, &heaps)?;
     bind_fixed_tables(gpu, list, set, build)?;
     Ok(())
+}
+
+/// The title GPU address of the vertex buffer table of the buffers
+/// `draw` has set, written once per recording until they change, where a
+/// program of `build` reads it; `None` where none does.
+fn vertex_table(
+    gpu: &Gpu,
+    recording: &Recording,
+    draw: &mut DrawState,
+    build: &Build,
+) -> core::result::Result<Option<u64>, Unbound> {
+    let reads = |i: &Interface| {
+        i.user_data
+            .iter()
+            .any(|u| matches!(u.source, UserSource::VertexTable { .. }))
+    };
+    if !build.interfaces().any(reads) {
+        return Ok(None);
+    }
+    if let Some(address) = draw.vertex_table {
+        return Ok(Some(address));
+    }
+    let tables = gpu.vertex_tables().ok_or(Unbound::NoVertexTables)?;
+    let mut words = [0u32; MAX_TABLE_BYTES / 4];
+    let table = draw.vertex_views.table(&mut words);
+    let at = (recording.epoch(), gpu.pool());
+    let address = tables.push(&mut draw.table_cursor, at, table)?;
+    draw.vertex_table = Some(address);
+    Ok(Some(address))
 }
 
 /// The title heaps the list has set.
@@ -309,10 +357,9 @@ fn program_data(
     gpu: &Gpu,
     mut uses: Uses<'_>,
     interface: &Interface,
-    args: &RootArgs,
-    heaps: &ListHeaps,
+    (args, heaps, inputs): (&RootArgs, &ListHeaps, DrawInputs),
 ) -> core::result::Result<[u32; MAX_USER_DATA], Unbound> {
-    let (data, missed) = assemble(interface, args, heaps.spans());
+    let (data, missed) = assemble(interface, args, heaps.spans(), inputs);
     if missed.unset + missed.outside > 0 {
         gpu.note_unresolved(missed.unset + missed.outside);
     }

@@ -204,11 +204,31 @@ fn user_source(cx: &Cx<'_>, dword: u8) -> Option<UserSource> {
     })
 }
 
+/// What the console itself passes in a vertex program's user-data dword
+/// `dword`, which no root parameter covers: the vertex buffer table's
+/// address in dwords 0 and 1, the base vertex in dword 2. Every one of
+/// the title's raw vertex programs that reads them fetches its vertices
+/// through descriptors loaded from that table at 16 bytes an input slot,
+/// at the vertex index plus dword 2.
+fn console_source(cx: &Cx<'_>, dword: u8) -> Option<UserSource> {
+    if cx.stage != Stage::Vertex {
+        return None;
+    }
+    match dword {
+        0 | 1 => Some(UserSource::VertexTable { high: dword == 1 }),
+        VS_BASE_VERTEX => Some(UserSource::BaseVertex),
+        _ => None,
+    }
+}
+
+/// The user-data dword of a vertex program's base vertex.
+const VS_BASE_VERTEX: u8 = 2;
+
 fn user_dword(cx: &mut Cx<'_>, dword: u8) -> Option<String> {
     if dword >= MAX_USER_DWORDS {
         return None;
     }
-    let source = user_source(cx, dword)?;
+    let source = user_source(cx, dword).or_else(|| console_source(cx, dword))?;
     cx.iface.add_user(dword, source);
     let raw = format!("vi_ud({dword})");
     Some(match source {
@@ -216,13 +236,36 @@ fn user_dword(cx: &mut Cx<'_>, dword: u8) -> Option<String> {
             samplers: false, ..
         } => format!("({raw} << 5)"),
         UserSource::TableBase { samplers: true, .. } => format!("({raw} << 4)"),
-        UserSource::Constant { .. } | UserSource::Address { .. } => raw,
+        UserSource::Constant { .. }
+        | UserSource::Address { .. }
+        | UserSource::VertexTable { .. }
+        | UserSource::BaseVertex => raw,
     })
+}
+
+/// Whether the program reads its base vertex from user data on entry
+/// ([`console_source`]): then its v0 is the vertex index without it.
+fn reads_base_vertex(cx: &Cx<'_>) -> bool {
+    let sgpr = cx.p.native.stage.user_sgpr(VS_BASE_VERTEX);
+    cx.stage == Stage::Vertex
+        && user_source(cx, VS_BASE_VERTEX).is_none()
+        && cx.p.ir.inputs().iter().any(|u| {
+            u.reg.sgpr_number().map(u16::from) == Some(sgpr)
+                && !cx.is_mask(u.value)
+                && cx.is_read(u.value)
+        })
 }
 
 /// The expression an SGPR holds on entry.
 fn sgpr_entry(cx: &mut Cx<'_>, n: u16) -> Option<String> {
     let (first, count) = user_range(cx);
+    let console = n
+        .checked_sub(first)
+        .and_then(|d| u8::try_from(d).ok())
+        .filter(|&d| console_source(cx, d).is_some() && user_source(cx, d).is_none());
+    if let Some(dword) = console {
+        return user_dword(cx, dword);
+    }
     if n >= first && n - first < count {
         return user_dword(cx, u8::try_from(n - first).ok()?);
     }
@@ -320,8 +363,12 @@ const POS_FIXED_PT_VALUE: &str = "((uint(vi_pos.x) & 0xFFFFu) | (uint(vi_pos.y) 
 
 fn vs_vgpr(cx: &mut Cx<'_>, inputs: &[crate::container::VsInput], n: u8) -> Option<String> {
     if n == 0 {
-        // The console's vertex index includes the base vertex.
         cx.st.vertex_id = true;
+        // A program that adds the base vertex from its user data has the
+        // index without it; otherwise the console's includes it.
+        if reads_base_vertex(cx) {
+            return Some("vi_vid".into());
+        }
         let k = cx.iface.host_constant(HostConstant::VertexBase)?;
         return Some(format!("(vi_vid + vi_hc({k}))"));
     }
