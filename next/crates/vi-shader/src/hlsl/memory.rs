@@ -5,8 +5,10 @@
 //! constant or computed offset) is not loaded: each dword the load would
 //! write holds its own byte address instead, and an access through it
 //! reads `ResourceDescriptorHeap[ViewSlots[address / 32]]` (samplers:
-//! `/ 16`). Those dwords may be copied and patched by scalar ops but never
-//! read as data ([`check_descriptor_values`]). A buffer descriptor in
+//! `/ 16`). Those dwords may be copied but never read as data
+//! ([`check_descriptor_values`]); a descriptor whose bits the code patches
+//! is refused, since the host binds the table entry as it is. A buffer
+//! descriptor in
 //! registers (built around a root descriptor's address, or loaded as data)
 //! is decoded where it is used: base, stride and records, and the access
 //! goes through the page table to the section holding the address. Loads
@@ -192,6 +194,7 @@ pub(super) fn descriptor(cx: &mut Cx<'_>, at: OpRef, role: Role) -> Result<Desc,
             "an access without a traced descriptor",
         ))?;
     match u.source {
+        Source::Loaded { patched: true, .. } => Err(patched(role)),
         Source::Loaded { load, first, .. } => {
             let Some(&table) = cx.desc_loads.get(&load) else {
                 return Err(Refusal::Descriptor("a descriptor loaded from memory"));
@@ -241,6 +244,16 @@ pub(super) fn descriptor(cx: &mut Cx<'_>, at: OpRef, role: Role) -> Result<Desc,
             }
         }
     }
+}
+
+/// The refusal of a table descriptor of `role` the code patches: the host
+/// binds the table entry as it is.
+fn patched(role: Role) -> Refusal {
+    Refusal::Descriptor(match role {
+        Role::Sampler => "a sampler loaded from a table and patched by the code",
+        Role::Image => "an image descriptor loaded from a table and patched by the code",
+        _ => "a buffer descriptor loaded from a table and patched by the code",
+    })
 }
 
 /// The values of a descriptor operand's registers.

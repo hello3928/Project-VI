@@ -70,6 +70,13 @@ enum Task {
     PopLoop,
     /// The hoisted block is written next: arms no longer flag it.
     Unpend(BlockId),
+    /// After loop `l`, entered from `entry` alone, on a split wave: the
+    /// values it hands on, from both halves ([`split_loop_exits`]).
+    SplitLoopExits {
+        header: BlockId,
+        l: usize,
+        entry: BlockId,
+    },
 }
 
 /// A hoisted block whose branch is open: arms that reach it set its
@@ -164,6 +171,7 @@ fn run(cx: &mut Cx<'_>, w: &mut Walk, task: Task) -> Result<(), Refusal> {
             w.pending.retain(|p| p.block != b);
             Ok(())
         }
+        Task::SplitLoopExits { header, l, entry } => split_loop_exits(cx, header, l, entry),
     }
 }
 
@@ -238,7 +246,12 @@ fn seq(
                 .map(|b| b.exit)
                 .ok_or(Refusal::Inconsistent("a block without an exit"))?;
         match exit {
-            LaneExit::Stop => return cx.out.line("return;"),
+            LaneExit::Stop => {
+                for l in super::barrier::end(cx) {
+                    cx.out.line(l)?;
+                }
+                return Ok(());
+            }
             LaneExit::Goto(t) => {
                 for l in copies(cx, cur, t)? {
                     cx.out.line(&l)?;
@@ -312,14 +325,14 @@ fn has_join_copies(cx: &Cx<'_>, b: BlockId) -> bool {
 /// The scalars the lanes meeting at `b` take from the wave ([`JoinCopy`]):
 /// the copy of a lane that came by the latest edge, in reverse
 /// post-order, that a lane took (each lane records its edge's position in
-/// `o<b>`, [`copies`]).
+/// `o<b>`, [`copies`]); on a split wave, from both halves
+/// ([`super::lanes::split_wave_copy`]).
 ///
 /// [`JoinCopy`]: crate::structure::JoinCopy
 fn join_copies(cx: &mut Cx<'_>, b: BlockId) -> Result<(), Refusal> {
     if !has_join_copies(cx, b) {
         return Ok(());
     }
-    super::lanes::cross(cx, LaneOpKind::ReadLane)?;
     let values: Vec<_> =
         cx.p.structured
             .join_copies()
@@ -327,6 +340,14 @@ fn join_copies(cx: &mut Cx<'_>, b: BlockId) -> Result<(), Refusal> {
             .filter(|c| c.block == b && cx.is_read(c.value))
             .map(|c| c.value)
             .collect();
+    if super::lanes::exchanges(cx) {
+        let names = values
+            .iter()
+            .map(|&v| cx.val(v))
+            .collect::<Result<Vec<_>, _>>()?;
+        return super::lanes::split_wave_copy(cx, &format!("o{}", b.0), &names);
+    }
+    super::lanes::cross(cx, LaneOpKind::ReadLane)?;
     let (m, l) = (cx.out.temp(), cx.out.temp());
     cx.out
         .line(&format!("uint {m} = WaveActiveMax(o{});", b.0))?;
@@ -486,9 +507,21 @@ fn open_loop(
         }),
         _ => dispatch(w, l, stop),
     }
-    let exits = loop_exit_values(cx, header, l)?;
-    if !exits.is_empty() {
-        w.tasks.push(Task::Lines(exits));
+    let hands_on =
+        cx.p.structured
+            .loop_exits()
+            .iter()
+            .any(|e| e.header == header);
+    match loop_entry(cx, &w.loops[l]) {
+        Some(entry) if hands_on && super::lanes::exchanges(cx) => {
+            w.tasks.push(Task::SplitLoopExits { header, l, entry });
+        }
+        _ => {
+            let exits = loop_exit_values(cx, header, l)?;
+            if !exits.is_empty() {
+                w.tasks.push(Task::Lines(exits));
+            }
+        }
     }
     w.tasks.push(Task::PopLoop);
     w.tasks.push(Task::Close);
@@ -571,6 +604,60 @@ fn loop_exit_values(cx: &mut Cx<'_>, header: BlockId, l: usize) -> Result<Vec<St
     Ok(lines)
 }
 
+/// The block a loop is entered from, where it is one block outside it
+/// that always goes on to the header, and the loop is left by one exit
+/// block and never ends the program: the lanes there are those that
+/// enter the loop, and meet again after it.
+fn loop_entry(cx: &Cx<'_>, lp: &Loop) -> Option<BlockId> {
+    let ends = lp.blocks.iter().any(|b| {
+        matches!(
+            cx.p.structured.blocks().get(b.index()).map(|x| x.exit),
+            Some(LaneExit::Stop)
+        )
+    });
+    if ends || lp.exits.len() != 1 {
+        return None;
+    }
+    let preds = &cx.p.cfg.block(lp.header)?.preds;
+    let mut outside = preds.iter().copied().filter(|&p| !lp.contains(p));
+    let entry = outside.next()?;
+    let goes_on = matches!(
+        cx.p.structured.blocks().get(entry.index()).map(|b| b.exit),
+        Some(LaneExit::Goto(h)) if h == lp.header
+    );
+    (outside.next().is_none() && goes_on).then_some(entry)
+}
+
+/// [`loop_exit_values`] on a split wave, where the loop's lanes meet
+/// again after it: the copy of the lane that left last, from both halves
+/// ([`super::lanes::split_wave_copy`]), every thread of the group taking
+/// part where they all get there together, as they all got to `entry`.
+fn split_loop_exits(
+    cx: &mut Cx<'_>,
+    header: BlockId,
+    l: usize,
+    entry: BlockId,
+) -> Result<(), Refusal> {
+    let mut names = Vec::new();
+    let values: Vec<_> =
+        cx.p.structured
+            .loop_exits()
+            .iter()
+            .filter(|e| e.header == header)
+            .map(|e| e.value)
+            .collect();
+    for v in values {
+        if cx.is_mask(v) {
+            return Err(Refusal::Mask("a lane mask left by a divergent loop"));
+        }
+        names.push(cx.val(v)?);
+    }
+    let inside = std::mem::replace(&mut cx.block, entry);
+    let copied = super::lanes::split_wave_copy(cx, &format!("it{l}"), &names);
+    cx.block = inside;
+    copied
+}
+
 fn branch(
     cx: &mut Cx<'_>,
     w: &mut Walk,
@@ -622,9 +709,10 @@ fn branch(
 /// Opens a branch's first arm. Where wave-wide values of a split wave
 /// pass through group-shared memory, its condition goes to a variable of
 /// its own (`c<n>`), so the exchange can close the arm and open it again
-/// ([`super::lanes`]).
+/// ([`super::lanes`]); so does a program with a barrier a wave runs on a
+/// lane condition ([`super::barrier`]).
 fn open_arms(cx: &mut Cx<'_>, attr: &str, cond: &str) -> Result<(), Refusal> {
-    if !super::lanes::exchanges(cx) {
+    if !super::lanes::exchanges(cx) && !super::barrier::closes_arms(cx) {
         return cx.out.open(&format!("{attr}if ({cond}) {{"));
     }
     let var = format!("c{}", cx.arm_vars);

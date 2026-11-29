@@ -9,7 +9,8 @@
 //! (the console's inactive lanes) reads as out of range, from a ballot of
 //! the running lanes. What needs the other half of a split 64-lane wave
 //! (a ballot's other dword, a lane read across halves, the first active
-//! lane where the other half may hold it, a wave test) goes through
+//! lane where the other half may hold it, a wave test, the wave's copy of
+//! a scalar joined from divergent paths) goes through
 //! group-shared memory ([`share`]) where every thread of the group gets
 //! there together, or gets there once the lane branches around the op
 //! are closed; elsewhere it is refused or, with
@@ -56,6 +57,7 @@ pub(super) fn exchanges(cx: &Cx<'_>) -> bool {
 fn share(cx: &mut Cx<'_>, value: &str, active: &str, kind: LaneOpKind) -> Result<String, Refusal> {
     if group_reaches(cx) {
         cx.wave_share = true;
+        cx.share_blocks.push(cx.block);
         let m = cx.out.temp();
         cx.out
             .line(&format!("uint2 {m} = vi_share({value}, {active});"))?;
@@ -63,6 +65,7 @@ fn share(cx: &mut Cx<'_>, value: &str, active: &str, kind: LaneOpKind) -> Result
     }
     let from = split_point(cx).ok_or(Refusal::CrossHalf(kind))?;
     cx.wave_share = true;
+    cx.share_blocks.push(cx.block);
     cx.split_shares += 1;
     cx.out.line(&format!("vi_sv = {value};"))?;
     cx.out.line(&format!("vi_sg = {active};"))?;
@@ -96,6 +99,7 @@ fn share_lanes(cx: &mut Cx<'_>, value: &str, source: Option<ValueId>) -> Result<
         return Err(Refusal::CrossHalf(kind));
     }
     cx.wave_share = true;
+    cx.share_blocks.push(cx.block);
     let arms = cx.out.split(from)?;
     let m = cx.out.temp();
     cx.out
@@ -104,14 +108,81 @@ fn share_lanes(cx: &mut Cx<'_>, value: &str, source: Option<ValueId>) -> Result<
     Ok(m)
 }
 
+/// The wave's copy of each of `names` on a split wave: every thread takes
+/// the copy of the first lane of its console wave with the largest `key`
+/// among the lanes here (both halves through [`share`]). Each half finds
+/// its own largest key and its first lane with it, and the halves pick
+/// between them; then each value is exchanged and read at that lane.
+pub(super) fn split_wave_copy(cx: &mut Cx<'_>, key: &str, names: &[String]) -> Result<(), Refusal> {
+    let kind = LaneOpKind::ReadLane;
+    let (m, f) = (global_temp(cx), global_temp(cx));
+    cx.out.line(&format!("{m} = WaveActiveMax({key});"))?;
+    cx.out.line(&format!(
+        "{f} = WaveActiveMin({key} == {m} ? vi_lane : 64u);"
+    ))?;
+    // Per half, its largest key and its first lane with it, from the
+    // first lane of the half here (none: the half has no lane here).
+    let (lanes, m_lo, m_hi) = half_firsts(cx, &m)?;
+    let (_, f_lo, f_hi) = half_firsts(cx, &f)?;
+    let src = global_temp(cx);
+    cx.out.line(&format!(
+        "{src} = ({lanes}.y != 0u && ({lanes}.x == 0u || {m_hi} > {m_lo})) ? {f_hi} : {f_lo};"
+    ))?;
+    for name in names {
+        share(cx, name, "true", kind)?;
+        cx.out
+            .line(&format!("{name} = vi_wx[vi_wave_base() + ({src} & 63u)];"))?;
+    }
+    Ok(())
+}
+
+/// A new temporary of the thread's own at file scope (`static`), which
+/// stays in scope across the arms an exchange closes and opens again.
+fn global_temp(cx: &mut Cx<'_>) -> String {
+    let t = cx.out.temp();
+    cx.globals.push(format!("static uint {t};"));
+    t
+}
+
+/// `value` exchanged across a split wave, and its copy in the first lane
+/// here of each half (0 where the half has none): the exchange's mask of
+/// the lanes here, the low half's copy, the high half's.
+fn half_firsts(cx: &mut Cx<'_>, value: &str) -> Result<(String, String, String), Refusal> {
+    let lanes = share(cx, value, "true", LaneOpKind::ReadLane)?;
+    let (lo, hi) = (global_temp(cx), global_temp(cx));
+    cx.out.line(&format!(
+        "{lo} = {lanes}.x != 0u ? vi_wx[vi_wave_base() + firstbitlow({lanes}.x)] : 0u;"
+    ))?;
+    cx.out.line(&format!(
+        "{hi} = {lanes}.y != 0u ? vi_wx[vi_wave_base() + 32u + firstbitlow({lanes}.y)] : 0u;"
+    ))?;
+    Ok((lanes, lo, hi))
+}
+
 /// Whether value `v` is defined by the end of block `b` on every path
 /// to it: on entry, or in a block that dominates `b`.
-fn defined_by(cx: &Cx<'_>, v: ValueId, b: BlockId) -> bool {
+pub(super) fn defined_by(cx: &Cx<'_>, v: ValueId, b: BlockId) -> bool {
     match cx.p.ir.value(v).map(|i| i.def) {
         Some(crate::ir::Def::Entry) => true,
         Some(crate::ir::Def::Op(at)) => cx.p.cfg.dominates(at.block, b),
         Some(crate::ir::Def::Phi { block, .. }) => cx.p.cfg.dominates(block, b),
         None => false,
+    }
+}
+
+/// Whether a thread at the end of block `b` holds what `atom` tests, on
+/// every path to it.
+pub(super) fn atom_defined(cx: &Cx<'_>, atom: &crate::structure::Atom, b: BlockId) -> bool {
+    use crate::structure::Atom;
+    match atom {
+        Atom::Scc(v)
+        | Atom::Zero(v)
+        | Atom::UniformLane(v)
+        | Atom::Lane(v)
+        | Atom::Opaque(v)
+        | Atom::Equal { value: v, .. } => defined_by(cx, *v, b),
+        Atom::WaveAny(at) => cx.p.cfg.dominates(*at, b),
+        _ => false,
     }
 }
 
@@ -141,7 +212,14 @@ fn split_point(cx: &Cx<'_>) -> Option<usize> {
 /// iterations in every thread of the group: lanes leave it together, and
 /// its exits are decided alike in every thread.
 fn loops_alike(cx: &Cx<'_>) -> bool {
-    let b = cx.block;
+    loops_alike_at(cx, cx.block, &|b| group_alike(cx, b))
+}
+
+/// Whether every loop around block `b` runs as many iterations in every
+/// thread that `alike` says decides a condition alike: no lane leaves it
+/// at another iteration than the rest of its wave, and every condition it
+/// is left on is `alike`.
+pub(super) fn loops_alike_at(cx: &Cx<'_>, b: BlockId, alike: &dyn Fn(Bool) -> bool) -> bool {
     let st = cx.p.structured;
     st.loops()
         .iter()
@@ -153,7 +231,7 @@ fn loops_alike(cx: &Cx<'_>) -> bool {
                         c.succs.iter().any(|s| l.blocks.binary_search(s).is_err())
                     });
                     match st.blocks().get(x.index()).map(|lb| lb.exit) {
-                        Some(LaneExit::Branch { when, .. }) if leaves => group_alike(cx, when),
+                        Some(LaneExit::Branch { when, .. }) if leaves => alike(when),
                         _ => true,
                     }
                 })
@@ -172,13 +250,23 @@ fn guard_expr(cx: &mut Cx<'_>) -> Result<String, Refusal> {
 /// its block is reached on conditions that are the same in every thread,
 /// and every loop around it runs as many iterations in every thread
 /// ([`loops_alike`]).
-pub(super) fn group_reaches(cx: &Cx<'_>) -> bool {
-    loops_alike(cx) && group_alike(cx, cx.reach())
+fn group_reaches(cx: &Cx<'_>) -> bool {
+    group_reaches_at(cx, cx.block)
+}
+
+/// [`group_reaches`] for block `b`.
+pub(super) fn group_reaches_at(cx: &Cx<'_>, b: BlockId) -> bool {
+    let reach =
+        cx.p.structured
+            .blocks()
+            .get(b.index())
+            .map_or(Bool::FALSE, |l| l.reach);
+    loops_alike_at(cx, b, &|w| group_alike(cx, w)) && group_alike(cx, reach)
 }
 
 /// Whether `b` tests only atoms over values the same in every thread of
 /// the group.
-fn group_alike(cx: &Cx<'_>, b: Bool) -> bool {
+pub(super) fn group_alike(cx: &Cx<'_>, b: Bool) -> bool {
     use crate::structure::Atom;
     let same = |v: ValueId| cx.group_uniform.get(v.index()) == Some(&true);
     let one_wave = console_waves(cx) == 1;
@@ -760,12 +848,14 @@ fn swizzle_lane(l: &str, offset: u32) -> Result<String, Refusal> {
 }
 
 /// Which values are the same in every lane, optimistically, refined to a
-/// fixed point.
+/// fixed point; and which are the same in every thread of a group of
+/// several console waves, however the host lays them out in its waves.
 pub(super) fn find_uniform(cx: &mut Cx<'_>) -> Result<(), Refusal> {
     cx.uniform = uniform_values(cx, Same::Wave)?;
-    cx.group_uniform = match (cx.halves, console_waves(cx)) {
-        (Halves::Split, n) if n > 1 => uniform_values(cx, Same::Group)?,
-        _ => cx.uniform.clone(),
+    cx.group_uniform = if console_waves(cx) > 1 {
+        uniform_values(cx, Same::Group)?
+    } else {
+        cx.uniform.clone()
     };
     Ok(())
 }

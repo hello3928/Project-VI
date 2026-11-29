@@ -1065,6 +1065,7 @@ pub(super) fn entry_init(cx: &Cx<'_>) -> Vec<String> {
     if cx.wave_share {
         lines.push("vi_gidx = vi_gi;".into());
     }
+    lines.extend(super::barrier::init(cx));
     let _ = (HwStage::Cs, hex(0));
     lines
 }
