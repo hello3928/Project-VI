@@ -524,3 +524,70 @@ fn a_pixel_input_of_no_known_kind_is_left_out_unless_the_program_reads_it() {
         "attribute 0 is"
     );
 }
+
+/// `v_cvt_f32_u32_sdwa v<dst>, v<src> src0_sel:<sel>` (4 the low word, 5
+/// the high).
+fn cvt_word(dst: u32, src: u32, sel: u32) -> [u32; 2] {
+    [asm::vop1(0x06, dst, 0xF9), src | 6 << 8 | sel << 16]
+}
+
+/// Pixel code that turns `POS_FIXED_PT` (in v2, after `PERSP_CENTER`) into
+/// the pixel's centre as the title's programs do, and exports it.
+fn pixel_position_code() -> Vec<u32> {
+    let mut a = Asm::new();
+    a.i(&cvt_word(4, 2, 4))
+        .i(&cvt_word(5, 2, 5))
+        // v_add_f32 v4, 0.5, v4; v_add_f32 v5, 0.5, v5.
+        .w(asm::vop2(op::V_ADD_F32, 4, 240, 4))
+        .w(asm::vop2(op::V_ADD_F32, 5, 240, 5))
+        .w(asm::vop1(op::V_MOV_B32, 6, v(4)))
+        .w(asm::vop1(op::V_MOV_B32, 7, v(5)))
+        .i(&asm::exp_mrt0(4))
+        .end();
+    a.words()
+}
+
+/// The pixel program of `pixel_position_code` with `SPI_PS_INPUT_ENA`
+/// `ena`, and its render targets' types.
+fn pixel_position_program(ena: u32) -> RawProgram {
+    let root = root_signature(&[], 0);
+    let blob = resource_blob(GRAPHICS_BLOB, &[]);
+    let mut state = vertex_state();
+    state[0x058..0x05c].copy_from_slice(&ena.to_le_bytes());
+    let registers = Registers::parse(&state).unwrap();
+    let code = bytes(&pixel_position_code());
+    let parts = Parts {
+        code: &code,
+        resources: &blob,
+        root: &root,
+    };
+    let layout = Layout::parse(&layout_blob(2, &[])).unwrap();
+    RawProgram {
+        program: pixel(&registers, parts).unwrap(),
+        targets: layout.targets.map(record::component_type),
+    }
+}
+
+#[test]
+fn a_pixel_program_reads_its_integer_position_from_sv_position() {
+    // `PERSP_CENTER` and `POS_FIXED_PT`.
+    let t = translated(pixel_position_program(2 | 1 << 15));
+    assert!(
+        t.source
+            .contains("((uint(vi_pos.x) & 0xFFFFu) | (uint(vi_pos.y) << 16))"),
+        "x in the low half, y in the high: {}",
+        t.source
+    );
+    dxc_compile(&t);
+    // Without the bit, nothing sets v2 on entry.
+    let raw = pixel_position_program(2);
+    let outputs = raw.outputs();
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    assert_eq!(
+        translate(&raw.program, sigs, &Options::default()).map(|_| ()),
+        Err(crate::hlsl::Refusal::Entry(crate::ir::Reg::vgpr(2)))
+    );
+}

@@ -9,10 +9,13 @@
 //! - Compute: thread ids in v0-v2, group ids in the SGPRs after the user
 //!   data as `COMPUTE_PGM_RSRC2` enables them.
 //! - Pixel: the VGPRs `SPI_PS_INPUT_ADDR` enables, in hardware order.
-//!   Barycentrics come from `SV_Barycentrics` (i, j = its y, z) and every
-//!   attribute is a `nointerpolation uint4 : ATTR<row>` read per vertex
-//!   (`GetAttributeAtVertex`), so `v_interp_*` computes `P0 + i·P10 +
-//!   j·P20` as the console does, 16-bit halves included.
+//!   Positions and `POS_FIXED_PT` (the integer position, x and y in 16
+//!   bits each) come from `SV_Position`, the front face from
+//!   `SV_IsFrontFace`. Barycentrics come from `SV_Barycentrics` (i, j =
+//!   its y, z) and every attribute is a `nointerpolation uint4 :
+//!   ATTR<row>` read per vertex (`GetAttributeAtVertex`), so `v_interp_*`
+//!   computes `P0 + i·P10 + j·P20` as the console does, 16-bit halves
+//!   included.
 //! - Vertex: v0 the vertex id, v3 the instance id, fetched attributes
 //!   where the stage data puts them; `exp pos0` is `SV_Position`, `exp
 //!   param<n>` the `ATTR<row>` its output row names, raw dwords.
@@ -295,9 +298,25 @@ fn ps_system(cx: &mut Cx<'_>, bit: usize, k: u8) -> Option<String> {
             cx.st.front_face = true;
             Some("(vi_front ? 1u : 0u)".into())
         }
+        POS_FIXED_PT => {
+            cx.st.position = true;
+            Some(POS_FIXED_PT_VALUE.into())
+        }
         _ => None,
     }
 }
+
+/// `SPI_PS_INPUT_ENA`'s bit of `POS_FIXED_PT`: the pixel's integer
+/// position, x in bits 0-15 and y in bits 16-31, after every other
+/// system value. The title's programs read it as such: each half
+/// converted to a float and 0.5 added (the pixel's centre), masked to a
+/// tile, or as a packed 16-bit image address.
+const POS_FIXED_PT: usize = 15;
+
+/// `POS_FIXED_PT` from `SV_Position`, whose x and y are the pixel's
+/// centre (or a sample's position in it), so their integer parts are the
+/// pixel's.
+const POS_FIXED_PT_VALUE: &str = "((uint(vi_pos.x) & 0xFFFFu) | (uint(vi_pos.y) << 16))";
 
 fn vs_vgpr(cx: &mut Cx<'_>, inputs: &[crate::container::VsInput], n: u8) -> Option<String> {
     if n == 0 {
