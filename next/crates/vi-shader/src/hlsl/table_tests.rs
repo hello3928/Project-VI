@@ -1,12 +1,13 @@
 //! Tests of descriptors taken from tables in ways other than one load at
-//! one entry: an entry a path chooses, and an entry the code patches.
+//! one entry, an entry a path chooses and an entry the code patches, and
+//! of raw views, whose base may lie off a 16-byte boundary.
 //! The programs are pixel programs with a view table at user data 0 and
 //! a sampler table at 2, built here, translated and (where DXC is
 //! installed) compiled and validated.
 
 use super::tests::{compile, signature};
-use super::{Options, Refusal, Signatures, Translation, translate};
-use crate::asm::{self, Asm, int, op};
+use super::{HostConstant, Options, Refusal, Signatures, Translation, translate};
+use crate::asm::{self, Asm, NULL, int, op};
 use crate::container::{HwStage, NativeProgram, RootKind, RootParam, StageIo};
 use crate::isa::WaveSize;
 
@@ -14,6 +15,7 @@ const S_BITCMP1_B32: u32 = 0x0d;
 const S_AND_B32: u32 = 0x0e;
 const S_LOAD_DWORDX16: u32 = 0x04;
 const IMAGE_LOAD: u32 = 0x00;
+const BUFFER_STORE_DWORD: u32 = 0x1c;
 
 /// `code` as a pixel program with a view table at user data 0 and a
 /// sampler table at 2, writing one target.
@@ -186,4 +188,36 @@ fn an_image_a_path_takes_from_the_middle_of_an_entry_stays_refused() {
         two_tables_pixel(a.words()).map(|_| ()),
         Err(Refusal::Descriptor("an image descriptor built in code"))
     );
+}
+
+#[test]
+fn a_raw_views_offsets_add_its_bases_bytes_past_a_16_byte_boundary() {
+    // buffer_load_dword v4 from the raw view at entry 2, buffer_store_dword
+    // of it to entry 3: each access adds the low four bits of its
+    // descriptor's dword 0, read through the page table at the heap's
+    // address, since the host view starts at the base rounded down.
+    let mut a = tables();
+    a.i(&asm::smem(op::S_LOAD_DWORDX4, 20, 0, 0x40))
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 24, 0, 0x60))
+        .i(&asm::mubuf(op::BUFFER_LOAD_DWORD, 4, 0, 20, NULL))
+        .i(&asm::mubuf(BUFFER_STORE_DWORD, 4, 0, 24, NULL));
+    for r in 4..8 {
+        a.w(asm::vop1(op::V_MOV_B32, r, int(0)));
+    }
+    a.i(&asm::exp_mrt0(4)).end();
+    let t = two_tables_pixel(a.words()).expect("translates");
+    let leads = t.source.matches(" & 0xFu;").count();
+    assert_eq!(leads, 2, "{}", t.source);
+    assert!(t.source.contains("vi_view_load("), "{}", t.source);
+    let heap = |high| HostConstant::HeapAddress {
+        samplers: false,
+        high,
+    };
+    let constants: Vec<_> = t.interface.host_constants.iter().map(|c| c.1).collect();
+    assert!(
+        constants.contains(&heap(false)) && constants.contains(&heap(true)),
+        "{constants:?}"
+    );
+    assert!(t.interface.page_table);
+    compile(&t);
 }

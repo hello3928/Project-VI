@@ -438,6 +438,19 @@ pub(super) fn heap_word(
     Ok(format!("vi_mem_load({l}, {h})"))
 }
 
+/// The bytes the base of the raw view whose descriptor is at heap byte
+/// `address` lies past a 16-byte boundary, as a temporary: the low four
+/// bits of the descriptor's dword 0 (its base's low dword), read through
+/// the page table at the view heap's address. D3D12 starts a raw view on
+/// a 16-byte boundary only, so the host makes the view from the base
+/// rounded down to one (`next/docs/shader-abi.md`).
+fn raw_lead(cx: &mut Cx<'_>, address: &str) -> Result<String, Refusal> {
+    let word = heap_word(cx, false, address, 0)?;
+    let t = cx.out.temp();
+    cx.out.line(&format!("uint {t} = {word} & 0xFu;"))?;
+    Ok(t)
+}
+
 /// `s_buffer_load_*`: a constant buffer read.
 fn scalar_buffer(
     cx: &mut Cx<'_>,
@@ -461,8 +474,10 @@ fn scalar_buffer(
 
 /// How a buffer access reaches memory.
 pub(super) enum BufferAccess {
-    /// A raw view: the view index.
-    View { index: String },
+    /// A raw view: the view index, and the bytes its descriptor's base
+    /// lies past a 16-byte boundary ([`raw_lead`]), which every byte
+    /// offset into the host view adds.
+    View { index: String, lead: String },
     /// Title memory: base address, stride and records of the descriptor.
     Memory {
         lo: String,
@@ -482,7 +497,8 @@ impl BufferAccess {
             } => {
                 let (index, fixed) = view_index(cx, address, *table, *offset, false)?;
                 cx.iface.add_view(*table, fixed, ViewKind::Raw, writes);
-                Ok(BufferAccess::View { index })
+                let lead = raw_lead(cx, address)?;
+                Ok(BufferAccess::View { index, lead })
             }
             Desc::Words(w) if w.len() >= 4 => {
                 cx.iface.page_table = true;
@@ -502,7 +518,9 @@ impl BufferAccess {
     /// The dword at byte `addr`; `bound` is what the records limit.
     pub fn load(&self, addr: &str, bound: &str) -> String {
         match self {
-            BufferAccess::View { index } => format!("vi_view_load({index}, {addr})"),
+            BufferAccess::View { index, lead } => {
+                format!("vi_view_load({index}, {addr} + {lead})")
+            }
             BufferAccess::Memory {
                 lo, hi, records, ..
             } => {
@@ -515,7 +533,9 @@ impl BufferAccess {
     /// Stores `v` at byte `addr` (bytes `mask` of the dword).
     pub fn store(&self, addr: &str, bound: &str, v: &str, mask: &str) -> String {
         match self {
-            BufferAccess::View { index } => format!("vi_view_store({index}, {addr}, {v}, {mask});"),
+            BufferAccess::View { index, lead } => {
+                format!("vi_view_store({index}, {addr} + {lead}, {v}, {mask});")
+            }
             BufferAccess::Memory {
                 lo, hi, records, ..
             } => {
@@ -528,8 +548,8 @@ impl BufferAccess {
     /// An atomic `op` at byte `addr`, returning the old value.
     pub fn atomic(&self, op: u32, addr: &str, bound: &str, v: &str, cmp: &str) -> String {
         match self {
-            BufferAccess::View { index } => {
-                format!("vi_view_atomic({op}u, {index}, {addr}, {v}, {cmp})")
+            BufferAccess::View { index, lead } => {
+                format!("vi_view_atomic({op}u, {index}, {addr} + {lead}, {v}, {cmp})")
             }
             BufferAccess::Memory {
                 lo, hi, records, ..
@@ -628,7 +648,7 @@ pub(super) fn linear(
     idxen: bool,
 ) -> (String, String) {
     match mem {
-        BufferAccess::View { index: view } => {
+        BufferAccess::View { index: view, .. } => {
             if !idxen {
                 return (offset.to_owned(), offset.to_owned());
             }
