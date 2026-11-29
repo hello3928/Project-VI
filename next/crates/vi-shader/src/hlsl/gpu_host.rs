@@ -10,6 +10,8 @@
 //! function with the reason they are sound. It runs on the first hardware
 //! adapter that supports shader model 6.6, else on WARP, else skips.
 
+mod draw;
+
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
