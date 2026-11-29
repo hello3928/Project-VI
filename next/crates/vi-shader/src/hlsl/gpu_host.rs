@@ -1,8 +1,10 @@
 //! A D3D12 compute host for tests: binds a translated program exactly as
 //! the contract says (`docs/shader-abi.md`): user data as root constants
-//! `b0`, the slot tables and page table as root SRVs `t0`-`t3, space1`,
+//! `b0`, the slot tables and page table as root SRVs `t0`-`t5, space1`,
 //! host constants `b1, space1`, descriptors through the heap. Title
-//! memory is one buffer, mapped by the page table at [`TITLE_BASE`].
+//! memory is one buffer, mapped by the page table at [`TITLE_BASE`]; heap
+//! slot 0 is a raw view of all of it, and [`Host::run_with`] can make slot
+//! 1 a raw view of it from a word on and set the host constants.
 //!
 //! Test code only: the unsafe D3D12 calls are each wrapped in a small
 //! function with the reason they are sound. It runs on the first hardware
@@ -17,12 +19,12 @@ use windows::Win32::Graphics::Direct3D12::D3D_SHADER_MODEL_6_6;
 use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW,
     D3D12_CACHED_PIPELINE_STATE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC,
-    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_FEATURE_DATA_SHADER_MODEL,
-    D3D12_FEATURE_SHADER_MODEL, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, D3D12_PIPELINE_STATE_FLAG_NONE,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D12_FENCE_FLAG_NONE,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
+    D3D12_PIPELINE_STATE_FLAG_NONE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR_FLAGS, D3D12_ROOT_DESCRIPTOR1,
     D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -58,6 +60,18 @@ pub type HostResult<T> = Result<T, String>;
 
 fn call<T>(what: &str, r: windows::core::Result<T>) -> HostResult<T> {
     r.map_err(|e| format!("{what}: {}", e.message()))
+}
+
+/// What a run binds beyond title memory and user data.
+#[derive(Debug, Clone, Default)]
+pub struct Bindings {
+    /// The host constants (`b1, space1`); dwords 0-1, the page table's
+    /// base, are 0, which maps [`TITLE_BASE`] to page 1.
+    pub host_constants: [u32; 8],
+    /// Written-view slot table entries: title view index, heap slot.
+    pub written_slots: Vec<(usize, u32)>,
+    /// The first word of title memory heap slot 1 views.
+    pub second_view: u32,
 }
 
 /// The device and the objects every run reuses.
@@ -161,7 +175,7 @@ fn buffer(device: &ID3D12Device, bytes: usize) -> HostResult<ID3D12Resource> {
     r.ok_or_else(|| "no buffer".to_owned())
 }
 
-/// The ABI's root signature: b0 (32), t0-t3 space1, b1 space1 (8).
+/// The ABI's root signature: b0 (32), t0-t5 space1, b1 space1 (8).
 fn root_signature(device: &ID3D12Device) -> HostResult<ID3D12RootSignature> {
     let constants = |reg, space, n| D3D12_ROOT_PARAMETER1 {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -191,13 +205,15 @@ fn root_signature(device: &ID3D12Device) -> HostResult<ID3D12RootSignature> {
         srv(1),
         srv(2),
         srv(3),
+        srv(4),
+        srv(5),
         constants(1, 1, 8),
     ];
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
             Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                NumParameters: 6,
+                NumParameters: 8,
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: 0,
                 pStaticSamplers: std::ptr::null(),
@@ -284,28 +300,40 @@ impl Host {
             tables,
             fence_value: 0,
         };
-        host.raw_view();
+        host.raw_view(0, 0);
         Ok(host)
     }
 
-    /// Slot 0: a raw UAV of title memory.
-    fn raw_view(&self) {
+    /// Heap slot `slot` (0 or 1): a raw UAV of title memory from word
+    /// `first` on.
+    fn raw_view(&self, slot: usize, first: u32) {
+        let words = u32::try_from(TITLE_BYTES / 4).unwrap_or(0);
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_UAV {
-                    FirstElement: 0,
-                    NumElements: u32::try_from(TITLE_BYTES / 4).unwrap_or(0),
+                    FirstElement: u64::from(first.min(words)),
+                    NumElements: words - first.min(words),
                     StructureByteStride: 0,
                     CounterOffsetInBytes: 0,
                     Flags: D3D12_BUFFER_UAV_FLAG_RAW,
                 },
             },
         };
-        // SAFETY: the heap is live and has room for slot 0.
-        let at = unsafe { self.heap.GetCPUDescriptorHandleForHeapStart() };
-        // SAFETY: a raw view of a buffer made with unordered access.
+        assert!(slot < 2, "the heap's slots 0 and 1 hold raw views");
+        // SAFETY: the heap is live; a plain query.
+        let start = unsafe { self.heap.GetCPUDescriptorHandleForHeapStart() };
+        // SAFETY: a plain query of the live device.
+        let step = unsafe {
+            self.device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        };
+        let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start.ptr + slot * usize::try_from(step).unwrap_or(0),
+        };
+        // SAFETY: a raw view of a buffer made with unordered access, into
+        // a slot the heap holds (it has 4).
         unsafe {
             self.device
                 .CreateUnorderedAccessView(&self.memory, None, Some(&raw const desc), at);
@@ -408,9 +436,23 @@ impl Host {
         memory: &mut [u32],
         groups: u32,
     ) -> HostResult<()> {
+        self.run_with(dxil, user, &Bindings::default(), memory, groups)
+    }
+
+    /// [`Host::run`] with `bindings`.
+    pub fn run_with(
+        &mut self,
+        dxil: &[u8],
+        user: &[u32],
+        bindings: &Bindings,
+        memory: &mut [u32],
+        groups: u32,
+    ) -> HostResult<()> {
         let pso = self.pipeline(dxil)?;
+        self.raw_view(1, bindings.second_view);
         Host::access(&self.memory, memory, true)?;
-        // Tables: view slots at 0 (slot 0), page table at 1024, strides at 2048.
+        // Tables: view slots at 0 (slot 0), page table at 1024, strides at
+        // 2048, written-view slots at 3072 (slot 0, or as `bindings` say).
         let mut tables = vec![0u32; 1024];
         tables[0] = 0;
         for p in 0..PAGES {
@@ -418,13 +460,23 @@ impl Host {
             tables[256 + 2 * p] = x;
             tables[256 + 2 * p + 1] = y;
         }
+        for &(view, slot) in &bindings.written_slots {
+            if let Some(t) = tables.get_mut(768 + view) {
+                *t = slot;
+            }
+        }
         Host::access(&self.tables, &mut tables, true)?;
-        self.record(&pso, user, groups)?;
+        self.record(&pso, (user, &bindings.host_constants), groups)?;
         self.submit()?;
         Host::access(&self.memory, memory, false)
     }
 
-    fn record(&self, pso: &ID3D12PipelineState, user: &[u32], groups: u32) -> HostResult<()> {
+    fn record(
+        &self,
+        pso: &ID3D12PipelineState,
+        (user, host): (&[u32], &[u32; 8]),
+        groups: u32,
+    ) -> HostResult<()> {
         // SAFETY: the previous run finished (`submit` waits), so the
         // allocator and list are free to reuse.
         call("Reset", unsafe { self.allocator.Reset() })?;
@@ -445,15 +497,21 @@ impl Host {
         }
         // SAFETY: the tables buffer lives as long as the host.
         let va = unsafe { self.tables.GetGPUVirtualAddress() };
-        for (i, off) in [(1u32, 0u64), (2, 0), (3, 1024), (4, 2048)] {
+        for (i, off) in [
+            (1u32, 0u64),
+            (2, 0),
+            (3, 1024),
+            (4, 2048),
+            (5, 3072),
+            (6, 3072),
+        ] {
             // SAFETY: root SRVs of the tables buffer at in-bounds offsets.
             unsafe { self.list.SetComputeRootShaderResourceView(i, va + off) };
         }
-        let host = [0u32; 8];
-        // SAFETY: 8 dwords for the 8-dword parameter 5.
+        // SAFETY: 8 dwords for the 8-dword parameter 7.
         unsafe {
             self.list
-                .SetComputeRoot32BitConstants(5, 8, host.as_ptr().cast(), 0);
+                .SetComputeRoot32BitConstants(7, 8, host.as_ptr().cast(), 0);
         }
         // SAFETY: the pipeline and bindings are set.
         unsafe { self.list.Dispatch(groups, 1, 1) };

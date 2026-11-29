@@ -110,9 +110,9 @@ pub(super) struct Cx<'a> {
     pub desc_data: HashSet<OpRef>,
     /// Descriptor address variables (`d<n>`).
     pub addr_vars: Vec<u32>,
-    /// Samplers a path takes from one of several table entries
-    /// ([`super::image::find_sampler_phis`]).
-    pub sampler_phis: super::image::SamplerPhis,
+    /// Descriptors a path takes from one of several table entries
+    /// ([`super::image::find_table_phis`]).
+    pub table_phis: super::image::TablePhis,
     /// Ops with no effect whose results only dead ops read ([`find_dead`]).
     pub dead: HashSet<OpRef>,
     /// Branch conditions held in variables (`c<n>`, [`flow`]).
@@ -187,7 +187,7 @@ fn write(cx: &mut Cx<'_>) -> Result<String, Refusal> {
     barrier::plan(cx)?;
     stage::prepare(cx)?;
     memory::check_descriptor_values(cx)?;
-    image::find_sampler_phis(cx)?;
+    image::find_table_phis(cx)?;
     bools::plan_atoms(cx);
     find_dead(cx)?;
     stage::entry_values(cx)?;
@@ -320,7 +320,7 @@ impl<'a> Cx<'a> {
             desc_loads: HashMap::new(),
             desc_data: HashSet::new(),
             addr_vars: Vec::new(),
-            sampler_phis: super::image::SamplerPhis::default(),
+            table_phis: super::image::TablePhis::default(),
             dead: HashSet::new(),
             arm_vars: 0,
             flag_vars: std::collections::BTreeSet::new(),
