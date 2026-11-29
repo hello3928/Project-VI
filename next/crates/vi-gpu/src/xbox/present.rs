@@ -20,7 +20,9 @@
 //! With `PVI_CAPTURE` set, the frame is also copied into a readback
 //! buffer on the same list, and written as a PNG now and then
 //! (`crate::xbox::capture`). The frame-rate overlay is copied over the
-//! back buffer after the frame (`crate::xbox::overlay`).
+//! back buffer after the frame (`crate::xbox::overlay`). With
+//! `PVI_TRACE_PRESENT` set, each present ends the present trace's frame
+//! (`crate::xbox::present_trace`).
 //!
 //! **Not done yet.** Overlay planes (the UI plane over a scene plane) are
 //! not composited: the first plane alone is shown.
@@ -54,6 +56,7 @@ use crate::window::{self, OwnWindow, Window};
 use crate::xbox::gpu::Gpu;
 use crate::xbox::object::{E_UNEXPECTED, Hresult, S_OK, This, guard};
 use crate::xbox::overlay::{self, Overlay};
+use crate::xbox::present_trace::Tex;
 use crate::xbox::queue::QueueBody;
 use crate::xbox::resource;
 use crate::xbox::textures::TextureStates;
@@ -65,7 +68,7 @@ const BUFFERS: u32 = 2;
 const RESIZE_WAIT: Duration = Duration::from_secs(2);
 
 /// The most planes read.
-const MAX_PLANES: usize = 8;
+pub(crate) const MAX_PLANES: usize = 8;
 
 /// A frame was not shown.
 static NOT_SHOWN: RateLimited = RateLimited::new("a frame was not presented");
@@ -158,6 +161,37 @@ fn frame(gpu: &Gpu, count: u32, planes: *const Plane) -> Option<std::sync::Arc<H
     gpu.resources().texture(key)
 }
 
+/// The first texture of each plane at `planes` (at most [`MAX_PLANES`]),
+/// as the present trace names them; none for a plane naming no texture
+/// of ours.
+fn plane_textures(gpu: &Gpu, count: u32, planes: *const Plane) -> [Tex; MAX_PLANES] {
+    let mut out = [Tex::default(); MAX_PLANES];
+    if planes.is_null() {
+        return out;
+    }
+    let n = usize::try_from(count).unwrap_or(0).min(MAX_PLANES);
+    // SAFETY: the title passes `count` planes; at most `MAX_PLANES` are
+    // read.
+    let planes = unsafe { core::slice::from_raw_parts(planes, n) };
+    for (to, plane) in out.iter_mut().zip(planes) {
+        if plane.count == 0 || plane.resources.is_null() {
+            continue;
+        }
+        // SAFETY: the title passes the plane's resources.
+        let this = unsafe { plane.resources.read() };
+        if this.is_null() {
+            continue;
+        }
+        // SAFETY: a live resource of ours the title presents.
+        let key = unsafe { resource::resource(this) }.key();
+        let texture = gpu.resources().texture(key);
+        if let Some(texture) = texture {
+            *to = Tex::of(&texture);
+        }
+    }
+    out
+}
+
 /// `PresentX(planes, plane_parameters, parameters)` on queue `this`.
 pub(crate) extern "system" fn present(
     this: This,
@@ -171,7 +205,11 @@ pub(crate) extern "system" fn present(
         // SAFETY: the title calls the method on one of our live queues.
         let queue = unsafe { crate::xbox::queue::body(this) };
         let gpu = queue.device().gpu();
-        match frame(gpu, count, planes) {
+        let shown = frame(gpu, count, planes);
+        if let Some(trace) = gpu.trace() {
+            trace.presented(&plane_textures(gpu, count, planes));
+        }
+        match shown {
             Some(texture) => {
                 if let Err(error) = show(queue, gpu, &texture) {
                     not_shown(&error);

@@ -40,6 +40,7 @@ use crate::xbox::gpu::Gpu;
 use crate::xbox::list::{self, with_recording};
 use crate::xbox::list_commands::DrawState;
 use crate::xbox::object::{TABLE_SLOTS, This, guard};
+use crate::xbox::present_trace::{DrawTargets, Tex};
 use crate::xbox::targets::{self, Target};
 
 /// The most vertex buffers bound at once.
@@ -215,6 +216,9 @@ fn named(gpu: &Gpu, handle: u64) -> Option<Target> {
     let target = targets::resolve(gpu, handle);
     if target.is_none() && handle != 0 {
         not_found("render target", handle);
+        if let Some(trace) = gpu.trace() {
+            trace.unresolved_target();
+        }
     }
     target
 }
@@ -246,21 +250,27 @@ extern "system" fn render_targets(
         with_recording(this, |recording, draw| {
             let mut host = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); MAX_TARGETS];
             let mut bound = 0;
+            draw.targets = DrawTargets::default();
             for i in 0..n {
                 let state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                let view = named(gpu, handle(i))
-                    .filter(|t| !t.depth)
-                    .and_then(|t| target_view(gpu, recording, draw, &t, state));
-                if let Some(view) = view {
+                let target = named(gpu, handle(i)).filter(|t| !t.depth);
+                let view = target
+                    .as_ref()
+                    .and_then(|t| target_view(gpu, recording, draw, t, state));
+                if let (Some(view), Some(target)) = (view, target) {
                     host[bound] = view;
+                    draw.targets.colour[bound] = Tex::of(&target.texture);
                     bound += 1;
                 }
             }
             let state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-            let depth_view = depth
-                .and_then(|h| named(gpu, h))
-                .filter(|t| t.depth)
-                .and_then(|t| target_view(gpu, recording, draw, &t, state));
+            let depth_target = depth.and_then(|h| named(gpu, h)).filter(|t| t.depth);
+            let depth_view = depth_target
+                .as_ref()
+                .and_then(|t| target_view(gpu, recording, draw, t, state));
+            if let (Some(_), Some(target)) = (depth_view, depth_target) {
+                draw.targets.depth = Tex::of(&target.texture);
+            }
             let count = u32::try_from(bound).unwrap_or(0);
             // SAFETY: views just written into our rings, read now.
             unsafe {
@@ -300,10 +310,10 @@ extern "system" fn clear_target(
         let gpu = gpu_of(this);
         with_recording(this, |recording, draw| {
             let state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-            let Some(view) = named(gpu, handle)
-                .filter(|t| !t.depth)
-                .and_then(|t| target_view(gpu, recording, draw, &t, state))
-            else {
+            let Some(target) = named(gpu, handle).filter(|t| !t.depth) else {
+                return;
+            };
+            let Some(view) = target_view(gpu, recording, draw, &target, state) else {
                 return;
             };
             let none = ShaderHashes::default();
@@ -312,6 +322,9 @@ extern "system" fn clear_target(
                 // target state.
                 unsafe { list.ClearRenderTargetView(view, &colour, Some(areas)) };
             });
+            if let Some(trace) = gpu.trace() {
+                trace.clear(Tex::of(&target.texture));
+            }
         });
     });
 }
@@ -331,12 +344,15 @@ extern "system" fn clear_depth(
         let gpu = gpu_of(this);
         with_recording(this, |recording, draw| {
             let state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-            let Some(view) = named(gpu, handle)
-                .filter(|t| t.depth)
-                .and_then(|t| target_view(gpu, recording, draw, &t, state))
-            else {
+            let Some(target) = named(gpu, handle).filter(|t| t.depth) else {
                 return;
             };
+            let Some(view) = target_view(gpu, recording, draw, &target, state) else {
+                return;
+            };
+            if let Some(trace) = gpu.trace() {
+                trace.clear(Tex::of(&target.texture));
+            }
             let flags = D3D12_CLEAR_FLAGS((flags & 3).cast_signed());
             let none = ShaderHashes::default();
             recording.command(CommandKind::Other, none, |list| {

@@ -48,10 +48,12 @@ use crate::xbox::counters::CounterLine;
 use crate::xbox::fence_watch::FenceWatch;
 use crate::xbox::fixed_samplers::{FixedSamplers, MAX_DISTINCT_FIXED_SAMPLERS};
 use crate::xbox::frame::FrameClock;
+use crate::xbox::indirect_mesh::MeshCounts;
 use crate::xbox::page_pool::PagePools;
 use crate::xbox::page_views::PageViews;
 use crate::xbox::pipeline::Shaders;
 use crate::xbox::pipeline_build::Builder;
+use crate::xbox::present_trace::PresentTrace;
 use crate::xbox::resources::{Home, MAX_RESOURCES, ResourceKey, Resources};
 use crate::xbox::targets::TargetHeaps;
 use crate::xbox::textures::{TextureCounts, TextureTally};
@@ -271,11 +273,10 @@ pub(crate) struct Gpu {
     copied: RateLimited,
     /// What became of title textures' host textures.
     texture_counts: TextureCounts,
-    /// `PVI_CAPTURE`'s worker (`crate::xbox::capture`).
-    capture: Option<capture::Worker>,
-    /// The GPU detiling pass, compiled at its first use (`None`: it
-    /// could not be, and textures are detiled on the CPU).
-    detiler: OnceLock<Option<Detiler>>,
+    /// What watches the presented frame, as the environment asks.
+    watchers: Watchers,
+    /// Programs of ours, each compiled at its first use.
+    own: OwnPrograms,
     /// Textures uploaded by it so far.
     detiles: AtomicU64,
     /// Copies in: the lock they hold, what they cost, and the paged homes
@@ -297,6 +298,36 @@ struct Copies {
     /// whose copies are copied in only once something reads them, and
     /// whose runs are looked at again before a submission.
     paged: PagedHomes,
+}
+
+/// What watches the presented frame: `PVI_CAPTURE`'s worker
+/// (`crate::xbox::capture`) and the present trace
+/// (`crate::xbox::present_trace`), each when the environment turns it on.
+#[derive(Debug)]
+struct Watchers {
+    capture: Option<capture::Worker>,
+    trace: Option<PresentTrace>,
+}
+
+impl Watchers {
+    fn from_env() -> Self {
+        Self {
+            capture: capture::Worker::from_env(),
+            trace: PresentTrace::from_env(),
+        }
+    }
+}
+
+/// Programs of ours the device records on title lists, each compiled at
+/// its first use; `None` when it could not be (logged).
+#[derive(Debug, Default)]
+struct OwnPrograms {
+    /// The GPU detiling pass (without it textures are detiled on the
+    /// CPU).
+    detiler: OnceLock<Option<Detiler>>,
+    /// The check of indirect mesh dispatches' group counts (without it
+    /// they are skipped).
+    mesh_counts: OnceLock<Option<MeshCounts>>,
 }
 
 /// What the binding of draws counts, each logged at most once a second.
@@ -391,16 +422,37 @@ impl Gpu {
                 "a title buffer is not in memory that opens as a heap; it is copied in",
             ),
             texture_counts: TextureCounts::default(),
-            capture: capture::Worker::from_env(),
-            detiler: OnceLock::new(),
+            watchers: Watchers::from_env(),
+            own: OwnPrograms::default(),
             detiles: AtomicU64::new(0),
             copies: Copies::default(),
         })
     }
 
+    /// The check of indirect mesh dispatches' group counts
+    /// (`crate::xbox::indirect_mesh`), compiled the first time; `None`
+    /// when it cannot be (logged once).
+    pub(crate) fn mesh_counts(&self) -> Option<&MeshCounts> {
+        self.own
+            .mesh_counts
+            .get_or_init(|| {
+                MeshCounts::new(&self.device)
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "indirect mesh dispatches are skipped");
+                    })
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    /// The present trace, when `PVI_TRACE_PRESENT` turns it on.
+    pub(crate) fn trace(&self) -> Option<&PresentTrace> {
+        self.watchers.trace.as_ref()
+    }
+
     /// The frame capture worker, when `PVI_CAPTURE` turns it on.
     pub(crate) fn capture(&self) -> Option<&capture::Worker> {
-        self.capture.as_ref()
+        self.watchers.capture.as_ref()
     }
 
     /// The host device.
@@ -722,7 +774,7 @@ impl Gpu {
             return Ok(false);
         }
         let _timed = crate::timing::UPLOAD_GPU.start();
-        let detiler = self.detiler.get_or_init(|| {
+        let detiler = self.own.detiler.get_or_init(|| {
             Detiler::new(&self.device)
                 .inspect_err(|error| tracing::warn!(%error, "textures are detiled on the CPU"))
                 .ok()

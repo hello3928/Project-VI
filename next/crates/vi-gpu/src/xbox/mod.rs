@@ -8,7 +8,9 @@
 //!   for them.
 //! - `query`: query heaps.
 //! - `queue`: command queues and submission; `list`: command allocators
-//!   and lists; `list_commands`: what lists record; `topology`: the
+//!   and lists; `list_commands`: what lists record; `buffer_states`:
+//!   the states copies, resolves and indirect executions put buffers in;
+//!   `topology`: the
 //!   console's primitive topologies as the host numbers them;
 //!   `rectangles`: the program that draws rectangle lists whole;
 //!   `list_memory`: memory writes, waits and barrier groups; `list_hints`:
@@ -33,6 +35,9 @@
 //!   the ten-second line of what its pools hold; `copy_in`: the line of
 //!   what copying title bytes into copied homes costs;
 //!   `fixed_samplers`: the samplers programs' code fixes.
+//! - [`present_trace`]: `PVI_TRACE_PRESENT`, what wrote the presented
+//!   frame and why commands that would have were skipped, summed by
+//!   `present_report`.
 //! - [`capture`]: `PVI_CAPTURE`, the presented frame written as a PNG
 //!   now and then (`capture_png`), outside the repository.
 //! - `hle`: the console APIs of `vi-hle` the objects call.
@@ -47,6 +52,7 @@ use std::sync::{Mutex, OnceLock};
 use vi_core::RateLimited;
 
 pub(crate) mod bind;
+pub(crate) mod buffer_states;
 pub mod capture;
 pub(crate) mod capture_png;
 pub(crate) mod copy_in;
@@ -64,6 +70,7 @@ pub(crate) mod gpu;
 pub(crate) mod hle;
 pub(crate) mod image_views;
 pub(crate) mod indirect;
+pub(crate) mod indirect_mesh;
 pub(crate) mod layout;
 pub(crate) mod list;
 pub(crate) mod list_commands;
@@ -89,6 +96,8 @@ pub(crate) mod pipeline_build;
 pub(crate) mod pipeline_mesh;
 pub(crate) mod pipeline_state;
 pub(crate) mod present;
+pub(crate) mod present_report;
+pub mod present_trace;
 pub(crate) mod query;
 pub(crate) mod queue;
 pub(crate) mod rectangles;

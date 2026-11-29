@@ -20,7 +20,10 @@
 //! dropped and counted instead: a footprint not aligned as D3D12 asks
 //! (offsets to 512 bytes, rows to 256), past its buffer, in another
 //! format family than its texture (or of a texture held wider), a
-//! subresource the texture lacks, or two buffers.
+//! subresource the texture lacks, two buffers, or a whole-texture copy
+//! between textures of other shapes or typeless format groups (their
+//! uses may differ: a render target is copied to a texture written
+//! through views, an sRGB texture held typeless to a UNORM one).
 //!
 //! The console's memory copy (0x1f0) copies between the homes of the
 //! title buffers holding both ranges; its driver hint (0x328) does
@@ -32,10 +35,11 @@ use std::sync::Arc;
 
 use vi_core::RateLimited;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BOX, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION,
-    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
+    D3D12_BOX, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATES,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
@@ -43,11 +47,13 @@ use crate::breadcrumbs::{CommandKind, ShaderHashes};
 use crate::buffer::BufferHome;
 use crate::submit::Recording;
 use crate::texture::HostTexture;
+use crate::xbox::buffer_states::AfterUse;
 use crate::xbox::formats;
 use crate::xbox::gpu::Gpu;
 use crate::xbox::list::with_recording;
-use crate::xbox::list_commands::DrawState;
+use crate::xbox::list_commands::{DrawState, copy_states};
 use crate::xbox::object::{This, guard};
+use crate::xbox::present_trace::{Outcome, Tex};
 use crate::xbox::resource;
 use crate::xbox::resources::ResourceKey;
 
@@ -102,6 +108,33 @@ pub(crate) enum Dropped {
 fn drop_copy(why: Dropped) {
     if let Some(count) = DROPPED.tick() {
         tracing::warn!(?why, count, "{}", DROPPED.message());
+    }
+}
+
+/// The present trace's name for title resource `this`: its texture's,
+/// none for a buffer.
+fn tex_of(gpu: &Gpu, this: This) -> Tex {
+    if this.is_null() {
+        return Tex::default();
+    }
+    // SAFETY: the title passes live resources of ours.
+    let key = unsafe { resource::resource(this) }.key();
+    let texture = gpu.resources().texture(key);
+    texture.map_or_else(Tex::default, |t| Tex::of(&t))
+}
+
+/// The present trace's name for `end`.
+fn end_tex(end: &End) -> Tex {
+    match end {
+        End::Texture(texture, _) => Tex::of(texture),
+        End::Buffer(..) => Tex::default(),
+    }
+}
+
+/// Notes a copy from `from` to `to` for the present trace, when it is on.
+fn trace_copy(gpu: &Gpu, to: Tex, from: Tex, outcome: Outcome) {
+    if let Some(trace) = gpu.trace() {
+        trace.copy(to, from, outcome);
     }
 }
 
@@ -210,14 +243,16 @@ fn texture_takes(
 }
 
 /// Moves `end`'s texture to `state` in the list, or notes its buffer as
-/// used; false when the texture cannot be moved (counted).
+/// used and puts it in `state` (`crate::xbox::buffer_states`): what the
+/// buffer needs after the copy; `None` when the texture cannot be moved
+/// (counted).
 fn prepare(
     gpu: &Gpu,
     recording: &Recording,
     draw: &mut DrawState,
     end: &End,
     state: D3D12_RESOURCE_STATES,
-) -> bool {
+) -> Option<AfterUse> {
     match end {
         End::Texture(texture, _) => {
             let moved =
@@ -225,13 +260,16 @@ fn prepare(
                     .require(gpu, recording.list(), recording.stamp(), texture, state);
             if let Err(error) = moved {
                 gpu.note_unmade(&error);
-                return false;
+                return None;
             }
-            true
+            Some(AfterUse::none())
         }
         End::Buffer(home, key, _) => {
             draw.touch_copied(*key, home);
-            true
+            Some(
+                draw.buffers
+                    .require(recording.list(), home.resource(), state),
+            )
         }
     }
 }
@@ -241,11 +279,15 @@ fn record_copy(this: This, to: &End, at: [u32; 3], from: &End, source_box: Optio
     // SAFETY: called from list methods with the live list the title passes.
     let gpu = unsafe { crate::xbox::list::body(this) }.device().gpu();
     with_recording(this, |recording, draw| {
-        if !prepare(gpu, recording, draw, from, D3D12_RESOURCE_STATE_COPY_SOURCE)
-            || !prepare(gpu, recording, draw, to, D3D12_RESOURCE_STATE_COPY_DEST)
-        {
+        let Some(read) = prepare(gpu, recording, draw, from, D3D12_RESOURCE_STATE_COPY_SOURCE)
+        else {
             return;
-        }
+        };
+        let Some(written) = prepare(gpu, recording, draw, to, D3D12_RESOURCE_STATE_COPY_DEST)
+        else {
+            read.record(recording.list());
+            return;
+        };
         let (to_at, from_at) = (location(to), location(from));
         let boxed = source_box.as_ref().map(|b| &raw const *b);
         recording.command(CommandKind::Copy, ShaderHashes::default(), |list| {
@@ -264,6 +306,9 @@ fn record_copy(this: This, to: &End, at: [u32; 3], from: &End, source_box: Optio
         });
         drop(core::mem::ManuallyDrop::into_inner(to_at.pResource));
         drop(core::mem::ManuallyDrop::into_inner(from_at.pResource));
+        read.record(recording.list());
+        written.record(recording.list());
+        trace_copy(gpu, end_tex(to), end_tex(from), Outcome::Recorded);
         if let End::Texture(texture, _) = to {
             texture.mark_gpu_written();
         }
@@ -296,7 +341,11 @@ extern "system" fn copy_texture_region(
         let ends = end(gpu, to).and_then(|to| Ok((to, end(gpu, from)?)));
         match ends.and_then(|(to, from)| check(&to, &from).map(|()| (to, from))) {
             Ok((to, from)) => record_copy(this, &to, [x, y, z], &from, boxed.copied()),
-            Err(why) => drop_copy(why),
+            Err(why) => {
+                drop_copy(why);
+                let ends = (tex_of(gpu, to.resource), tex_of(gpu, from.resource));
+                trace_copy(gpu, ends.0, ends.1, Outcome::Dropped);
+            }
         }
     });
 }
@@ -347,17 +396,27 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             return;
         }
         drop_copy(Dropped::Kinds);
+        trace_copy(gpu, tex_of(gpu, dst), tex_of(gpu, src), Outcome::Dropped);
     });
 }
 
 /// Records the copy of texture `from` to texture `to`, whole.
 fn copy_textures(this: This, to: &Arc<HostTexture>, from: &Arc<HostTexture>) {
-    if to.desc() != from.desc() {
-        drop_copy(Dropped::Format);
-        return;
-    }
     // SAFETY: called from list methods with the live list the title passes.
     let gpu = unsafe { crate::xbox::list::body(this) }.device().gpu();
+    if !whole_copy_takes(to.desc(), from.desc()) {
+        if let Some(count) = DROPPED.tick() {
+            let (a, b) = (to.desc(), from.desc());
+            tracing::warn!(
+                count,
+                to = ?(a.Width, a.Height, a.Format.0, a.Flags.0),
+                from = ?(b.Width, b.Height, b.Format.0, b.Flags.0),
+                "a whole-texture copy between textures of other shapes or format groups was dropped"
+            );
+        }
+        trace_copy(gpu, Tex::of(to), Tex::of(from), Outcome::Dropped);
+        return;
+    }
     with_recording(this, |recording, draw| {
         let ends = [
             (from, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -378,8 +437,64 @@ fn copy_textures(this: This, to: &Arc<HostTexture>, from: &Arc<HostTexture>) {
             // in the copy states, on an open list.
             unsafe { list.CopyResource(dst, src) };
         });
+        trace_copy(gpu, Tex::of(to), Tex::of(from), Outcome::Recorded);
         to.mark_gpu_written();
     });
+}
+
+/// The first format of the typeless group DXGI casts `format` within
+/// (the formats a copy may change between), or `format` itself: groups
+/// as `(first, last)`, the typeless format first.
+fn copy_group(format: i32) -> i32 {
+    const GROUPS: [(i32, i32); 23] = [
+        (1, 4),
+        (5, 8),
+        (9, 14),
+        (15, 18),
+        (19, 22),
+        (23, 25),
+        (27, 32),
+        (33, 38),
+        (39, 43),
+        (44, 47),
+        (48, 52),
+        (53, 59),
+        (60, 64),
+        (70, 72),
+        (73, 75),
+        (76, 78),
+        (79, 81),
+        (82, 84),
+        (94, 96),
+        (97, 99),
+        (90, 91),
+        (92, 93),
+        (65, 65),
+    ];
+    match format {
+        87 => 90,
+        88 => 92,
+        _ => GROUPS
+            .iter()
+            .find(|(first, last)| (*first..=*last).contains(&format))
+            .map_or(format, |g| g.0),
+    }
+}
+
+/// Whether D3D12's `CopyResource` copies a texture of `from` to one of
+/// `to` whole: the same dimension, size, mips, samples and layout, and
+/// formats of one typeless group. Their uses (render target, unordered
+/// access) may differ.
+pub(crate) fn whole_copy_takes(to: &D3D12_RESOURCE_DESC, from: &D3D12_RESOURCE_DESC) -> bool {
+    to.Dimension == from.Dimension
+        && to.Width == from.Width
+        && to.Height == from.Height
+        && to.DepthOrArraySize == from.DepthOrArraySize
+        && to.MipLevels == from.MipLevels
+        && to.SampleDesc.Count == from.SampleDesc.Count
+        && to.SampleDesc.Quality == from.SampleDesc.Quality
+        && to.Layout == from.Layout
+        && copy_group(to.Format.0) == copy_group(from.Format.0)
 }
 
 /// The console's `CopyResourceX(dst, src, flags)`.
@@ -420,6 +535,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, bytes: u64, _flag
         }
         with_recording(this, |recording, draw| {
             draw.touch_copied(from_key, &from);
+            let afters = copy_states(recording.list(), draw, to.resource(), from.resource());
             recording.command(CommandKind::Copy, ShaderHashes::default(), |list| {
                 // SAFETY: a copy between live host buffers, inside both
                 // title buffers (checked above), on an open list.
@@ -427,6 +543,9 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, bytes: u64, _flag
                     list.CopyBufferRegion(to.resource(), to_at, from.resource(), from_at, bytes);
                 }
             });
+            for after in afters {
+                after.record(recording.list());
+            }
         });
     });
 }
