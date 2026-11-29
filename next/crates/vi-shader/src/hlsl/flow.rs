@@ -704,10 +704,19 @@ fn copies(cx: &mut Cx<'_>, from: BlockId, to: BlockId) -> Result<Vec<String>, Re
         if cx.is_mask(phi.value) || !cx.is_read(phi.value) {
             continue;
         }
-        if cx.is_mask(arg) {
-            return Err(Refusal::Mask("a mask merged with data"));
-        }
-        let src = cx.val(arg)?;
+        let address = cx
+            .sampler_phis
+            .addresses
+            .get(&phi.value)
+            .and_then(|a| a.get(k))
+            .cloned();
+        let src = if let Some(a) = address {
+            a
+        } else if cx.is_mask(arg) {
+            edge_ballot(cx, from, arg)?
+        } else {
+            cx.val(arg)?
+        };
         pairs.push((cx.name_def(phi.value)?, src));
     }
     if has_join_copies(cx, to) {
@@ -719,6 +728,21 @@ fn copies(cx: &mut Cx<'_>, from: BlockId, to: BlockId) -> Result<Vec<String>, Re
         pairs.push((format!("o{}", to.0), format!("{at}u")));
     }
     Ok(parallel(cx, pairs))
+}
+
+/// A lane mask `arg` that a phi merges with data, as the data the wave
+/// holds at the end of `from`: a ballot of the lanes there, where every
+/// lane with its bit set runs ([`super::lanes::ballot`]). The phi is data
+/// to the structuring stage, which checks the lanes that meet at its
+/// block for paths of different values like any scalar's.
+fn edge_ballot(cx: &mut Cx<'_>, from: BlockId, arg: crate::ir::ValueId) -> Result<String, Refusal> {
+    if cx.block != from {
+        return Err(Refusal::Inconsistent("an edge copy away from its block"));
+    }
+    let guard = cx.guard.take();
+    let b = super::lanes::ballot(cx, arg);
+    cx.guard = guard;
+    b
 }
 
 /// Assignments that all read before any writes.

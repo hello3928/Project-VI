@@ -828,6 +828,130 @@ fn a_gather_writes_four_texels_whatever_channel_it_picks() {
 }
 
 #[test]
+fn a_descriptor_in_the_upper_dwords_of_a_load_is_addressed_from_its_first() {
+    // s_load_dwordx16 s[8:23] from the table at 0x20, then image_sample
+    // v[4:7], v0, s[16:23] (the load's dwords 8-15), s[24:27] with a
+    // fixed sampler: the image's address is the load's plus 32 bytes.
+    const S_LOAD_DWORDX16: u32 = 0x04;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(S_LOAD_DWORDX16, 8, 0, 0x20));
+    for s in 24..28 {
+        a.w(asm::sop1(op::S_MOV_B32, s, int(0)));
+    }
+    a.i(&asm::mimg(op::IMAGE_SAMPLE, 4, 0, 16, 24))
+        .i(&asm::exp_mrt0(4))
+        .end();
+    let t = table_pixel(a.words());
+    assert!(t.source.contains(" + 32u) >> 5)"), "{}", t.source);
+    compile(&t);
+}
+
+#[test]
+fn a_sampler_whose_first_dword_a_path_chooses_is_one_of_two_fixed_samplers() {
+    // s16 is 1 or 2 by a uniform branch, s[17:19] are 0: image_sample
+    // v[4:7], v0, s[8:15], s[16:19] samples with one of two fixed
+    // samplers, the one whose first dword s16 holds.
+    const S_BITCMP1_B32: u32 = 0x0d;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 8, 0, 0x20));
+    for s in 17..20 {
+        a.w(asm::sop1(op::S_MOV_B32, s, int(0)));
+    }
+    a.w(asm::sopc(S_BITCMP1_B32, 0, int(4)))
+        .branch(op::S_CBRANCH_SCC0, "other")
+        .w(asm::sop1(op::S_MOV_B32, 16, int(1)))
+        .branch(op::S_BRANCH, "join")
+        .label("other")
+        .w(asm::sop1(op::S_MOV_B32, 16, int(2)))
+        .label("join")
+        .i(&asm::mimg(op::IMAGE_SAMPLE, 4, 0, 8, 16))
+        .i(&asm::exp_mrt0(4))
+        .end();
+    let t = table_pixel(a.words());
+    assert!(t.source.contains("== 0x00000001u ? vi_hc("), "{}", t.source);
+    let fixed: Vec<_> = t
+        .interface
+        .host_constants
+        .iter()
+        .filter(|c| matches!(c.1, HostConstant::ImmediateSampler(_)))
+        .collect();
+    assert_eq!(fixed.len(), 2, "{:?}", t.interface.host_constants);
+    compile(&t);
+}
+
+/// A pixel program with a view table at user data 0 and a sampler table
+/// at 2, sampling the view s[24:31] with the sampler s[16:19] that a
+/// uniform branch loads from entry 2 or, as dwords 4-7 of an x8 load,
+/// entry 5 of the sampler table.
+fn sampler_by_path() -> Result<Translation, Refusal> {
+    const S_BITCMP1_B32: u32 = 0x0d;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 3, int(0)))
+        .w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 24, 0, 0x20))
+        .w(asm::sopc(S_BITCMP1_B32, 0, int(4)))
+        .branch(op::S_CBRANCH_SCC0, "other")
+        .i(&asm::smem(op::S_LOAD_DWORDX4, 16, 2, 0x20))
+        .branch(op::S_BRANCH, "join")
+        .label("other")
+        .i(&asm::smem(op::S_LOAD_DWORDX8, 12, 2, 0x40))
+        .label("join")
+        .i(&asm::mimg(op::IMAGE_SAMPLE, 4, 0, 24, 16))
+        .i(&asm::exp_mrt0(4))
+        .end();
+    let table = |slot: u8, user_data: u8| RootParam {
+        kind: RootKind::Table,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot,
+    };
+    let p = NativeProgram {
+        stage: HwStage::Ps,
+        wave: WaveSize::Wave32,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: vec![table(0, 0), table(1, 2)],
+        resources: vec![crate::container::UsedResource {
+            class: crate::container::ResourceClass::Sampler,
+            root: RootKind::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 16,
+            dwords: 4,
+            user_data: 2,
+            slot: 1,
+        }],
+        io: StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 2,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+    };
+    let outputs = [signature("SV_Target", 0, 64, 3)];
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    translate(&p, sigs, &Options::default())
+}
+
+#[test]
+fn a_sampler_a_path_loads_from_one_of_two_entries_is_the_tables_at_that_entry() {
+    let t = sampler_by_path().expect("translates");
+    // The phis carry the heap address of the entry each path loads.
+    assert!(t.source.contains("vi_sampler_slot(("), "{}", t.source);
+    assert!(t.source.contains(" + 16u)"), "{}", t.source);
+    compile(&t);
+}
+
+#[test]
 fn sixteen_bit_addresses_unpack_and_residency_reads_as_resident() {
     // image_sample v[4:8], v0, s[8:15], s[16:19] a16 tfe: (u, v) as two
     // halves of v0, the residency code in v8; exp mrt0 v5-v8.
@@ -856,6 +980,34 @@ fn sixteen_bit_addresses_unpack_and_residency_reads_as_resident() {
     let t = table_pixel(a.words());
     assert!(t.source.contains(" << 16) >> 16)"), "{}", t.source);
     compile(&t);
+}
+
+#[test]
+fn a_typed_store_of_fewer_channels_keeps_the_elements_others() {
+    // buffer_store_format_x / xy / xyz v[4:6], v0, s[8:11] offen: the
+    // channels past the op's are the element's own, loaded first.
+    for (opcode, kept) in [(0x04u32, 3usize), (0x05, 2), (0x06, 1)] {
+        let mut a = Asm::new();
+        a.w(asm::sop1(op::S_MOV_B32, 1, int(0)))
+            .i(&asm::smem(op::S_LOAD_DWORDX4, 8, 0, 0x20));
+        for k in 4..7 {
+            a.w(asm::vop1(op::V_MOV_B32, k, int(1)));
+        }
+        a.i(&asm::mubuf(opcode, 4, 0, 8, NULL)).end();
+        let t = table_pixel(a.words());
+        assert!(t.source.contains("= vi_typed_load("), "{}", t.source);
+        let store = t
+            .source
+            .lines()
+            .find(|l| l.contains("vi_typed_store(") && !l.contains("void"))
+            .unwrap_or_default();
+        assert_eq!(
+            store.matches(".w").count() + store.matches(".z").count() + store.matches(".y").count(),
+            kept,
+            "{store}"
+        );
+        compile(&t);
+    }
 }
 
 #[test]

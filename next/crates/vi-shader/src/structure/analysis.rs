@@ -8,11 +8,11 @@ use std::collections::{HashMap, HashSet};
 
 use super::bools::{Atom, Bool, Bools};
 use super::{
-    BranchKind, Discard, LaneBlock, LaneExit, MAX_ROUNDS, StructureError, Structured, discard,
-    lanes, loops,
+    BranchKind, Discard, JoinCopy, LaneBlock, LaneExit, LoopInfo, MAX_ROUNDS, StructureError,
+    Structured, discard, lanes, loops,
 };
 use crate::cfg::{BlockId, Cfg};
-use crate::ir::{BranchOn, Ir, OpRef, Reg, Terminator, ValueId};
+use crate::ir::{BranchOn, Ir, OpClass, OpRef, Reg, Terminator, ValueId};
 use crate::isa::{Program, WaveSize};
 
 /// A lane mask by the values of its low and high dword (the low one twice
@@ -27,12 +27,44 @@ pub(super) struct MaskVal {
     pub derived: bool,
 }
 
+impl MaskVal {
+    /// Whether the value is data: not derived, and no constant mask
+    /// (every lane or none).
+    pub fn data(self) -> bool {
+        !self.derived && self.bits != Bool::TRUE && self.bits != Bool::FALSE
+    }
+}
+
 /// A mask merged at a loop header, taken to be `bits` (what enters the
-/// loop) until the back edges are checked.
+/// loop) until the back edges are checked; `derived` as the
+/// [`MaskVal`]'s, `masks` whether every value entering is a mask or a
+/// constant one. A loop counter ([`Forced::Counter`]) has one too, with
+/// `counter` set: its back edges are checked only for a derived mask.
 pub(super) struct Hypothesis {
     pub block: BlockId,
     pub key: Key,
     pub bits: Bool,
+    pub derived: bool,
+    pub masks: bool,
+    pub counter: bool,
+}
+
+/// What a loop header's value is taken to be once its back edges showed
+/// that it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Forced {
+    /// A lane mask of its own ([`Atom::LoopPhi`]): a mask entering the
+    /// loop or coming back on a back edge is derived.
+    Mask,
+    /// Data while no derived mask comes back: what enters the loop is a
+    /// constant mask, and what comes back is not a mask (a loop counter
+    /// that starts at 0).
+    Counter,
+    /// Data for good: a derived mask merged with data ([`MaskVal::data`])
+    /// that a read needs as the register the wave holds, or a mask joined
+    /// where lanes that took different paths meet, taken from the wave
+    /// ([`JoinCopy`]).
+    Data,
 }
 
 pub(super) struct Analysis<'a> {
@@ -42,8 +74,9 @@ pub(super) struct Analysis<'a> {
     pub wave64: bool,
     pub b: Bools,
     pub memo: HashMap<Key, MaskVal>,
-    /// Loop masks (low dwords) known to change: atoms of their own.
-    pub forced: HashSet<ValueId>,
+    /// Loop header values (low dwords) known to change: masks with atoms
+    /// of their own, or data.
+    pub forced: HashMap<ValueId, Forced>,
     pub hypotheses: Vec<Hypothesis>,
     /// Reverse post-order index per block; `usize::MAX` if unreachable.
     pub order: Vec<usize>,
@@ -58,6 +91,10 @@ pub(super) struct Analysis<'a> {
     /// Masks merged at divergent joins, with the lanes where a lane's own
     /// value can differ from its wave's ([`super::stale`]).
     pub stale_masks: Vec<(BlockId, Key, Bool)>,
+    /// Phis (low dwords) that merge a derived mask with data.
+    pub mixed: HashSet<ValueId>,
+    /// Phis to take as data in the next round, where a refusal names them.
+    pub retry: Vec<ValueId>,
 }
 
 pub(super) fn block_id(i: usize) -> BlockId {
@@ -67,23 +104,110 @@ pub(super) fn block_id(i: usize) -> BlockId {
 pub(super) fn run(program: &Program, cfg: &Cfg, ir: &Ir) -> Result<Structured, StructureError> {
     check_reducible(cfg)?;
     let kills = discard::find(program, ir);
-    let mut forced = HashSet::new();
+    let mut forced = HashMap::new();
     // Each round starts again from the program, but keeps the diagrams
     // and their caches: a node is the same function in every round, so
     // what a round recomputes is mostly found in the caches.
     let mut bools = Bools::new();
+    let mut wave_joins: Vec<JoinCopy> = Vec::new();
+    let mut mixed = HashSet::new();
     for round in 1..=MAX_ROUNDS {
         let mut a = Analysis::new(program, cfg, ir, forced.clone(), bools);
         a.kills.clone_from(&kills);
-        a.pass()?;
-        let changed = a.verify()?;
-        if changed.is_empty() {
-            return a.finish(round);
+        a.mixed.clone_from(&mixed);
+        let passed = a.pass();
+        mixed.extend(a.mixed.iter().copied());
+        if let Err(e) = passed {
+            let again = |v: &ValueId| forced.get(v) == Some(&Forced::Data);
+            if a.retry.is_empty() || a.retry.iter().any(again) {
+                return Err(e);
+            }
+            forced.extend(a.retry.iter().map(|&v| (v, Forced::Data)));
+            bools = a.b;
+            continue;
         }
-        forced.extend(changed);
+        let changed = a.verify()?;
+        mixed.extend(a.mixed.iter().copied());
+        if changed.is_empty() {
+            let mut stale = Vec::new();
+            match a.finish(round, &wave_joins, &mut stale) {
+                Err(StructureError::DivergentMaskJoin { block, read }) => {
+                    let joins = wave_masks(cfg, ir, &stale, block, &forced)?
+                        .ok_or(StructureError::DivergentMaskJoin { block, read })?;
+                    for (k, j) in joins {
+                        forced.insert(k, Forced::Data);
+                        wave_joins.push(j);
+                    }
+                    bools = Bools::new();
+                    continue;
+                }
+                r => return r,
+            }
+        }
+        // A counter may become a mask or data later; the others stay.
+        for (v, f) in changed {
+            if forced.get(&v).is_none_or(|&f| f == Forced::Counter) {
+                forced.insert(v, f);
+            }
+        }
         bools = a.b;
     }
     Err(StructureError::NoConvergence)
+}
+
+/// The masks joined at `block` whose lanes can differ from the wave's
+/// ([`Analysis::stale_masks`]), to take from the wave as data instead: the
+/// low dword to force to data, and the copies of both dwords. `None`
+/// where one is EXEC, is taken already, or the lanes meeting at `block`
+/// cannot read the wave's copy (an edge into it goes back, or leaves a
+/// loop, where the last path the wave ran is not the latest in order).
+fn wave_masks(
+    cfg: &Cfg,
+    ir: &Ir,
+    stale: &[(BlockId, Key, Bool)],
+    block: BlockId,
+    forced: &HashMap<ValueId, Forced>,
+) -> Result<Option<Vec<(ValueId, JoinCopy)>>, StructureError> {
+    let mut order = vec![usize::MAX; cfg.blocks().len()];
+    for (i, b) in cfg.reverse_post_order().iter().enumerate() {
+        order[b.index()] = i;
+    }
+    let loops = loops::find(cfg, ir)?;
+    let inside = |l: &LoopInfo, b: BlockId| l.blocks.binary_search(&b).is_ok();
+    let blk = ir.block(block).ok_or(StructureError::Inconsistent)?;
+    let entered = blk.preds.iter().all(|&p| {
+        order.get(p.index()) < order.get(block.index())
+            && loops.iter().all(|l| inside(l, p) == inside(l, block))
+    });
+    if !entered {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for &(_, key, _) in stale.iter().filter(|s| s.0 == block) {
+        let exec = [key.0, key.1]
+            .iter()
+            .any(|&v| ir.value(v).is_none_or(|i| i.reg.is_exec()));
+        if exec || forced.contains_key(&key.0) {
+            return Ok(None);
+        }
+        out.push((
+            key.0,
+            JoinCopy {
+                block,
+                value: key.0,
+            },
+        ));
+        if key.1 != key.0 {
+            out.push((
+                key.1,
+                JoinCopy {
+                    block,
+                    value: key.1,
+                },
+            ));
+        }
+    }
+    Ok((!out.is_empty()).then_some(out))
 }
 
 /// Every edge to a block no later in reverse post-order must go to a
@@ -109,7 +233,7 @@ impl<'a> Analysis<'a> {
         program: &'a Program,
         cfg: &'a Cfg,
         ir: &'a Ir,
-        forced: HashSet<ValueId>,
+        forced: HashMap<ValueId, Forced>,
         b: Bools,
     ) -> Self {
         let n = cfg.blocks().len();
@@ -133,6 +257,8 @@ impl<'a> Analysis<'a> {
             guards: vec![Vec::new(); n],
             kills: HashSet::new(),
             stale_masks: Vec::new(),
+            mixed: HashSet::new(),
+            retry: Vec::new(),
         }
     }
 
@@ -265,7 +391,7 @@ impl<'a> Analysis<'a> {
                 let any = on == BranchOn::Vccnz;
                 let m = self.mask(key)?;
                 if m.derived {
-                    self.any_branch(b, m.bits, any, exec)?
+                    self.any_branch(b, (m.bits, key), any, exec)?
                 } else {
                     let zero = self.b.atom(Atom::Zero(cond[0]))?;
                     let when = if any { self.b.not(zero)? } else { zero };
@@ -283,8 +409,8 @@ impl<'a> Analysis<'a> {
             }
             BranchOn::Scc0 | BranchOn::Scc1 => {
                 let set = on == BranchOn::Scc1;
-                if let Some((m, means_any)) = self.scc_mask(cond[0])? {
-                    self.any_branch(b, m, set == means_any, exec)?
+                if let Some((m, means_any, k)) = self.scc_mask(cond[0])? {
+                    self.any_branch(b, (m, k), set == means_any, exec)?
                 } else {
                     let scc = self.scc_atom(cond[0])?;
                     let when = if set { scc } else { self.b.not(scc)? };
@@ -314,7 +440,7 @@ impl<'a> Analysis<'a> {
     fn any_branch(
         &mut self,
         block: BlockId,
-        mask: Bool,
+        (mask, tested): (Bool, Key),
         any: bool,
         exec: Key,
     ) -> Result<(Bool, BranchKind), StructureError> {
@@ -327,6 +453,31 @@ impl<'a> Analysis<'a> {
         let set = self.b.and(active, mask)?;
         let unset = self.b.not(mask)?;
         let clear = self.b.and(active, unset)?;
+        // A mask within the EXEC the branch reads (a compare under it)
+        // holds no lane that is not running. Any other may hold lanes
+        // outside EXEC, or of the wave's lanes elsewhere; a wave running
+        // here meets the uniform conditions of getting here.
+        let within = self.b.implies(mask, exec_bits)?;
+        let here = self.b.exists_lane(active)?;
+        let idle = self.b.not(active)?;
+        let idle = self.b.and(idle, here)?;
+        let outside = self.b.and(mask, idle)?;
+        if !within && outside != Bool::FALSE && clear != Bool::FALSE {
+            // Lanes not running here can hold the mask's lanes, so the
+            // wave can take the path of some lane set with lanes running
+            // whose own bit is clear. Each lane going by its own bit is
+            // exact only if that path drops those lanes from EXEC before
+            // anything runs in them.
+            if self.drops_first(block, any, clear)? {
+                return Ok((pick(self, mask)?, BranchKind::Lane));
+            }
+            // A mask merged with data is tested as the register the wave
+            // holds: data, a uniform test.
+            if self.mixed.contains(&tested.0) {
+                self.retry.push(tested.0);
+            }
+            return Err(StructureError::MaskTestOutside(block));
+        }
         let some_set = self.b.exists_lane(set)?;
         let some_clear = self.b.exists_lane(clear)?;
         if self.b.and(some_set, some_clear)? == Bool::FALSE {
@@ -336,16 +487,62 @@ impl<'a> Analysis<'a> {
         Ok((pick(self, wave)?, BranchKind::WaveAny { mask }))
     }
 
+    /// Whether the successor of `block` the wave takes where some lane of
+    /// the tested mask is set (the branch's target if `any`, else its
+    /// fall-through) writes EXEC without the lanes `lanes` before
+    /// anything reads EXEC there: only scalar ops that do not read it come
+    /// first, and the write saves no copy of it.
+    fn drops_first(
+        &mut self,
+        block: BlockId,
+        any: bool,
+        lanes: Bool,
+    ) -> Result<bool, StructureError> {
+        let ir = self.ir;
+        let b = ir.block(block).ok_or(StructureError::Inconsistent)?;
+        let Terminator::Branch {
+            taken, not_taken, ..
+        } = b.terminator
+        else {
+            return Ok(false);
+        };
+        let path = if any { taken } else { not_taken };
+        let ops = &ir.block(path).ok_or(StructureError::Inconsistent)?.ops;
+        for op in ops {
+            let reads = ir.reads(op).iter().any(|u| u.reg.is_exec());
+            let Some(lo) = ir.write(op, Reg::EXEC_LO) else {
+                let scalar = matches!(op.class, OpClass::Scalar | OpClass::ScalarMemory);
+                if reads || !scalar {
+                    return Ok(false);
+                }
+                continue;
+            };
+            let saves = ir
+                .writes(op)
+                .iter()
+                .any(|w| !w.reg.is_exec() && w.reg != Reg::SCC);
+            if saves && reads {
+                return Ok(false);
+            }
+            let key = self.exec_key(lo, ir.write(op, Reg::EXEC_HI));
+            let bits = self.mask(key)?.bits;
+            return Ok(self.b.and(bits, lanes)? == Bool::FALSE);
+        }
+        Ok(false)
+    }
+
     /// Checks each loop-mask hypothesis on its back edges; returns the
     /// masks (low dwords) that change.
-    fn verify(&mut self) -> Result<Vec<ValueId>, StructureError> {
+    fn verify(&mut self) -> Result<Vec<(ValueId, Forced)>, StructureError> {
         let mut changed = Vec::new();
         let mut i = 0;
         // Checking a back edge can evaluate masks at other headers, which
         // add hypotheses; each key is evaluated once, so the list is
         // bounded by the number of phis.
         while i < self.hypotheses.len() {
-            let Hypothesis { block, key, bits } = self.hypotheses[i];
+            let h = &self.hypotheses[i];
+            let (block, key, bits) = (h.block, h.key, h.bits);
+            let (derived, masks, counter) = (h.derived, h.masks, h.counter);
             i += 1;
             let preds = self
                 .ir
@@ -358,11 +555,27 @@ impl<'a> Analysis<'a> {
                     continue;
                 }
                 let arg = self.phi_arg_key(block, key, k)?;
-                let value = self.mask(arg)?.bits;
+                let value = self.mask(arg)?;
+                if counter {
+                    if value.derived {
+                        changed.push((key.0, Forced::Mask));
+                        break;
+                    }
+                    continue;
+                }
                 let cond = self.edge(p, block)?;
-                let same = self.b.iff(value, bits)?;
+                let same = self.b.iff(value.bits, bits)?;
                 if !self.b.implies(cond, same)? {
-                    changed.push(key.0);
+                    let f = if derived || value.derived {
+                        let exec = self.ir.value(key.0).map(|v| v.reg) == Some(Reg::EXEC_LO);
+                        if !exec && (!masks || value.data()) {
+                            self.mixed.insert(key.0);
+                        }
+                        Forced::Mask
+                    } else {
+                        Forced::Counter
+                    };
+                    changed.push((key.0, f));
                     break;
                 }
             }
@@ -476,14 +689,23 @@ impl<'a> Analysis<'a> {
         })
     }
 
-    fn finish(mut self, rounds: usize) -> Result<Structured, StructureError> {
+    /// The structured form, with the masks joins take from the wave
+    /// (`wave`); `stale` gets the masks joined where lanes that took
+    /// different paths meet, for a refusal to name.
+    fn finish(
+        mut self,
+        rounds: usize,
+        wave: &[JoinCopy],
+        stale: &mut Vec<(BlockId, Key, Bool)>,
+    ) -> Result<Structured, StructureError> {
         self.evaluate_vector_masks()?;
         let first = self.derived();
         self.evaluate_join_masks(&first)?;
         let derived = self.derived();
         let loops = loops::find(self.cfg, self.ir)?;
         let loops = self.mark_divergent_loops(loops)?;
-        let (mut loop_exits, join_copies) = self.check_stale(&derived, &loops)?;
+        stale.clone_from(&self.stale_masks);
+        let (mut loop_exits, join_copies) = self.check_stale(&derived, &loops, wave)?;
         loop_exits.sort_unstable_by_key(|e| (e.header, e.value));
         let waterfalls = loops::waterfalls(self.program, self.ir, &loops);
         let lane_ops = lanes::find(self.program, self.ir, &derived)?;

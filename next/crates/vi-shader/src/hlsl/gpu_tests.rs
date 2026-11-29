@@ -1013,6 +1013,47 @@ fn a_scalar_left_by_a_divergent_loop_is_the_waves_last_iteration() {
     );
 }
 
+/// In the lanes with `3 < (a & 7)`, a loop of four iterations whose
+/// counter (s8) starts at 0 and is compared with 0 (`s_cmp_eq_u32`, a
+/// mask test's form on a 32-lane wave): v5 is the sum of the counts past
+/// the first, 6; the other lanes keep 0.
+fn counter_tested_with_zero() -> Vec<u32> {
+    const V_CMP_LT_U32: u32 = 0xc1;
+    const V_ADD_NC_U32: u32 = 0x25;
+    let mut a = Asm::new();
+    a.w(asm::vop2(0x1b, 2, int(7), 2))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(0)))
+        .w(asm::sop1(op::S_MOV_B32, 6, EXEC))
+        .w(asm::vopc(V_CMP_LT_U32, int(3), 2))
+        .w(asm::sop2(0x0e, EXEC, EXEC, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::sop1(op::S_MOV_B32, 8, int(0)))
+        .label("loop")
+        .w(asm::sopc(op::S_CMP_EQ_U32, 8, int(0)))
+        .branch(op::S_CBRANCH_SCC1, "skip")
+        .w(asm::vop2(V_ADD_NC_U32, 5, 8, 5))
+        .label("skip")
+        .w(asm::sop2(op::S_ADD_U32, 8, 8, int(1)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(4)))
+        .branch(op::S_CBRANCH_SCC1, "loop")
+        .label("end")
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 6));
+    a.words()
+}
+
+#[test]
+fn a_loop_counter_compared_with_zero_matches_the_console_on_the_gpu() {
+    let model: Model = |a, _, _, _| Some(if a & 7 > 3 { 6 } else { 0 });
+    check(
+        "counter tested with zero, wave32",
+        &counter_tested_with_zero(),
+        WaveSize::Wave32,
+        &[ints(111), ints(112), ints(113)],
+        model,
+        Options::default(),
+    );
+}
+
 /// The low dword of the ballot of `a < b` over the 32 lanes from `first`.
 fn less_ballot(first: usize) -> u32 {
     let (fa, fb) = (floats(), floats().into_iter().rev().collect::<Vec<_>>());
@@ -1250,4 +1291,234 @@ fn group_shared_memory_matches_the_console_on_the_gpu() {
         |_, _, _, i| Some(ints(41)[(i + 1) % LANES]),
         Options::default(),
     );
+}
+
+/// Where bit 0 of title dword 256 is set, s10 (s[10:11] on a 64-lane
+/// wave) gets the mask of the lanes with `3 < (a & 7)`, else dwords
+/// 256-257 as data; v5 reads `read` after the join.
+fn mask_or_data(wave64: bool, read: u32) -> Vec<u32> {
+    const V_CMP_LT_U32: u32 = 0xc1;
+    const S_BITCMP1_B32: u32 = 0x0d;
+    let (load, mov) = if wave64 {
+        (S_LOAD_DWORD + 1, op::S_MOV_B64)
+    } else {
+        (S_LOAD_DWORD, op::S_MOV_B32)
+    };
+    let mut a = Asm::new();
+    a.i(&asm::smem(load, 8, 0, 1024))
+        .w(asm::sopp(op::S_WAITCNT, 0))
+        .w(asm::vop2(0x1b, 2, int(7), 2))
+        .w(asm::vopc(V_CMP_LT_U32, int(3), 2))
+        .w(asm::sopc(S_BITCMP1_B32, 8, int(0)))
+        .branch(op::S_CBRANCH_SCC0, "data")
+        .w(asm::sop1(mov, 10, VCC))
+        .branch(op::S_BRANCH, "join")
+        .label("data")
+        .w(asm::sop1(mov, 10, 8))
+        .label("join")
+        .w(asm::vop1(op::V_MOV_B32, 5, read));
+    a.words()
+}
+
+/// [`mask_or_data`]'s s10, tested against 0 (`s_cmp_lg_u32`) in the
+/// lanes with `(b & 1) == 1`: v5 is 1 where the wave's s10 is not 0.
+fn mask_or_data_tested() -> Vec<u32> {
+    const S_CMP_LG_U32: u32 = 0x07;
+    let mut a = Asm::new();
+    a.i(&mask_or_data(false, 10))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(0)))
+        .w(asm::vop2(0x1b, 3, int(1), 3))
+        .w(asm::sop1(op::S_MOV_B32, 6, EXEC))
+        .i(&asm::vop3(op::V_CMP_EQ_U32, 12, [int(1), v(3), 0]))
+        .w(asm::sop2(0x0e, EXEC, EXEC, 12))
+        .w(asm::sopc(S_CMP_LG_U32, 10, int(0)))
+        .branch(op::S_CBRANCH_SCC0, "skip")
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)))
+        .label("skip")
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 6));
+    a.words()
+}
+
+#[test]
+fn a_mask_merged_with_data_tested_against_zero_is_the_waves_register_on_the_gpu() {
+    // The lanes running the test are not all of the mask's: as a lane
+    // mask, only the wave's register can decide it.
+    let ins = || [ints(131), ints(132), ints(133)];
+    let odd: Model = |_, b, _, _| Some(b & 1);
+    for (word, model) in [(3, odd), (2, odd), (0, |_, _, _, _| Some(0))] {
+        check_with(
+            &format!("mask merged with data tested, dword {word}"),
+            &mask_or_data_tested(),
+            WaveSize::Wave32,
+            (&ins(), &[(256, word), (257, 0)]),
+            model,
+            Options::default(),
+        );
+    }
+}
+
+/// The ballot of `3 < (a & 7)` over the 32 lanes from `first`.
+fn above3_ballot(first: usize) -> u32 {
+    (0..32)
+        .filter(|&k| ints(131)[first + k] & 7 > 3)
+        .map(|k| 1u32 << k)
+        .sum()
+}
+
+#[test]
+fn a_mask_merged_with_data_is_the_waves_register_on_the_gpu() {
+    let ins = || [ints(131), ints(132), ints(133)];
+    let runs: [(&str, bool, u32, u32, Model); 6] = [
+        ("wave32 mask", false, 10, 3, |_, _, _, i| {
+            Some(above3_ballot(i & !31))
+        }),
+        ("wave32 data", false, 10, 2, |_, _, _, _| Some(2)),
+        ("split wave64 mask, low", true, 10, 3, |_, _, _, _| {
+            Some(above3_ballot(0))
+        }),
+        ("split wave64 mask, high", true, 11, 3, |_, _, _, _| {
+            Some(above3_ballot(32))
+        }),
+        ("split wave64 data, low", true, 10, 2, |_, _, _, _| Some(2)),
+        ("split wave64 data, high", true, 11, 2, |_, _, _, _| {
+            Some(0x1234_5678)
+        }),
+    ];
+    for (name, wave64, read, word, model) in runs {
+        let wave = if wave64 {
+            WaveSize::Wave64
+        } else {
+            WaveSize::Wave32
+        };
+        check_with(
+            &format!("mask merged with data, {name}"),
+            &mask_or_data(wave64, read),
+            wave,
+            (&ins(), &[(256, word), (257, 0x1234_5678)]),
+            model,
+            Options::default(),
+        );
+    }
+}
+
+/// VCC is `3 < (a & 7)`; in an `if` of the lanes with `(b & 1) == odd`
+/// it becomes `(a & 7) < 6`, which the compare clears in the lanes that
+/// skip it; after the join v5 is each lane's bit of the wave's VCC.
+fn vcc_joined(odd: i32) -> Vec<u32> {
+    const V_CMP_LT_U32: u32 = 0xc1;
+    const V_CMP_GT_U32: u32 = 0xc4;
+    let mut a = Asm::new();
+    a.w(asm::vop2(0x1b, 2, int(7), 2))
+        .w(asm::vop2(0x1b, 3, int(1), 3))
+        .w(asm::vop1(op::V_MOV_B32, 6, int(1)))
+        .w(asm::vopc(V_CMP_LT_U32, int(3), 2))
+        .i(&asm::vop3(op::V_CMP_EQ_U32, 8, [int(odd), v(3), 0]))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B32, 10, 8))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::vopc(V_CMP_GT_U32, int(6), 2))
+        .label("end")
+        .w(asm::sop2(op::S_OR_B32, EXEC, EXEC, 10))
+        .w(asm::vop2(op::V_CNDMASK_B32, 5, int(0), 6));
+    a.words()
+}
+
+#[test]
+fn a_mask_joined_from_divergent_paths_is_the_waves_register_on_the_gpu() {
+    let ins = || [ints(141), ints(142), ints(143)];
+    for wave in ints(142).chunks(32) {
+        let odd = wave.iter().filter(|b| *b & 1 == 1).count();
+        assert!(odd > 0 && odd < 32, "each wave diverges");
+    }
+    // Some lane of each wave is odd: the wave ran the `if`.
+    let model: Model = |a, b, _, _| Some(u32::from(b & 1 == 1 && a & 7 < 6));
+    check(
+        "vcc joined, the if ran",
+        &vcc_joined(1),
+        WaveSize::Wave32,
+        &ins(),
+        model,
+        Options::default(),
+    );
+    // No lane is 2: the wave skipped the `if` and kept its VCC.
+    let model: Model = |a, _, _, _| Some(u32::from(a & 7 > 3));
+    check(
+        "vcc joined, the if skipped",
+        &vcc_joined(2),
+        WaveSize::Wave32,
+        &ins(),
+        model,
+        Options::default(),
+    );
+}
+
+/// The mask `m` of the lanes with `3 < (a & 7)` is saved (s10), and EXEC
+/// narrowed to the others; a mask op on `m` (`s_and s12, s10, s10`) then
+/// tests whether some lane of the wave, running or not, is in it, and on
+/// that path `then` runs before v5 is set to 1 in the lanes EXEC holds.
+fn mask_test_outside_exec(wave64: bool, then: u32) -> Vec<u32> {
+    const V_CMP_LT_U32: u32 = 0xc1;
+    let (mov, and, andn2) = if wave64 {
+        (op::S_MOV_B64, op::S_AND_B64, op::S_ANDN2_B64)
+    } else {
+        (op::S_MOV_B32, 0x0e, 0x14)
+    };
+    let mut a = Asm::new();
+    a.w(asm::vop2(0x1b, 2, int(7), 2))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(0)))
+        .w(asm::sop1(mov, 6, EXEC))
+        .w(asm::vopc(V_CMP_LT_U32, int(3), 2))
+        .w(asm::sop1(mov, 10, VCC))
+        .w(asm::sop2(andn2, EXEC, EXEC, 10))
+        .w(asm::sop2(and, 12, 10, 10))
+        .branch(op::S_CBRANCH_SCC0, "skip")
+        .w(then)
+        .w(asm::vop1(op::V_MOV_B32, 5, int(1)))
+        .label("skip")
+        .w(asm::sop1(mov, EXEC, 6));
+    a.words()
+}
+
+#[test]
+fn a_mask_test_of_lanes_outside_exec_matches_the_console_where_its_path_drops_the_others() {
+    // The path sets EXEC to the mask's lanes first: the lanes running
+    // with their bit clear never run it, so each lane goes by its own bit.
+    let model: Model = |a, _, _, _| Some(u32::from(a & 7 > 3));
+    let ins = || [ints(121), ints(122), ints(123)];
+    for (name, wave, wave64) in [
+        ("mask test outside exec, wave32", WaveSize::Wave32, false),
+        (
+            "mask test outside exec, split wave64",
+            WaveSize::Wave64,
+            true,
+        ),
+    ] {
+        let mov = if wave64 { op::S_MOV_B64 } else { op::S_MOV_B32 };
+        let body = mask_test_outside_exec(wave64, asm::sop1(mov, EXEC, 10));
+        check(name, &body, wave, &ins(), model, Options::default());
+    }
+}
+
+#[test]
+fn a_mask_test_of_lanes_outside_exec_is_refused_where_its_path_keeps_the_others() {
+    // A vector op first runs in the lanes EXEC holds, whose own bit is
+    // clear: no host lane can know the wave's choice.
+    let nop = asm::vop1(op::V_MOV_B32, 7, int(0));
+    for (wave, wave64) in [(WaveSize::Wave32, false), (WaveSize::Wave64, true)] {
+        let p = compute(
+            lanes_program(&mask_test_outside_exec(wave64, nop)),
+            wave,
+            64,
+            0,
+        );
+        let r = translate(&p, Signatures::default(), &Options::default());
+        assert!(
+            matches!(
+                r,
+                Err(super::Refusal::Structure(
+                    crate::structure::StructureError::MaskTestOutside(_)
+                ))
+            ),
+            "{r:?}"
+        );
+    }
 }

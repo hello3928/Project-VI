@@ -8,12 +8,21 @@
 //! operation) becomes a branch on the lane's own bit where that is exact:
 //! for EXEC tests, and where every active lane would decide alike. Where
 //! it is not, the branch stays wave-wide ([`BranchKind::WaveAny`]), which
-//! depends on the wave's lanes. A vector op keeps a guard (its EXEC) only
+//! depends on the wave's lanes. A mask that can hold lanes not running
+//! (outside EXEC, or elsewhere) decides a wave-wide test the host cannot
+//! make: such a branch goes by the lane's own bit only where the path the
+//! wave takes drops the running lanes whose bit is clear from EXEC first,
+//! and is refused otherwise. A vector op keeps a guard (its EXEC) only
 //! where a lane can reach it with its EXEC bit clear ([`LaneBlock::guards`]).
 //!
 //! Masks merged at a loop header are taken to be what enters the loop,
 //! and checked on every back edge; one that changes becomes an atom of its
-//! own ([`Atom::LoopPhi`]), and the analysis runs again. Waterfall loops
+//! own ([`Atom::LoopPhi`]), and the analysis runs again, unless no derived
+//! mask enters or comes back (a loop counter that starts at 0), which is
+//! data. A phi that merges a derived mask with data is a mask of lane
+//! bits until a refusal needs it as the register the wave holds; the
+//! analysis then runs again with it as data, as for a mask joined where
+//! lanes from different paths meet (below). Waterfall loops
 //! (`v_readfirstlane_b32` and a compare with each lane's own value) are
 //! recognised ([`Waterfall`]). Operations whose result depends on how lanes
 //! are laid out in a wave (ballots, lane reads, DPP and permutes, LDS) are
@@ -31,7 +40,9 @@
 //! of a lane that left last ([`LoopExit`]). A scalar merged where lanes
 //! meet and read where a lane's copy differs becomes, in every lane, the
 //! wave's: the copy of a lane that came by the last path the wave ran
-//! ([`JoinCopy`]). Irreducible control flow is refused too.
+//! ([`JoinCopy`]); so does a mask other than EXEC joined there, taken as
+//! data (each path's value a ballot where it is a lane mask), with the
+//! analysis run again. Irreducible control flow is refused too.
 //!
 //! A pixel's discard (the live mask narrowed, then an exit when no lane is
 //! left) keeps its lanes running, to be discarded by the host at that
@@ -292,6 +303,11 @@ pub enum StructureError {
         /// What reads it.
         read: StaleRead,
     },
+    /// A branch on whether a mask has a lane set, where lanes not running
+    /// can hold its lanes, and the path the wave then takes keeps running
+    /// lanes whose own bit is clear in EXEC.
+    #[error("a mask test at block {0:?} counts lanes not running, and its path keeps others")]
+    MaskTestOutside(BlockId),
     /// The IR and its graph disagree; a bug.
     #[error("the IR does not match its graph")]
     Inconsistent,
