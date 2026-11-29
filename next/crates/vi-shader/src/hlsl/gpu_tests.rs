@@ -9,8 +9,9 @@
 
 use super::gpu_host::{TITLE_BASE, TITLE_BYTES, host};
 use super::tests::{
-    DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, S_LOAD_DWORD, compile, compute, ds,
-    joined_scalar_body, lanes_program, ok, shared_tail_body, vop1_dpp,
+    DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, S_LOAD_DWORD, S_LSHR_B32, compile,
+    compute, ds, joined_scalar_body, joined_scalar_body64, lanes_program, ok, shared_tail_body,
+    vop1_dpp,
 };
 use super::{HostWave, Options, Signatures, translate};
 use crate::asm::{self, Asm, EXEC, LITERAL, VCC, int, op, v};
@@ -979,19 +980,24 @@ fn lane_reads_in_a_lane_branch_of_a_split_wave_match_the_console_on_the_gpu() {
 
 /// The bit-length loop with a scalar counter (s8) read after the loop:
 /// the wave's count, its longest lane's.
-fn loop_counter() -> Vec<u32> {
+fn loop_counter(wave64: bool) -> Vec<u32> {
+    let (mov, and) = if wave64 {
+        (op::S_MOV_B64, op::S_AND_B64)
+    } else {
+        (op::S_MOV_B32, 0x0e)
+    };
     let mut a = Asm::new();
-    a.w(asm::sop1(op::S_MOV_B32, 6, EXEC))
+    a.w(asm::sop1(mov, 6, EXEC))
         .w(asm::sop1(op::S_MOV_B32, 8, int(0)))
         .label("loop")
         .w(asm::vopc(0xc5, int(0), 2))
-        .w(asm::sop2(0x0e, EXEC, EXEC, VCC))
+        .w(asm::sop2(and, EXEC, EXEC, VCC))
         .branch(op::S_CBRANCH_EXECZ, "end")
         .w(asm::sop2(op::S_ADD_U32, 8, 8, int(1)))
         .w(asm::vop2(0x16, 2, int(1), 2))
         .branch(0x02, "loop")
         .label("end")
-        .w(asm::sop1(op::S_MOV_B32, EXEC, 6))
+        .w(asm::sop1(mov, EXEC, 6))
         .w(asm::vop1(op::V_MOV_B32, 5, 8));
     a.words()
 }
@@ -1005,12 +1011,54 @@ fn a_scalar_left_by_a_divergent_loop_is_the_waves_last_iteration() {
     };
     check(
         "loop exit scalar",
-        &loop_counter(),
+        &loop_counter(false),
         WaveSize::Wave32,
         &bits,
         model,
         Options::default(),
     );
+    // A split 64-lane wave: the longest lane may be in either half. In the
+    // second set the high half's lanes are short, in the third the low
+    // half's, so the other half leaves last; each set has a 32-bit lane.
+    let longest = |a: &[u32]| a.iter().map(|a| 32 - a.leading_zeros()).max();
+    let short_high = || {
+        let mut a = ints(54);
+        for x in &mut a[32..] {
+            *x &= 0xF;
+        }
+        a
+    };
+    let short_low = || {
+        let mut a = ints(57);
+        for x in &mut a[..32] {
+            *x &= 0xF;
+        }
+        a
+    };
+    for (name, ins) in [
+        (
+            "loop exit scalar, split wave",
+            [ints(51), ints(52), ints(53)],
+        ),
+        (
+            "loop exit scalar, split wave, low half last",
+            [short_high(), ints(55), ints(56)],
+        ),
+        (
+            "loop exit scalar, split wave, high half last",
+            [short_low(), ints(58), ints(59)],
+        ),
+    ] {
+        assert!(longest(&ins[0]) == Some(32), "{name}: a lane of 32 bits");
+        check(
+            name,
+            &loop_counter(true),
+            WaveSize::Wave64,
+            &ins,
+            |_, _, _, _| Some(32),
+            Options::default(),
+        );
+    }
 }
 
 /// In the lanes with `3 < (a & 7)`, a loop of four iterations whose
@@ -1269,6 +1317,203 @@ fn a_scalar_joined_from_divergent_paths_is_the_waves_on_the_gpu() {
         WaveSize::Wave32,
         &ins,
         model,
+        Options::default(),
+    );
+}
+
+#[test]
+fn a_scalar_joined_from_divergent_paths_is_the_split_waves_on_the_gpu() {
+    // Lanes taking the `if` in both halves, and in the high half only.
+    let only_high = || {
+        let a = vec![0f32.to_bits(); LANES];
+        let b = (0..LANES)
+            .map(|l| if (40..44).contains(&l) { 1f32 } else { -1f32 }.to_bits())
+            .collect();
+        [a, b, ints(122)]
+    };
+    for (name, ins) in [("both halves", join_inputs()), ("high half", only_high())] {
+        let any = (0..LANES).any(|l| f(ins[0][l]) < f(ins[1][l]));
+        let want = if any { 7 } else { 3 };
+        let model: Model = if want == 7 {
+            |_, _, _, _| Some(7)
+        } else {
+            |_, _, _, _| Some(3)
+        };
+        check(
+            &format!("joined scalar, split wave, {name}"),
+            &joined_scalar_body64(),
+            WaveSize::Wave64,
+            &ins,
+            model,
+            Options::default(),
+        );
+    }
+}
+
+/// s8 = the console wave's index in a group of 32-lane waves (lane 0's
+/// thread id over 32), and SCC = s8 is not 0.
+fn wave_index_test(a: &mut Asm) {
+    a.w(asm::vop1(op::V_READFIRSTLANE_B32, 8, v(0)))
+        .w(asm::sop2(S_LSHR_B32, 8, 8, int(5)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(0)));
+}
+
+/// Wave 0 writes its a to LDS and waits at a barrier in its own branch;
+/// wave 1 waits at another and then reads what wave 0 wrote (v5).
+fn barrier_in_each_waves_branch() -> Vec<u32> {
+    const V_SUBREV_NC_U32: u32 = 0x27;
+    let mut a = Asm::new();
+    wave_index_test(&mut a);
+    a.branch(op::S_CBRANCH_SCC1, "other")
+        .i(&ds(DS_WRITE_B32, 0, 1, 2, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .branch(op::S_BRANCH, "join")
+        .label("other")
+        .w(asm::sopp(S_BARRIER, 0))
+        .w(asm::vop2(V_SUBREV_NC_U32, 6, LITERAL, 1))
+        .w(128)
+        .i(&ds(DS_READ_B32, 5, 6, 0, 0))
+        .label("join");
+    a.words()
+}
+
+/// Wave 1 ends at once; wave 0 passes its lanes' a on to the next lane
+/// twice through LDS, with three barriers between the accesses (v5).
+fn barriers_after_a_wave_ends() -> Vec<u32> {
+    const V_ADD_NC_U32: u32 = 0x25;
+    const V_AND_B32: u32 = 0x1b;
+    let mut a = Asm::new();
+    wave_index_test(&mut a);
+    a.branch(op::S_CBRANCH_SCC1, "quit")
+        .w(asm::vop2(V_ADD_NC_U32, 6, int(4), 1))
+        .w(asm::vop2(V_AND_B32, 6, LITERAL, 6))
+        .w(127)
+        .i(&ds(DS_WRITE_B32, 0, 1, 2, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .i(&ds(DS_READ_B32, 5, 6, 0, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .i(&ds(DS_WRITE_B32, 0, 1, 5, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .i(&ds(DS_READ_B32, 5, 6, 0, 0))
+        .branch(op::S_BRANCH, "done")
+        .label("quit")
+        .end()
+        .label("done");
+    a.words()
+}
+
+/// Thread 0 alone (an `if` on EXEC) writes its a to LDS and waits at a
+/// barrier, which its whole wave runs; then every lane waits at another
+/// and reads what thread 0 wrote (v5).
+fn barrier_of_the_first_thread() -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 10, EXEC))
+        .w(asm::vopc(op::V_CMPX_EQ_U32, int(0), 0))
+        .branch(op::S_CBRANCH_EXECZ, "join")
+        .i(&ds(DS_WRITE_B32, 0, 1, 2, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .label("join")
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 10))
+        .w(asm::sopp(S_BARRIER, 0))
+        .w(asm::vop1(op::V_MOV_B32, 6, int(0)))
+        .i(&ds(DS_READ_B32, 5, 6, 0, 0));
+    a.words()
+}
+
+/// The threads with an id below title dword 256 (s9, `v_cmpx_gt_u32`)
+/// write their a to LDS and wait at a barrier, which their whole wave
+/// runs; then every lane waits at another and reads thread 0's (v5).
+fn barrier_below_a_count() -> Vec<u32> {
+    const V_CMPX_GT_U32: u32 = 0xd4;
+    let mut a = Asm::new();
+    a.i(&asm::smem(S_LOAD_DWORD, 9, 0, 1024))
+        .w(asm::sopp(op::S_WAITCNT, 0))
+        .w(asm::sop1(op::S_MOV_B32, 10, EXEC))
+        .w(asm::vopc(V_CMPX_GT_U32, 9, 0))
+        .branch(op::S_CBRANCH_EXECZ, "join")
+        .i(&ds(DS_WRITE_B32, 0, 1, 2, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .label("join")
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 10))
+        .w(asm::sopp(S_BARRIER, 0))
+        .w(asm::vop1(op::V_MOV_B32, 6, int(0)))
+        .i(&ds(DS_READ_B32, 5, 6, 0, 0));
+    a.words()
+}
+
+#[test]
+fn a_barrier_lanes_below_a_count_reach_is_their_waves_on_the_gpu() {
+    let t = ok(
+        &compute(
+            lanes_program(&barrier_below_a_count()),
+            WaveSize::Wave32,
+            64,
+            512,
+        ),
+        Options::default(),
+    );
+    // Wave 0 has such a lane where the count passes 0, wave 1 where it
+    // passes 32.
+    assert!(
+        t.source.contains("> 0u)") && t.source.contains("> 32u)"),
+        "{}",
+        t.source
+    );
+    let ins = || [ints(171), ints(172), ints(173)];
+    for count in [5, 40, 64] {
+        check_with(
+            &format!("a barrier below a count of {count}"),
+            &barrier_below_a_count(),
+            WaveSize::Wave32,
+            (&ins(), &[(256, count)]),
+            |_, _, _, _| Some(ints(171)[0]),
+            Options::default(),
+        );
+    }
+}
+
+#[test]
+fn a_barrier_one_lane_reaches_is_its_whole_waves_on_the_gpu() {
+    let ins = || [ints(161), ints(162), ints(163)];
+    check(
+        "a barrier of the first thread",
+        &barrier_of_the_first_thread(),
+        WaveSize::Wave32,
+        &ins(),
+        |_, _, _, _| Some(ints(161)[0]),
+        Options::default(),
+    );
+}
+
+#[test]
+fn barriers_the_waves_reach_apart_count_as_the_consoles_on_the_gpu() {
+    // A group of two 32-lane console waves, each a host wave of its own.
+    let ins = || [ints(151), ints(152), ints(153)];
+    let t = ok(
+        &compute(
+            lanes_program(&barrier_in_each_waves_branch()),
+            WaveSize::Wave32,
+            64,
+            512,
+        ),
+        Options::default(),
+    );
+    assert!(t.source.contains("vi_bar_end();"), "{}", t.source);
+    check(
+        "a barrier in each wave's branch",
+        &barrier_in_each_waves_branch(),
+        WaveSize::Wave32,
+        &ins(),
+        |_, _, c, i| Some(if i < 32 { c } else { ints(151)[i - 32] }),
+        Options::default(),
+    );
+    // The ended wave stores nothing: its v5 stays 0.
+    check(
+        "barriers after a wave ends",
+        &barriers_after_a_wave_ends(),
+        WaveSize::Wave32,
+        &ins(),
+        |_, _, _, i| Some(if i < 32 { ints(151)[(i + 2) % 32] } else { 0 }),
         Options::default(),
     );
 }
