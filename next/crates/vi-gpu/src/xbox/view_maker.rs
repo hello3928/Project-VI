@@ -12,11 +12,14 @@
 //! typed view ([`Access::TypedRead`], [`Access::TypedWrite`]) is of the
 //! descriptor's format, an element of that format's size per record. A
 //! view whose offset in its home is not a whole number of elements, or
-//! that runs past its buffer, gets a null view, and so does a raw view
-//! whose offset is not a multiple of 16 bytes ([`RAW_VIEW_ALIGN`]):
-//! D3D12 removes the device for such a view, and the program reads its
-//! view from the descriptor's base, which the host view cannot start
-//! below. Image views find their
+//! that runs past its buffer, gets a null view. D3D12 removes the device
+//! for a raw view whose first byte is not on a 16-byte boundary
+//! ([`RAW_VIEW_ALIGN`]), so a raw view starts at its base rounded down to
+//! one, and the program adds the base's low four bits to its offsets
+//! (`next/docs/shader-abi.md`); where the host's copy of the base lies
+//! another distance past a boundary than the title's base does, and for
+//! a raw read view (whose program adds nothing), it gets a null view.
+//! Image views find their
 //! texture's host texture (`crate::texture`). Memory no resource holds
 //! and null views get a null view. The slot names the resource it reads,
 //! so the cache retires it when the resource dies.
@@ -61,10 +64,11 @@ use crate::xbox::image_views;
 /// returns nothing.
 pub(crate) const RAW_VIEW_ALIGN: u64 = 16;
 
-/// A raw buffer view whose first byte is not on a [`RAW_VIEW_ALIGN`]
-/// boundary of its home got a null view.
-static RAW_UNALIGNED: RateLimited =
-    RateLimited::new("a raw buffer view not on a 16-byte boundary of its home got a null view");
+/// A raw buffer view whose first byte is off a [`RAW_VIEW_ALIGN`]
+/// boundary of its home other than as its title base is got a null view.
+static RAW_UNALIGNED: RateLimited = RateLimited::new(
+    "a raw buffer view off a 16-byte boundary of its home other than its base got a null view",
+);
 
 /// Resolves console views against the device's resources.
 pub(crate) struct TitleViews<'a> {
@@ -114,27 +118,33 @@ impl<'a> TitleViews<'a> {
         dest: D3D12_CPU_DESCRIPTOR_HANDLE,
     ) -> bool {
         let raw = self.access.writes() || view.stride == 0;
-        let (element, align) = if raw {
-            (4, RAW_VIEW_ALIGN)
-        } else {
-            (u64::from(view.stride), u64::from(view.stride))
-        };
+        let element = if raw { 4 } else { u64::from(view.stride) };
         let Some(end) = offset.checked_add(buffer_bytes(view)) else {
             return false;
         };
         if end > host.bytes() {
             return false;
         }
-        let Some((resource, first)) = whole_elements(host, offset, end - offset, align) else {
-            if raw && let Some(count) = RAW_UNALIGNED.tick() {
+        let Some((resource, first)) = whole_elements(host, offset, end - offset, element) else {
+            return false;
+        };
+        let Some(lead) = raw_lead(view, first, self.access.writes()) else {
+            if let Some(count) = RAW_UNALIGNED.tick() {
                 tracing::debug!(base = view.base, count, "{}", RAW_UNALIGNED.message());
             }
             return false;
         };
+        let first = first - lead;
         if self.access.writes() {
             let Some(mut uav) = buffer_uav_desc(view) else {
                 return false;
             };
+            // The view's words (as `buffer_uav_desc` counts them) and the
+            // lead's before them.
+            let Some(words) = u32::try_from((lead + buffer_bytes(view)).div_ceil(4)).ok() else {
+                return false;
+            };
+            uav.Anonymous.Buffer.NumElements = words;
             uav.Anonymous.Buffer.FirstElement = first / element;
             // SAFETY: an unordered access view of a live host buffer made
             // to allow it, inside it (checked), into a claimed slot of the
@@ -214,8 +224,7 @@ impl<'a> TitleViews<'a> {
 
 /// The host resource holding bytes `offset..offset + len` of the buffer
 /// whose home is `host`, and their first byte in it, when that is a
-/// multiple of `align` (a view counts in elements, and a raw view's first
-/// element must be on [`RAW_VIEW_ALIGN`]): where the home places the
+/// multiple of `align` (a view counts in elements): where the home places the
 /// range, else, for a paged home's run, the home's whole resource (its
 /// copy, used from then on).
 fn whole_elements(
@@ -231,6 +240,27 @@ fn whole_elements(
     }
     let first = host.offset() + offset;
     (placed.zero_copy && first.is_multiple_of(align)).then(|| (host.resource(), first))
+}
+
+/// The bytes a raw view whose first byte is `first` in its host resource
+/// starts before it, so that it starts on a [`RAW_VIEW_ALIGN`] boundary:
+/// as many as the title's `view.base` lies past one, which a written
+/// view's program adds to its offsets (`next/docs/shader-abi.md`). `None`
+/// where the view cannot start so: the host's copy lies another distance
+/// past a boundary, or a raw read view is off one (its program adds
+/// nothing). A written view's program adds the title base's bytes past a
+/// boundary whatever the host's copy, so a copy on a boundary of a base
+/// off one is refused too. 0 for a view that is not raw (neither written
+/// nor of stride 0), which its stride aligns.
+fn raw_lead(view: &BufferView, first: u64, written: bool) -> Option<u64> {
+    let lead = first % RAW_VIEW_ALIGN;
+    if written {
+        (lead == view.base % RAW_VIEW_ALIGN).then_some(lead)
+    } else if view.stride == 0 {
+        (lead == 0).then_some(0)
+    } else {
+        Some(0)
+    }
 }
 
 /// The DXGI format, element count and element bytes of a typed view of

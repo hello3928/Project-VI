@@ -16,7 +16,8 @@
 
 use vi_core::RateLimited;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_QUERY_DATA_PIPELINE_STATISTICS, D3D12_QUERY_TYPE, ID3D12QueryHeap,
+    D3D12_QUERY_DATA_PIPELINE_STATISTICS, D3D12_QUERY_TYPE, D3D12_RESOURCE_STATE_COPY_DEST,
+    ID3D12QueryHeap,
 };
 
 use crate::xbox::list::with_recording;
@@ -151,7 +152,12 @@ extern "system" fn resolve(
         // SAFETY: checked live by `host_heap`.
         let ended = unsafe { query::body(heap) };
         let runs = ended_runs(first, count, |index| ended.was_ended(index));
-        with_recording(this, |recording, _| {
+        with_recording(this, |recording, draw| {
+            let after = draw.buffers.require(
+                recording.list(),
+                home.resource(),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
             for (start, run) in runs.into_iter().flatten() {
                 let at = home.offset() + offset + result_bytes(kind) * u64::from(start - first);
                 // SAFETY: results of queries inside the heap, each ended,
@@ -168,6 +174,7 @@ extern "system" fn resolve(
                     );
                 }
             }
+            after.record(recording.list());
         });
     });
 }

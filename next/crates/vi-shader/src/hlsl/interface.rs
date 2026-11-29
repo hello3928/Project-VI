@@ -14,8 +14,11 @@
 /// fixed-sampler table (`t4, space1`) for fixed samplers past the host
 /// constants. Version 4 adds the written-view slot table (`t5, space1`):
 /// a program finds the unordered access views it reads and writes there,
-/// and its shader resource views in the view slot table.
-pub const ABI_VERSION: u32 = 4;
+/// and its shader resource views in the view slot table. Version 5 makes
+/// a raw view at its descriptor's base rounded down to 16 bytes, and the
+/// program adds the base's low four bits (read from the descriptor
+/// through the page table) to every byte offset into it.
+pub const ABI_VERSION: u32 = 5;
 
 /// The most user-data dwords a stage has (`b0`).
 pub const MAX_USER_DATA: usize = 32;

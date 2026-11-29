@@ -401,6 +401,23 @@ fn viewed(this: This) -> Option<Viewed> {
     })
 }
 
+/// Notes a view of the texture at `this`, written when `writes`, for the
+/// present trace when it is on.
+fn trace_view(this: This, writes: bool) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our live resources.
+    let r = unsafe { resource::resource(this) };
+    let gpu = r.device().gpu();
+    if let Some(trace) = gpu.trace() {
+        let texture = gpu.resources().texture(r.key());
+        if let Some(texture) = texture {
+            trace.view_written(crate::xbox::present_trace::Tex::of(&texture), writes);
+        }
+    }
+}
+
 /// Writes `words` at descriptor `handle`, unless it is null.
 fn write<const N: usize>(handle: u64, words: Result<[u32; N], crate::descriptor::DecodeError>) {
     let Ok(at) = usize::try_from(handle) else {
@@ -442,6 +459,7 @@ pub(crate) extern "system" fn create_srv(
 ) {
     guard((), || {
         let desc = words(desc);
+        trace_view(resource, false);
         write(
             handle,
             views::shader_resource(viewed(resource).as_ref(), desc.as_ref()),
@@ -459,6 +477,7 @@ pub(crate) extern "system" fn create_uav(
 ) {
     guard((), || {
         let desc = words(desc);
+        trace_view(resource, true);
         write(
             handle,
             views::unordered_access(viewed(resource).as_ref(), desc.as_ref()),
