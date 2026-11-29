@@ -837,15 +837,25 @@ fn dispatch(cx: &mut Cx<'_>, at: OpRef, op: &Op, inst: &Instruction) -> Result<O
         OpClass::Export => stage::export(cx, op, inst),
         OpClass::IndirectJump => Err(Refusal::Opcode(inst.name())),
         OpClass::FetchCall | OpClass::State => Ok(OpOut::default()),
-        OpClass::Barrier => Ok(barrier(cx)),
+        OpClass::Barrier => barrier(cx),
         OpClass::Message => stage::message(cx, op, inst),
     }
 }
 
-fn barrier(cx: &Cx<'_>) -> OpOut {
+/// `s_barrier`: the host's group barrier. A mesh program's barrier the
+/// group's console waves may reach apart (in a branch a wave takes on its
+/// own scalars) is refused: the console's barrier counts waves wherever
+/// they wait, but a host barrier outside control flow the whole group
+/// takes together is undefined, and stops the host's GPU.
+fn barrier(cx: &Cx<'_>) -> Result<OpOut, Refusal> {
     let mut out = OpOut::default();
+    if cx.stage == Stage::Mesh && !lanes::group_reaches(cx) {
+        return Err(Refusal::Flow(
+            "a group barrier the group's waves may reach apart",
+        ));
+    }
     if matches!(cx.stage, Stage::Compute | Stage::Mesh) {
         out.pure.push("GroupMemoryBarrierWithGroupSync();".into());
     }
-    out
+    Ok(out)
 }

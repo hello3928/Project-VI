@@ -172,7 +172,7 @@ fn guard_expr(cx: &mut Cx<'_>) -> Result<String, Refusal> {
 /// its block is reached on conditions that are the same in every thread,
 /// and every loop around it runs as many iterations in every thread
 /// ([`loops_alike`]).
-fn group_reaches(cx: &Cx<'_>) -> bool {
+pub(super) fn group_reaches(cx: &Cx<'_>) -> bool {
     loops_alike(cx) && group_alike(cx, cx.reach())
 }
 
