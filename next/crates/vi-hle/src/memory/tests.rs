@@ -219,6 +219,29 @@ fn physical_pages_map_alias_unmap_and_free() {
 }
 
 #[test]
+fn console_memory_is_inspected_once_made_and_shows_where_pages_lie() {
+    let memory = memory();
+    assert!(memory.inspect(|_| ()).is_none(), "not made yet");
+    let pages = allocate(&memory, 2);
+    let at = reserve(&memory, 2);
+    // SAFETY: our own page numbers.
+    unsafe { map_physical_pages(&memory, at, 2, pages.as_ptr()) }.unwrap();
+    let mut runs = [vi_memory::console::SectionRun {
+        at: vi_memory::TitleAddress::new(0),
+        len: 0,
+        section: vi_memory::SectionId::from_raw(1).unwrap(),
+        offset: vi_memory::SectionOffset::new(0),
+    }; 2];
+    let start = vi_memory::TitleAddress::new(at as u64);
+    let found = memory.inspect(|c| c.runs(start, 2 * PAGE as u64, &mut runs));
+    assert_eq!(found, Some(Ok(1)), "pages in allocation order: one run");
+    // SAFETY: our own page numbers.
+    unsafe { free_physical_pages(&memory, 2, pages.as_ptr()) }.unwrap();
+    release(&memory, at);
+    assert_empty(&memory);
+}
+
+#[test]
 fn the_page_writer_writes_the_titles_page_numbers_mapped_or_not() {
     let memory = memory();
     let writer = memory.page_writer();

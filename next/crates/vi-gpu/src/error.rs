@@ -70,6 +70,10 @@ pub enum GpuError {
     /// A console descriptor's words do not describe a view or sampler.
     #[error("console descriptor: {0}")]
     Descriptor(#[from] DecodeError),
+    /// Title memory refused what was asked of it (a view of a section, or
+    /// where a range lies).
+    #[error("title memory: {0}")]
+    Memory(#[from] vi_memory::MemoryError),
     /// A thread of ours could not be started.
     #[error("starting the {what} thread failed")]
     Thread {

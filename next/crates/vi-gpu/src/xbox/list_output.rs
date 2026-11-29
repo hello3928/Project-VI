@@ -104,7 +104,7 @@ fn host_address(
             return None;
         }
         draw.touch_copied(key, &home);
-        Some(home.gpu_address(offset))
+        Some(home.place(offset, bytes).gpu)
     });
     in_buffer.or_else(|| mapped_address(gpu, recording, draw, address, bytes))
 }

@@ -346,11 +346,12 @@ impl Resources {
 
     /// The copied home of live buffer `key`, for its bytes to be copied in
     /// with this table's lock let go (`crate::xbox::gpu::Gpu::copy_in`);
-    /// `None` for a stale key, a texture or a section home.
+    /// `None` for a stale key, a texture, a section home, or a paged home
+    /// whose copy nothing uses.
     pub(crate) fn copied_home(&self, key: ResourceKey) -> Option<Arc<HostBuffer>> {
         match self.live(key)?.home.as_ref()? {
-            Home::Buffer(BufferHome::Copied(host)) => Some(Arc::clone(host)),
-            Home::Buffer(BufferHome::Section { .. }) | Home::Texture(_) => None,
+            Home::Buffer(home) => home.copy_to_fill().map(Arc::clone),
+            Home::Texture(_) => None,
         }
     }
 
