@@ -6,10 +6,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::bools::{Atom, Bool, Bools};
+use super::bools::{Atom, Bool, Bools, Order};
 use super::{
-    BranchKind, Discard, JoinCopy, LaneBlock, LaneExit, LoopInfo, MAX_ROUNDS, StructureError,
-    Structured, discard, lanes, loops,
+    BranchKind, Discard, JoinCopy, LaneBlock, LaneExit, MAX_ROUNDS, StructureError, Structured,
+    discard, lanes, loops, stale,
 };
 use crate::cfg::{BlockId, Cfg};
 use crate::ir::{BranchOn, Ir, OpClass, OpRef, Reg, Terminator, ValueId};
@@ -101,14 +101,20 @@ pub(super) fn block_id(i: usize) -> BlockId {
     BlockId(u32::try_from(i).unwrap_or(u32::MAX))
 }
 
-pub(super) fn run(program: &Program, cfg: &Cfg, ir: &Ir) -> Result<Structured, StructureError> {
+/// The analysis with the diagrams' variables in `order`.
+pub(super) fn run(
+    program: &Program,
+    cfg: &Cfg,
+    ir: &Ir,
+    order: Order,
+) -> Result<Structured, StructureError> {
     check_reducible(cfg)?;
     let kills = discard::find(program, ir);
     let mut forced = HashMap::new();
     // Each round starts again from the program, but keeps the diagrams
     // and their caches: a node is the same function in every round, so
     // what a round recomputes is mostly found in the caches.
-    let mut bools = Bools::new();
+    let mut bools = Bools::with_order(order);
     let mut wave_joins: Vec<JoinCopy> = Vec::new();
     let mut mixed = HashSet::new();
     for round in 1..=MAX_ROUNDS {
@@ -132,13 +138,13 @@ pub(super) fn run(program: &Program, cfg: &Cfg, ir: &Ir) -> Result<Structured, S
             let mut stale = Vec::new();
             match a.finish(round, &wave_joins, &mut stale) {
                 Err(StructureError::DivergentMaskJoin { block, read }) => {
-                    let joins = wave_masks(cfg, ir, &stale, block, &forced)?
+                    let joins = wave_masks(program, (cfg, ir), &stale, block, &forced)?
                         .ok_or(StructureError::DivergentMaskJoin { block, read })?;
                     for (k, j) in joins {
                         forced.insert(k, Forced::Data);
                         wave_joins.push(j);
                     }
-                    bools = Bools::new();
+                    bools = Bools::with_order(order);
                     continue;
                 }
                 r => return r,
@@ -159,11 +165,12 @@ pub(super) fn run(program: &Program, cfg: &Cfg, ir: &Ir) -> Result<Structured, S
 /// ([`Analysis::stale_masks`]), to take from the wave as data instead: the
 /// low dword to force to data, and the copies of both dwords. `None`
 /// where one is EXEC, is taken already, or the lanes meeting at `block`
-/// cannot read the wave's copy (an edge into it goes back, or leaves a
-/// loop, where the last path the wave ran is not the latest in order).
+/// cannot read the wave's copy (an edge into it goes back, or leaves
+/// loops the wave's order of which is not known, [`stale::left_loop`],
+/// or the block lies in a waterfall loop).
 fn wave_masks(
-    cfg: &Cfg,
-    ir: &Ir,
+    program: &Program,
+    (cfg, ir): (&Cfg, &Ir),
     stale: &[(BlockId, Key, Bool)],
     block: BlockId,
     forced: &HashMap<ValueId, Forced>,
@@ -173,13 +180,19 @@ fn wave_masks(
         order[b.index()] = i;
     }
     let loops = loops::find(cfg, ir)?;
-    let inside = |l: &LoopInfo, b: BlockId| l.blocks.binary_search(&b).is_ok();
+    let waterfalls = loops::waterfalls(program, ir, &loops);
     let blk = ir.block(block).ok_or(StructureError::Inconsistent)?;
-    let entered = blk.preds.iter().all(|&p| {
-        order.get(p.index()) < order.get(block.index())
-            && loops.iter().all(|l| inside(l, p) == inside(l, block))
-    });
-    if !entered {
+    let forward = blk
+        .preds
+        .iter()
+        .all(|&p| order.get(p.index()) < order.get(block.index()));
+    let in_waterfall = loops
+        .iter()
+        .any(|l| stale::inside(l, block) && waterfalls.iter().any(|w| w.header == l.header));
+    let Ok(leaves) = stale::left_loop(cfg, ir, &order, block, (&loops, &waterfalls)) else {
+        return Ok(None);
+    };
+    if !forward || in_waterfall {
         return Ok(None);
     }
     let mut out = Vec::new();
@@ -195,6 +208,7 @@ fn wave_masks(
             JoinCopy {
                 block,
                 value: key.0,
+                leaves,
             },
         ));
         if key.1 != key.0 {
@@ -203,6 +217,7 @@ fn wave_masks(
                 JoinCopy {
                     block,
                     value: key.1,
+                    leaves,
                 },
             ));
         }
@@ -705,9 +720,10 @@ impl<'a> Analysis<'a> {
         let loops = loops::find(self.cfg, self.ir)?;
         let loops = self.mark_divergent_loops(loops)?;
         stale.clone_from(&self.stale_masks);
-        let (mut loop_exits, join_copies) = self.check_stale(&derived, &loops, wave)?;
-        loop_exits.sort_unstable_by_key(|e| (e.header, e.value));
         let waterfalls = loops::waterfalls(self.program, self.ir, &loops);
+        let (mut loop_exits, join_copies) =
+            self.check_stale(&derived, (&loops, &waterfalls), wave)?;
+        loop_exits.sort_unstable_by_key(|e| (e.header, e.value));
         let lane_ops = lanes::find(self.program, self.ir, &derived)?;
         let blocks = self.lane_blocks()?;
         let mut discards = Vec::new();
@@ -740,8 +756,12 @@ impl<'a> Analysis<'a> {
         })
     }
 
-    /// A loop is left at different iterations when an exit edge is a lane
-    /// branch, or leaves from a block not every lane in the loop reaches.
+    /// A loop is left at different iterations when a wave can have lanes
+    /// that take an exit edge and lanes that stay
+    /// ([`Analysis::leave_together`]): a branch on the lane's own bit, or an
+    /// exit from a block only some of the loop's lanes reach. A branch that
+    /// every lane of a wave decides alike, on lane conditions, is left
+    /// together.
     fn mark_divergent_loops(
         &mut self,
         mut list: Vec<super::LoopInfo>,
@@ -749,24 +769,39 @@ impl<'a> Analysis<'a> {
         for l in &mut list {
             let head = self.reach[l.header.index()];
             for &x in &l.blocks {
-                let block = self.ir.block(x).ok_or(StructureError::Inconsistent)?;
-                let leaves = self
+                let succs = self
                     .cfg
                     .block(x)
-                    .is_some_and(|c| c.succs.iter().any(|s| l.blocks.binary_search(s).is_err()));
-                if !leaves {
-                    continue;
-                }
-                let lane = matches!(
-                    (block.terminator, self.when[x.index()]),
-                    (Terminator::Branch { .. }, Some((_, BranchKind::Lane)))
-                );
-                if lane || !self.b.implies(head, self.reach[x.index()])? {
-                    l.divergent_exit = true;
+                    .map(|c| c.succs.clone())
+                    .unwrap_or_default();
+                for s in succs {
+                    if l.blocks.binary_search(&s).is_err() && !self.leave_together(head, x, s)? {
+                        l.divergent_exit = true;
+                    }
                 }
             }
         }
         Ok(list)
+    }
+
+    /// Whether the lanes of a wave in a loop whose header holds `head`
+    /// take its exit edge `x -> s` all at once or not at all: no wave has
+    /// a lane that takes it and a lane in the loop that does not. While
+    /// that holds of every exit, every lane that enters the loop is in each
+    /// iteration, and the lane conditions hold of any one iteration's
+    /// values.
+    fn leave_together(
+        &mut self,
+        head: Bool,
+        x: BlockId,
+        s: BlockId,
+    ) -> Result<bool, StructureError> {
+        let leave = self.edge(x, s)?;
+        let stay = self.b.not(leave)?;
+        let stay = self.b.and(head, stay)?;
+        let some_leave = self.b.exists_lane(leave)?;
+        let some_stay = self.b.exists_lane(stay)?;
+        Ok(self.b.and(some_leave, some_stay)? == Bool::FALSE)
     }
 
     fn lane_blocks(&self) -> Result<Vec<LaneBlock>, StructureError> {

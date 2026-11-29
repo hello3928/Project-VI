@@ -1061,6 +1061,254 @@ fn a_scalar_left_by_a_divergent_loop_is_the_waves_last_iteration() {
     }
 }
 
+/// `for (s8 = 0; s8 != 40; s8++) if (any lane has s8 > v2) break;`, then
+/// v5 = s8: the wave test (`s_cbranch_vccnz`) and the counter's exit take
+/// every lane of the wave at once, so the counter is the wave's,
+/// `min(min(v2) + 1, 40)` over the console wave.
+fn wave_tested_loop() -> Vec<u32> {
+    const V_CMP_GT_U32: u32 = 0xc4;
+    const S_CBRANCH_VCCNZ: u32 = 0x07;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 8, int(0)))
+        .label("loop")
+        .w(asm::vopc(V_CMP_GT_U32, 8, 2))
+        .branch(S_CBRANCH_VCCNZ, "done")
+        .w(asm::sop2(op::S_ADD_U32, 8, 8, int(1)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(40)))
+        .branch(op::S_CBRANCH_SCC1, "loop")
+        .label("done")
+        .w(asm::vop1(op::V_MOV_B32, 5, 8));
+    a.words()
+}
+
+/// The input [`wave_tested_loop`] reads in lane `l`: the smallest value
+/// of lanes 0-31 is 5, of lanes 32-63 12.
+fn wave_tested_input(l: usize) -> u32 {
+    let wave = u32::from(l >= 32);
+    5 + 7 * wave + u32::try_from(l * 13 % 23).unwrap_or(0)
+}
+
+#[test]
+fn a_loop_a_wave_test_leaves_hands_on_the_waves_counter_on_the_gpu() {
+    let a: Vec<u32> = (0..LANES).map(wave_tested_input).collect();
+    let ins = [a, ints(71), ints(72)];
+    let p = compute(lanes_program(&wave_tested_loop()), WaveSize::Wave32, 64, 0);
+    let t = ok(&p, Options::default());
+    assert!(!t.source.contains("WaveReadLaneAt"), "{}", t.source);
+    // Each 32-lane wave counts to its own smallest value.
+    check(
+        "wave-tested loop, wave32",
+        &wave_tested_loop(),
+        WaveSize::Wave32,
+        &ins,
+        |_, _, _, l| Some(if l < 32 { 6 } else { 13 }),
+        Options::default(),
+    );
+    // A split 64-lane wave counts to the smallest of both halves.
+    check(
+        "wave-tested loop, split wave64",
+        &wave_tested_loop(),
+        WaveSize::Wave64,
+        &ins,
+        |_, _, _, _| Some(6),
+        Options::default(),
+    );
+}
+
+/// A waterfall loop over v2 (`v_readfirstlane_b32` and `v_cmpx_eq_u32`,
+/// then `s_andn2_wrexec_b32` drops the group), and with `nested` one over
+/// v3 inside it, for each group of v2's lanes; then v5 = s12, which the
+/// innermost loop sets to `s9 << 4 | s11` (or `s9`): the console's last
+/// group's.
+fn waterfall_left(nested: bool, wave64: bool) -> Vec<u32> {
+    let (mov, wrexec) = if wave64 {
+        (op::S_MOV_B64, 0x3a)
+    } else {
+        (op::S_MOV_B32, 0x47)
+    };
+    let mut a = Asm::new();
+    a.w(asm::sop1(mov, 2, EXEC))
+        .w(asm::sop1(mov, 4, EXEC))
+        .label("outer")
+        .w(asm::vop1(op::V_READFIRSTLANE_B32, 9, v(2)))
+        .w(asm::vopc(op::V_CMPX_EQ_U32, 9, 2));
+    if nested {
+        a.w(asm::sop1(mov, 6, EXEC))
+            .w(asm::sop1(mov, 14, EXEC))
+            .label("inner")
+            .w(asm::vop1(op::V_READFIRSTLANE_B32, 11, v(3)))
+            .w(asm::vopc(op::V_CMPX_EQ_U32, 11, 3))
+            .w(asm::sop2(op::S_LSHL_B32, 12, 9, int(4)))
+            .w(asm::sop2(op::S_OR_B32, 12, 12, 11))
+            .w(asm::sop1(wrexec, 14, 14))
+            .branch(op::S_CBRANCH_EXECNZ, "inner")
+            .w(asm::sop1(mov, EXEC, 6));
+    } else {
+        a.w(asm::sop1(op::S_MOV_B32, 12, 9));
+    }
+    a.w(asm::sop1(wrexec, 4, 4))
+        .branch(op::S_CBRANCH_EXECNZ, "outer")
+        .w(asm::sop1(mov, EXEC, 2))
+        .w(asm::vop1(op::V_MOV_B32, 5, 12));
+    a.words()
+}
+
+/// The inputs of [`waterfall_left`] in lane `l`: a few values each, so
+/// lanes share groups.
+fn waterfall_inputs(l: usize) -> (u32, u32) {
+    let l = u32::try_from(l).unwrap_or(0);
+    ((l * 7 + l / 32 * 3) % 5, (l * 3 + l / 8) % 4)
+}
+
+/// What the console's 32-lane wave of lane `l` leaves in s12: the value
+/// of its last group, the groups taken in the order of their first lanes
+/// (within the last outer group, where `nested`).
+fn waterfall_model(l: usize, nested: bool) -> u32 {
+    let wave: Vec<usize> = (l & !31..(l & !31) + 32).collect();
+    let first_of = |lanes: &[usize], key: &dyn Fn(usize) -> u32| {
+        let mut firsts: Vec<usize> = Vec::new();
+        for &j in lanes {
+            if !firsts.iter().any(|&f| key(f) == key(j)) {
+                firsts.push(j);
+            }
+        }
+        firsts.last().copied().unwrap_or(0)
+    };
+    let outer = |j: usize| waterfall_inputs(j).0;
+    let last = first_of(&wave, &outer);
+    if !nested {
+        return outer(last);
+    }
+    let group: Vec<usize> = wave
+        .into_iter()
+        .filter(|&j| outer(j) == outer(last))
+        .collect();
+    let inner = first_of(&group, &|j| waterfall_inputs(j).1);
+    outer(last) << 4 | waterfall_inputs(inner).1
+}
+
+#[test]
+fn scalars_left_by_waterfall_loops_are_the_last_groups_on_the_gpu() {
+    let a: Vec<u32> = (0..LANES).map(|l| waterfall_inputs(l).0).collect();
+    let b: Vec<u32> = (0..LANES).map(|l| waterfall_inputs(l).1).collect();
+    let ins = [a, b, ints(81)];
+    for nested in [false, true] {
+        let words = waterfall_left(nested, false);
+        let p = compute(lanes_program(&words), WaveSize::Wave32, 64, 0);
+        let t = ok(&p, Options::default());
+        assert!(t.source.contains("WaveMatch("), "{}", t.source);
+        let model: Model = if nested {
+            |_, _, _, l| Some(waterfall_model(l, true))
+        } else {
+            |_, _, _, l| Some(waterfall_model(l, false))
+        };
+        check(
+            &format!("waterfall left, nested {nested}"),
+            &words,
+            WaveSize::Wave32,
+            &ins,
+            model,
+            Options::default(),
+        );
+    }
+    // The records are not exchanged across a split wave's halves; a
+    // 64-lane host keeps them in its wave.
+    let p = compute(
+        lanes_program(&waterfall_left(true, true)),
+        WaveSize::Wave64,
+        64,
+        0,
+    );
+    let r = translate(&p, Signatures::default(), &Options::default());
+    assert!(matches!(r, Err(super::Refusal::CrossHalf(_))), "{r:?}");
+    let wide = Options {
+        host_wave: HostWave::Lanes64,
+        ..Options::default()
+    };
+    compile(&ok(&p, wide));
+}
+
+/// s5 = 3; in the lanes with `a < b`, the bit-length loop over v4 counts
+/// its iterations in s5, lanes leaving at their own; where the skipped
+/// lanes and the loop's meet, v5 = s5: the console wave's last iteration
+/// (its longest loop lane's count) where a lane ran the loop, else 3.
+fn joined_after_a_loop(wave64: bool) -> Vec<u32> {
+    let (saveexec, or, and) = if wave64 {
+        (op::S_AND_SAVEEXEC_B64, op::S_OR_B64, op::S_AND_B64)
+    } else {
+        (op::S_AND_SAVEEXEC_B32, 0x10, 0x0e)
+    };
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 5, int(3)))
+        .w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
+        .w(asm::sop1(saveexec, 6, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::sop1(op::S_MOV_B32, 5, int(0)))
+        .label("loop")
+        .w(asm::vopc(0xc5, int(0), 4))
+        .w(asm::sop2(and, EXEC, EXEC, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::sop2(op::S_ADD_U32, 5, 5, int(1)))
+        .w(asm::vop2(0x16, 4, int(1), 4))
+        .branch(op::S_BRANCH, "loop")
+        .label("end")
+        .w(asm::sop2(or, EXEC, EXEC, 6))
+        .w(asm::vop1(op::V_MOV_B32, 5, 5));
+    a.words()
+}
+
+/// The inputs of [`joined_after_a_loop`] in lane `l`: every third lane
+/// runs the loop, over a value of up to 12 bits, in the second 32-lane
+/// wave none does.
+fn joined_after_a_loop_inputs(l: usize) -> (f32, f32, u32) {
+    let n = u32::try_from(l).unwrap_or(0);
+    let runs = l.is_multiple_of(3) && l < 32;
+    (if runs { 0.0 } else { 2.0 }, 1.0, (n * 37 + 5) & 0xFFF)
+}
+
+#[test]
+fn a_scalar_joined_after_a_divergent_loop_is_the_waves_on_the_gpu() {
+    let ins = |l: usize| joined_after_a_loop_inputs(l);
+    let first: Vec<u32> = (0..LANES).map(|l| ins(l).0.to_bits()).collect();
+    let second: Vec<u32> = (0..LANES).map(|l| ins(l).1.to_bits()).collect();
+    let third: Vec<u32> = (0..LANES).map(|l| ins(l).2).collect();
+    let model: Model = |_, _, _, l| {
+        let wave = l & !31..(l & !31) + 32;
+        let inputs = |j: usize| joined_after_a_loop_inputs(j);
+        let longest = wave
+            .filter(|&j| inputs(j).0 < inputs(j).1)
+            .map(|j| 32 - inputs(j).2.leading_zeros())
+            .max();
+        Some(longest.unwrap_or(3))
+    };
+    let words = joined_after_a_loop(false);
+    let p = compute(lanes_program(&words), WaveSize::Wave32, 64, 0);
+    let t = ok(&p, Options::default());
+    assert!(t.source.contains("oi"), "{}", t.source);
+    check(
+        "joined after a loop, wave32",
+        &words,
+        WaveSize::Wave32,
+        &[first, second, third],
+        model,
+        Options::default(),
+    );
+    // The keys are not exchanged across a split wave's halves.
+    let p = compute(
+        lanes_program(&joined_after_a_loop(true)),
+        WaveSize::Wave64,
+        64,
+        0,
+    );
+    let r = translate(&p, Signatures::default(), &Options::default());
+    assert!(matches!(r, Err(super::Refusal::CrossHalf(_))), "{r:?}");
+    let wide = Options {
+        host_wave: HostWave::Lanes64,
+        ..Options::default()
+    };
+    compile(&ok(&p, wide));
+}
+
 /// In the lanes with `3 < (a & 7)`, a loop of four iterations whose
 /// counter (s8) starts at 0 and is compared with 0 (`s_cmp_eq_u32`, a
 /// mask test's form on a 32-lane wave): v5 is the sum of the counts past

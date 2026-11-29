@@ -29,6 +29,7 @@
 mod barrier;
 mod bools;
 mod emit;
+mod exits;
 mod flow;
 mod image;
 mod interface;

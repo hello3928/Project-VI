@@ -139,6 +139,8 @@ pub(super) fn emit_body(cx: &mut Cx<'_>) -> Result<(), Refusal> {
     for b in joins {
         cx.out.line(&format!("uint o{} = 0u;", b.0))?;
     }
+    super::exits::declare_joins(cx)?;
+    super::exits::declare(cx)?;
     let bound = n.saturating_mul(TASKS_PER_BLOCK).saturating_add(16);
     for _ in 0..bound {
         let Some(task) = w.tasks.pop() else {
@@ -340,6 +342,14 @@ fn join_copies(cx: &mut Cx<'_>, b: BlockId) -> Result<(), Refusal> {
             .filter(|c| c.block == b && cx.is_read(c.value))
             .map(|c| c.value)
             .collect();
+    if let Some(l) = super::exits::join_lane(cx, b)? {
+        for v in values {
+            let name = cx.val(v)?;
+            cx.out
+                .line(&format!("{name} = WaveReadLaneAt({name}, {l});"))?;
+        }
+        return Ok(());
+    }
     if super::lanes::exchanges(cx) {
         let names = values
             .iter()
@@ -531,6 +541,9 @@ fn open_loop(
         fresh: true,
     });
     w.ctx.push(l);
+    for line in super::exits::reset(cx, l)? {
+        cx.out.line(&line)?;
+    }
     cx.out.line(&format!("uint it{l} = 0u;"))?;
     if several {
         cx.out.line(&format!("uint ex{l} = 0u;"))?;
@@ -583,11 +596,11 @@ fn loop_exit_values(cx: &mut Cx<'_>, header: BlockId, l: usize) -> Result<Vec<St
         cx.p.structured
             .loop_exits()
             .iter()
-            .filter(|e| e.header == header)
+            .filter(|e| e.header == header && e.at.is_none())
             .map(|e| e.value)
             .collect();
     if values.is_empty() {
-        return Ok(Vec::new());
+        return super::exits::copies(cx, header, l);
     }
     super::lanes::cross(cx, crate::structure::LaneOpKind::ReadLane)?;
     let mut lines = vec![
@@ -601,6 +614,7 @@ fn loop_exit_values(cx: &mut Cx<'_>, header: BlockId, l: usize) -> Result<Vec<St
         let name = cx.val(v)?;
         lines.push(format!("{name} = WaveReadLaneAt({name}, itl{l});"));
     }
+    lines.extend(super::exits::copies(cx, header, l)?);
     Ok(lines)
 }
 
@@ -639,13 +653,16 @@ fn split_loop_exits(
     entry: BlockId,
 ) -> Result<(), Refusal> {
     let mut names = Vec::new();
-    let values: Vec<_> =
+    let exits =
         cx.p.structured
             .loop_exits()
             .iter()
-            .filter(|e| e.header == header)
-            .map(|e| e.value)
-            .collect();
+            .filter(|e| e.header == header);
+    // The records of a split wave's other half are not exchanged.
+    if exits.clone().any(|e| e.at.is_some()) {
+        return Err(Refusal::CrossHalf(crate::structure::LaneOpKind::ReadLane));
+    }
+    let values: Vec<_> = exits.map(|e| e.value).collect();
     for v in values {
         if cx.is_mask(v) {
             return Err(Refusal::Mask("a lane mask left by a divergent loop"));
@@ -741,6 +758,7 @@ fn block(cx: &mut Cx<'_>, b: BlockId) -> Result<(), Refusal> {
             .ok_or(Refusal::Inconsistent("a block without lanes"))?;
     let guards = lane.guards.clone();
     let exit = lane.exit;
+    super::exits::at_block(cx, b)?;
     join_copies(cx, b)?;
     let ops = cx.p.ir.block(b).map_or(0, |x| x.ops.len());
     for i in 0..ops {
@@ -808,7 +826,9 @@ fn copies(cx: &mut Cx<'_>, from: BlockId, to: BlockId) -> Result<Vec<String>, Re
         };
         pairs.push((cx.name_def(phi.value)?, src));
     }
-    if has_join_copies(cx, to) {
+    if let Some(keys) = super::exits::join_keys(cx, from, to)? {
+        pairs.extend(keys);
+    } else if has_join_copies(cx, to) {
         let rpo = cx.p.cfg.reverse_post_order();
         let at = rpo
             .iter()
