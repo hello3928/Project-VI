@@ -224,19 +224,34 @@ impl FrameClock {
         wait
     }
 
+    /// What a wait for the next event of `kind`, at most `limit`, does:
+    /// whether the event comes, and how long the wait sleeps first (to
+    /// the tick, or the whole limit when it does not come).
+    fn pause(&self, kind: u32, limit: Duration) -> (bool, Duration) {
+        let limit = limit.min(MAX_FRAME_WAIT);
+        let wait = self.next_tick(kind, limit);
+        let came = wait <= limit;
+        (came, if came { wait } else { limit })
+    }
+
     /// Waits for the next event of `kind`, at most `limit`; true when it
     /// came. An origin event (or a timed-out origin wait with
     /// `token_on_timeout`) begins a frame: its token.
+    ///
+    /// A wait whose tick has passed, or a poll (`limit` zero), returns
+    /// without sleeping: `std::thread::sleep` of zero still gives up the
+    /// thread's time slice (`Sleep(0)`), which on a busy CPU costs a
+    /// scheduler quantum per frame wait.
     pub(crate) fn wait(
         &self,
         kind: u32,
         limit: Duration,
         token_on_timeout: bool,
     ) -> (bool, Option<u64>) {
-        let limit = limit.min(MAX_FRAME_WAIT);
-        let wait = self.next_tick(kind, limit);
-        let came = wait <= limit;
-        std::thread::sleep(if came { wait } else { limit });
+        let (came, sleep) = self.pause(kind, limit);
+        if !sleep.is_zero() {
+            std::thread::sleep(sleep);
+        }
         let token = (kind == ORIGIN && (came || token_on_timeout))
             .then(|| self.frames.fetch_add(1, Ordering::Relaxed) + 1);
         (came, token)
@@ -361,19 +376,33 @@ mod tests {
 
     #[test]
     fn an_uncapped_clock_ends_every_wait_at_once() {
+        // What a wait sleeps, not the wall clock: on a loaded CPU the
+        // thread may be descheduled between waits whatever they do.
         let clock = FrameClock::default();
         clock.set_interval(Pacing::Uncapped.interval(Duration::from_micros(33_333)));
-        let started = Instant::now();
+        let limit = Duration::from_millis(500);
         for frame in 1..=100 {
-            let (came, token) = clock.wait(ORIGIN, Duration::from_millis(500), false);
+            assert_eq!(
+                clock.pause(ORIGIN, limit),
+                (true, Duration::ZERO),
+                "no sleep"
+            );
+            let (came, token) = clock.wait(ORIGIN, limit, false);
             assert!(came);
             assert_eq!(token, Some(frame));
         }
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            started.elapsed()
+    }
+
+    #[test]
+    fn a_poll_before_the_tick_times_out_without_sleeping() {
+        let clock = FrameClock::default();
+        clock.set_interval(Duration::from_secs(1));
+        assert_eq!(
+            clock.pause(ORIGIN, Duration::ZERO),
+            (false, Duration::ZERO),
+            "a poll"
         );
+        assert_eq!(clock.wait(ORIGIN, Duration::ZERO, true), (false, Some(1)));
     }
 
     #[test]
@@ -390,6 +419,9 @@ mod tests {
             started.elapsed() >= Duration::from_millis(45),
             "the second waited a tick"
         );
+        // A tick too far off for the thread to be descheduled past it
+        // before it polls (a loaded CPU can hold it off for 50 ms).
+        clock.set_interval(Duration::from_secs(3600));
         let (came, token) = clock.wait(ORIGIN, Duration::ZERO, true);
         assert!(!came, "polled before the next tick");
         assert_eq!(token, Some(3), "a token even on time-out");

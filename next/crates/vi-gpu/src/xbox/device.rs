@@ -169,6 +169,15 @@ pub(crate) fn live_device() -> Option<DeviceRef> {
     Some(DeviceRef::new(this))
 }
 
+/// Forgets the live device, if any, without destroying it: the next
+/// creation makes a new one, and the old one is never freed (its last
+/// release finds the slot no longer naming it). True when there was one.
+/// For tests, after one failed holding references it never released.
+#[cfg(test)]
+pub(crate) fn forget_live_device() -> bool {
+    core::mem::take(&mut *device_slot()) != 0
+}
+
 /// `d3d12_xs!D3D12XboxCreateDevice`.
 pub(crate) extern "system" fn create_device(
     _adapter: *const c_void,
