@@ -1,6 +1,9 @@
 //! Copied homes: what a copy in writes, what a change sample counts, and
 //! how a repeat in one frame is told apart. On the real GPU, or WARP;
-//! skipped when neither makes a device.
+//! skipped when neither makes a device. And, ignored, what copying a
+//! large buffer in costs against the ways of making it cheaper.
+
+use std::time::Instant;
 
 use super::*;
 use crate::{AdapterChoice, HostDevice};
@@ -115,4 +118,66 @@ fn a_second_copy_in_one_frame_is_a_repeat() {
     assert!(!home.note_copied(1), "frame 1");
     assert!(home.note_copied(1));
     assert!(!home.note_copied(u64::MAX - 1));
+}
+
+/// Copying 174 MiB in (`copy_in`, one thread), against comparing all of
+/// it with the home first (what finding the changed pages by reading
+/// costs) and against the copy split over 2 and 4 threads, taking turns
+/// so all see the same load: medians of 7 of each. `cargo test -p vi-gpu
+/// --release copy_in_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn copy_in_cost() {
+    let Some(device) = device() else {
+        return;
+    };
+    let bytes: u32 = 174 << 20;
+    let title = noise(bytes as usize, 9);
+    let home = home_of(&device, &title);
+    let time = |run: &dyn Fn()| {
+        let start = Instant::now();
+        run();
+        start.elapsed().as_secs_f64() * 1e3
+    };
+    let copy = || {
+        // SAFETY: `title` lives.
+        let _ = unsafe { home.copy_in(0, home.bytes()) };
+    };
+    let compare = || {
+        // SAFETY: `title` lives.
+        std::hint::black_box(unsafe { home.sample_changes(bytes as usize) });
+    };
+    let split = |threads: u64| {
+        let part = home.bytes().div_ceil(threads);
+        std::thread::scope(|scope| {
+            for k in 0..threads {
+                let home = &home;
+                // SAFETY: `title` lives; the parts do not overlap.
+                scope.spawn(move || unsafe { home.copy_in(k * part, part) });
+            }
+        });
+    };
+    let runs: [(&str, &dyn Fn()); 4] = [
+        ("copy in, 1 thread", &copy),
+        ("compare all first", &compare),
+        ("copy in, 2 threads", &|| split(2)),
+        ("copy in, 4 threads", &|| split(4)),
+    ];
+    let _ = time(&copy);
+    let mut times = [[0.0; 4]; 7];
+    for turn in &mut times {
+        for (at, (_, run)) in runs.iter().enumerate() {
+            turn[at] = time(*run);
+        }
+    }
+    for (at, (name, _)) in runs.iter().enumerate() {
+        let mut ms = times.map(|turn| turn[at]);
+        ms.sort_by(f64::total_cmp);
+        let gbps = f64::from(bytes) / ms[3] / 1e6;
+        eprintln!(
+            "{name}: median {:.2} ms ({gbps:.1} GB/s of the buffer)",
+            ms[3]
+        );
+    }
+    assert_eq!(held(&home), title.as_slice());
 }
