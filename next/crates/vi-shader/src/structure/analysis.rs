@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::bools::{Atom, Bool, Bools, Order};
 use super::{
-    BranchKind, Discard, JoinCopy, LaneBlock, LaneExit, LoopInfo, MAX_ROUNDS, StructureError,
-    Structured, discard, lanes, loops,
+    BranchKind, Discard, JoinCopy, LaneBlock, LaneExit, MAX_ROUNDS, StructureError, Structured,
+    discard, lanes, loops, stale,
 };
 use crate::cfg::{BlockId, Cfg};
 use crate::ir::{BranchOn, Ir, OpClass, OpRef, Reg, Terminator, ValueId};
@@ -138,7 +138,7 @@ pub(super) fn run(
             let mut stale = Vec::new();
             match a.finish(round, &wave_joins, &mut stale) {
                 Err(StructureError::DivergentMaskJoin { block, read }) => {
-                    let joins = wave_masks(cfg, ir, &stale, block, &forced)?
+                    let joins = wave_masks(program, (cfg, ir), &stale, block, &forced)?
                         .ok_or(StructureError::DivergentMaskJoin { block, read })?;
                     for (k, j) in joins {
                         forced.insert(k, Forced::Data);
@@ -165,11 +165,12 @@ pub(super) fn run(
 /// ([`Analysis::stale_masks`]), to take from the wave as data instead: the
 /// low dword to force to data, and the copies of both dwords. `None`
 /// where one is EXEC, is taken already, or the lanes meeting at `block`
-/// cannot read the wave's copy (an edge into it goes back, or leaves a
-/// loop, where the last path the wave ran is not the latest in order).
+/// cannot read the wave's copy (an edge into it goes back, or leaves
+/// loops the wave's order of which is not known, [`stale::left_loop`],
+/// or the block lies in a waterfall loop).
 fn wave_masks(
-    cfg: &Cfg,
-    ir: &Ir,
+    program: &Program,
+    (cfg, ir): (&Cfg, &Ir),
     stale: &[(BlockId, Key, Bool)],
     block: BlockId,
     forced: &HashMap<ValueId, Forced>,
@@ -179,13 +180,19 @@ fn wave_masks(
         order[b.index()] = i;
     }
     let loops = loops::find(cfg, ir)?;
-    let inside = |l: &LoopInfo, b: BlockId| l.blocks.binary_search(&b).is_ok();
+    let waterfalls = loops::waterfalls(program, ir, &loops);
     let blk = ir.block(block).ok_or(StructureError::Inconsistent)?;
-    let entered = blk.preds.iter().all(|&p| {
-        order.get(p.index()) < order.get(block.index())
-            && loops.iter().all(|l| inside(l, p) == inside(l, block))
-    });
-    if !entered {
+    let forward = blk
+        .preds
+        .iter()
+        .all(|&p| order.get(p.index()) < order.get(block.index()));
+    let in_waterfall = loops
+        .iter()
+        .any(|l| stale::inside(l, block) && waterfalls.iter().any(|w| w.header == l.header));
+    let Ok(leaves) = stale::left_loop(cfg, ir, &order, block, (&loops, &waterfalls)) else {
+        return Ok(None);
+    };
+    if !forward || in_waterfall {
         return Ok(None);
     }
     let mut out = Vec::new();
@@ -201,7 +208,7 @@ fn wave_masks(
             JoinCopy {
                 block,
                 value: key.0,
-                leaves: None,
+                leaves,
             },
         ));
         if key.1 != key.0 {
@@ -210,7 +217,7 @@ fn wave_masks(
                 JoinCopy {
                     block,
                     value: key.1,
-                    leaves: None,
+                    leaves,
                 },
             ));
         }

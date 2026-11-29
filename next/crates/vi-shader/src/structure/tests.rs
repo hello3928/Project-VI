@@ -521,6 +521,37 @@ fn a_scalar_joined_where_lanes_leave_a_loop_is_ordered_by_the_loop() {
 }
 
 #[test]
+fn a_mask_joined_where_lanes_leave_a_loop_is_ordered_by_the_loop() {
+    // VCC, every lane before the `if`, is set again in the loop some
+    // lanes run, then read as a mask where the skipped lanes meet the
+    // loop's.
+    let mut a = Asm::new();
+    a.w(asm::vopc(op::V_CMP_LT_F32, v(0), 1))
+        .w(asm::sop1(op::S_MOV_B64, 6, VCC))
+        .w(asm::sop1(op::S_MOV_B64, VCC, EXEC))
+        .w(asm::sop1(op::S_AND_SAVEEXEC_B64, 0, 6))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::sop1(op::S_MOV_B32, 4, int(0)))
+        .label("loop")
+        .w(asm::vopc(op::V_CMP_GT_F32, v(2), 1))
+        .w(asm::sop2(op::S_ADD_U32, 4, 4, int(1)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 4, int(3)))
+        .branch(op::S_CBRANCH_SCC1, "loop")
+        .label("end")
+        .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 0))
+        .w(asm::vop2(op::V_CNDMASK_B32, 1, int(0), 2))
+        .end();
+    let (_, s) = ok(&a, WaveSize::Wave64);
+    let copies = s.join_copies();
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    assert!(
+        copies
+            .iter()
+            .all(|c| c.block == BlockId(3) && c.leaves == Some(BlockId(2)))
+    );
+}
+
+#[test]
 fn a_loop_with_two_entries_is_refused() {
     let mut a = Asm::new();
     a.w(asm::sopc(op::S_CMP_EQ_U32, 0, 1))

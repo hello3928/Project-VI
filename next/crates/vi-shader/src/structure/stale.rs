@@ -44,7 +44,7 @@ const MAX_JOIN_COPIES: usize = 256;
 
 /// Edges into a join the wave's order of which is not known.
 #[derive(Debug, Clone, Copy)]
-struct Unordered;
+pub(super) struct Unordered;
 
 /// A program's natural loops and, of them, its waterfall loops.
 pub(super) type Loops<'a> = (&'a [LoopInfo], &'a [Waterfall]);
@@ -254,7 +254,7 @@ impl Analysis<'_> {
 
     /// The copy of the phi of `reg` at `block`, if every lane can take
     /// the wave's copy of it on entry: the block is entered by forward
-    /// edges only, which leave no loop or one ([`Analysis::left_loop`]),
+    /// edges only, which leave no loop or one ([`left_loop`]),
     /// and lies in no waterfall loop (whose single pass on the host meets
     /// the lanes of every group at once, where the console meets each
     /// group's apart).
@@ -271,59 +271,13 @@ impl Analysis<'_> {
         if !forward || in_waterfall {
             return None;
         }
-        let leaves = self.left_loop(block, (loops, waterfalls)).ok()?;
+        let leaves = left_loop(self.cfg, self.ir, &self.order, block, (loops, waterfalls)).ok()?;
         let value = blk.phis.iter().find(|p| p.reg == reg)?.value;
         Some(JoinCopy {
             block,
             value,
             leaves,
         })
-    }
-
-    /// The loop the edges into `block` leave, if they can be ordered as
-    /// the wave runs them (else [`Unordered`]): none where no edge leaves
-    /// a loop; else every edge that does leaves the same one, no waterfall
-    /// loop, and only it, every edge out of it enters `block`, and every
-    /// other edge comes from a block before its header or after all its
-    /// blocks in reverse post-order (so before or after it).
-    fn left_loop(
-        &self,
-        block: BlockId,
-        (loops, waterfalls): Loops<'_>,
-    ) -> Result<Option<BlockId>, Unordered> {
-        let blk = self.ir.block(block).ok_or(Unordered)?;
-        let mut left: Option<&LoopInfo> = None;
-        for &p in &blk.preds {
-            let mut out = loops.iter().filter(|l| inside(l, p) && !inside(l, block));
-            let Some(l) = out.next() else {
-                continue;
-            };
-            let enters = loops.iter().any(|l| !inside(l, p) && inside(l, block));
-            if out.next().is_some() || enters || left.is_some_and(|m| m.header != l.header) {
-                return Err(Unordered);
-            }
-            left = Some(l);
-        }
-        let Some(l) = left else {
-            return Ok(None);
-        };
-        let waterfall = waterfalls.iter().any(|w| w.header == l.header);
-        let exits_here = l.blocks.iter().all(|&x| {
-            self.cfg
-                .block(x)
-                .is_none_or(|c| c.succs.iter().all(|s| inside(l, *s) || *s == block))
-        });
-        let order = |b: BlockId| self.order.get(b.index()).copied().unwrap_or(usize::MAX);
-        let last = l.blocks.iter().map(|&b| order(b)).max().unwrap_or(0);
-        let apart = blk
-            .preds
-            .iter()
-            .filter(|&&p| !inside(l, p))
-            .all(|&p| order(p) < order(l.header) || order(p) > last);
-        if waterfall || !exits_here || !apart {
-            return Err(Unordered);
-        }
-        Ok(Some(l.header))
     }
 
     /// One walk of [`Analysis::check_stale`], with the joins `copies`
@@ -808,8 +762,55 @@ impl Analysis<'_> {
     }
 }
 
+/// The loop the forward edges into `block` leave, if they can be ordered
+/// as the wave runs them (else [`Unordered`]): none where no edge leaves
+/// a loop; else every edge that does leaves the same one, no waterfall
+/// loop, and only it, every edge out of it enters `block`, and every
+/// other edge comes from a block before its header or after all its
+/// blocks in reverse post-order `order` (so before or after it).
+pub(super) fn left_loop(
+    cfg: &crate::cfg::Cfg,
+    ir: &Ir,
+    order: &[usize],
+    block: BlockId,
+    (loops, waterfalls): Loops<'_>,
+) -> Result<Option<BlockId>, Unordered> {
+    let blk = ir.block(block).ok_or(Unordered)?;
+    let mut left: Option<&LoopInfo> = None;
+    for &p in &blk.preds {
+        let mut out = loops.iter().filter(|l| inside(l, p) && !inside(l, block));
+        let Some(l) = out.next() else {
+            continue;
+        };
+        let enters = loops.iter().any(|l| !inside(l, p) && inside(l, block));
+        if out.next().is_some() || enters || left.is_some_and(|m| m.header != l.header) {
+            return Err(Unordered);
+        }
+        left = Some(l);
+    }
+    let Some(l) = left else {
+        return Ok(None);
+    };
+    let waterfall = waterfalls.iter().any(|w| w.header == l.header);
+    let exits_here = l.blocks.iter().all(|&x| {
+        cfg.block(x)
+            .is_none_or(|c| c.succs.iter().all(|s| inside(l, *s) || *s == block))
+    });
+    let at = |b: BlockId| order.get(b.index()).copied().unwrap_or(usize::MAX);
+    let last = l.blocks.iter().map(|&b| at(b)).max().unwrap_or(0);
+    let apart = blk
+        .preds
+        .iter()
+        .filter(|&&p| !inside(l, p))
+        .all(|&p| at(p) < at(l.header) || at(p) > last);
+    if waterfall || !exits_here || !apart {
+        return Err(Unordered);
+    }
+    Ok(Some(l.header))
+}
+
 /// Whether loop `l` holds block `b`.
-fn inside(l: &LoopInfo, b: BlockId) -> bool {
+pub(super) fn inside(l: &LoopInfo, b: BlockId) -> bool {
     l.blocks.binary_search(&b).is_ok()
 }
 
