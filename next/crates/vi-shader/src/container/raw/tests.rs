@@ -204,6 +204,54 @@ fn a_compute_program_from_its_blobs_translates_and_validates() {
     dxc_compile(&t);
 }
 
+/// Compute code that builds a buffer descriptor around the root
+/// descriptor in user data 4 and 5 (16-byte records, 4 of them), loads
+/// the record at the thread's index with `buffer_load_dwordx4 ... idxen`
+/// and stores it back with `buffer_store_dwordx4 ... idxen`.
+fn record_copy_code() -> Vec<u32> {
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 8, 4))
+        .w(asm::sop2(op::S_OR_B32, 9, 5, asm::LITERAL))
+        .w(16 << 16)
+        .w(asm::sop1(op::S_MOV_B32, 10, asm::LITERAL))
+        .w(4)
+        .w(asm::sop1(op::S_MOV_B32, 11, int(0)))
+        .i(&[0x38 << 26 | 0x0e << 18 | 1 << 13, 0x80 << 24 | 2 << 16 | 4 << 8])
+        .i(&[0x38 << 26 | 0x1e << 18 | 1 << 13, 0x80 << 24 | 2 << 16 | 4 << 8])
+        .end();
+    a.words()
+}
+
+#[test]
+fn an_indexed_access_of_a_descriptor_in_registers_bounds_the_whole_record_by_its_index() {
+    let root = root_signature(&[Param::Cbv], 0);
+    let code = bytes(&record_copy_code());
+    let blob = resource_blob(COMPUTE_BLOB, &[]);
+    let parts = Parts {
+        code: &code,
+        resources: &blob,
+        root: &root,
+    };
+    let state = bytes(&[0, 0, 0, 64 | 1 << 16, 1 | 1 << 20, 1, 6 << 1]);
+    let program = compute(&state, parts).unwrap();
+    let t = translated(RawProgram {
+        program,
+        targets: [0; 8],
+    });
+    assert!(t.interface.page_table && t.interface.page_writes);
+    // The hardware checks an index against the records once a record:
+    // no dword past the first is bounded by the index plus its offset.
+    for k in [4, 8, 12] {
+        assert!(
+            !t.source.contains(&format!(" + {k}u) < ")),
+            "dword {}: {}",
+            k / 4,
+            t.source
+        );
+    }
+    dxc_compile(&t);
+}
+
 /// A graphics state blob of the vertex layout: 32 VGPRs a stage, 12 user
 /// SGPRs, one interpolated input reading parameter 1, `PERSP_CENTER`.
 fn vertex_state() -> Vec<u8> {

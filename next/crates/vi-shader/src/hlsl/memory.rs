@@ -633,8 +633,8 @@ pub(super) fn buffer(
     let mem = BufferAccess::of(cx, &desc, writes)?;
     let (addr, bound) = linear(cx, &mem, &index, &offset, b.idxen);
     match shape.kind {
-        BufferKind::Load => buffer_load(cx, op, name, b.data, &mem, (&addr, &bound)),
-        BufferKind::Store => buffer_store(cx, op, name, b.data, &mem, (&addr, &bound)),
+        BufferKind::Load => buffer_load(cx, op, name, b.data, &mem, (&addr, &bound, !b.idxen)),
+        BufferKind::Store => buffer_store(cx, op, name, b.data, &mem, (&addr, &bound, !b.idxen)),
         _ => buffer_atomic(cx, op, name, b, &mem, (&addr, &bound)),
     }
 }
@@ -703,7 +703,7 @@ fn buffer_load(
     name: &'static str,
     data: Option<Operand>,
     mem: &BufferAccess,
-    (addr, bound): (&str, &str),
+    (addr, bound, steps): (&str, &str, bool),
 ) -> Result<OpOut, Refusal> {
     let mut out = OpOut::default();
     if name.contains("d16") {
@@ -722,15 +722,22 @@ fn buffer_load(
     for k in 0..n {
         if let Some(v) = data_dst(cx, op, data, k)? {
             let a = format!("({addr} + {}u)", 4 * u32::from(k));
-            let b = if bound == "0u" {
-                "0u".to_owned()
-            } else {
-                format!("({bound} + {}u)", 4 * u32::from(k))
-            };
-            out.def(v, mem.load(&a, if bound == "0u" { "0u" } else { &b }));
+            out.def(v, mem.load(&a, &dword_bound(bound, steps, k)));
         }
     }
     Ok(out)
+}
+
+/// What the records limit for dword `k` of a multi-dword access whose
+/// first dword's bound is `bound`: a byte offset (`steps`) moves with the
+/// dword, an index (`idxen`) names the whole record, as the hardware
+/// checks it once.
+fn dword_bound(bound: &str, steps: bool, k: u8) -> String {
+    if bound == "0u" || !steps {
+        bound.to_owned()
+    } else {
+        format!("({bound} + {}u)", 4 * u32::from(k))
+    }
 }
 
 /// A byte or short from the dword `word` at byte address `addr`.
@@ -754,7 +761,7 @@ fn buffer_store(
     name: &'static str,
     data: Option<Operand>,
     mem: &BufferAccess,
-    (addr, bound): (&str, &str),
+    (addr, bound, steps): (&str, &str, bool),
 ) -> Result<OpOut, Refusal> {
     let mut out = OpOut::default();
     let d = data.ok_or(Refusal::Inconsistent("a store without data"))?;
@@ -773,11 +780,7 @@ fn buffer_store(
     for k in 0..d.count() {
         let v = cx.operand(op, d, k)?;
         let a = format!("({addr} + {}u)", 4 * u32::from(k));
-        let b = if bound == "0u" {
-            "0u".to_owned()
-        } else {
-            format!("({bound} + {}u)", 4 * u32::from(k))
-        };
+        let b = dword_bound(bound, steps, k);
         out.effects.push(mem.store(&a, &b, &v, "0xFFFFFFFFu"));
     }
     Ok(out)
@@ -844,10 +847,10 @@ pub(super) fn flat(
     };
     let name = inst.name();
     match shape.kind {
-        FlatKind::Load => buffer_load(cx, op, name, f.dst, &words, ("0u", "0u")),
+        FlatKind::Load => buffer_load(cx, op, name, f.dst, &words, ("0u", "0u", false)),
         FlatKind::Store => {
             cx.iface.page_writes = true;
-            buffer_store(cx, op, name, f.data, &words, ("0u", "0u"))
+            buffer_store(cx, op, name, f.data, &words, ("0u", "0u", false))
         }
         _ => Err(Refusal::Opcode(name)),
     }
