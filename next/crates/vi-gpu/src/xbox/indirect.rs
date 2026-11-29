@@ -21,7 +21,11 @@
 //! arguments a copy just wrote are read once it is done, and the
 //! execution promotes them to the indirect argument state, which the list
 //! notes for the commands after it. The host constants a draw passes
-//! (first vertex and instance) are 0 for an indirect one.
+//! (first vertex and instance) are 0 for an indirect one, except the base
+//! vertex a vertex program takes as a host constant (its own, or an
+//! indexed draw's `VertexBase`): each record's is set before its draw by
+//! a host signature of ours, over a copy of the records with it in front
+//! (`crate::xbox::indirect_draws`).
 //!
 //! A mesh dispatch's group counts are the GPU's to read, and the title's
 //! are written by programs that may not run yet, so they may hold any
@@ -34,21 +38,25 @@
 //! than one argument, are refused when made (logged with the first
 //! argument's type), and their executions are skipped.
 
+use std::sync::{Mutex, PoisonError};
+
 use vi_core::RateLimited;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_SIGNATURE_DESC, D3D12_INDIRECT_ARGUMENT_DESC, D3D12_INDIRECT_ARGUMENT_TYPE,
     D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
     D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
-    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-    ID3D12CommandSignature, ID3D12DeviceChild, ID3D12Object, ID3D12Pageable, ID3D12Resource,
-    ID3D12RootSignature,
+    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, ID3D12CommandSignature, ID3D12DeviceChild, ID3D12Object,
+    ID3D12Pageable, ID3D12Resource, ID3D12RootSignature,
 };
 use windows::core::{GUID, Interface};
 
+use crate::binding::{HostConstant, ProgramStage, StageSet};
 use crate::breadcrumbs::CommandKind;
 use crate::submit::Lists;
 use crate::xbox::bind::DrawValues;
 use crate::xbox::device::{DeviceRef, answer_device};
+use crate::xbox::indirect_draws::{self, IndirectDraws, Patch};
 use crate::xbox::list_commands;
 use crate::xbox::object::{
     self, E_INVALIDARG, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table, This, guard,
@@ -74,12 +82,19 @@ pub(crate) struct SignatureDesc {
     nodes: u32,
 }
 
+/// The most host signatures with a base vertex one signature makes (one
+/// per host constant dword it sets).
+const MAX_PATCHED: usize = 8;
+
 /// A command signature's body.
 pub(crate) struct SignatureBody {
     host: Option<ID3D12CommandSignature>,
     kind: CommandKind,
     /// The bytes between records.
     stride: u32,
+    /// Host signatures that set a base vertex before each draw, made as
+    /// executions need them (`crate::xbox::indirect_draws`).
+    patched: Mutex<Vec<(Patch, ID3D12CommandSignature)>>,
     device: DeviceRef,
 }
 
@@ -183,6 +198,7 @@ pub(crate) extern "system" fn create(
             host,
             kind,
             stride,
+            patched: Mutex::new(Vec::with_capacity(MAX_PATCHED)),
             device,
         };
         // SAFETY: checked non-null; the title passes room for a pointer.
@@ -276,8 +292,12 @@ extern "system" fn execute(
             list_commands::skipped_for(list, body.kind, Outcome::NoSignature);
             return;
         }
-        let (args, at, _) = read;
         let counted = buffer_at(count, count_offset, lists);
+        if let Some(patch) = patch_of(list, body.kind) {
+            execute_patched(list, body, (patch, max), read, counted.as_ref());
+            return;
+        }
+        let (args, at, _) = read;
         let read = [Some(&args), counted.as_ref().map(|(r, ..)| r)];
         let ran = list_commands::run(list, body.kind, DrawValues::default(), |l| {
             // SAFETY: an indirect execution over live host buffers, inside
@@ -305,6 +325,149 @@ extern "system" fn execute(
             });
         }
     });
+}
+
+/// The base vertex an execution of `kind` with the pipeline list `list`
+/// set needs set before each draw: the vertex program's own host
+/// constant of it, or, for indexed draws, its `VertexBase`.
+fn patch_of(list: This, kind: CommandKind) -> Option<Patch> {
+    let words = match kind {
+        CommandKind::Draw => 4,
+        CommandKind::DrawIndexed => 5,
+        _ => return None,
+    };
+    let pipeline = crate::xbox::list::with_recording(list, |_, draw| draw.pipeline())?;
+    if pipeline.is_null() {
+        return None;
+    }
+    // SAFETY: the list holds the pipeline it set.
+    let build = unsafe { crate::xbox::pipeline::request(pipeline) }.ok()?;
+    let vertex = build
+        .interfaces()
+        .find(|i| i.stage == ProgramStage::Vertex)?;
+    let dword = |c: HostConstant| vertex.host_constants.iter().find(|h| h.1 == c).map(|h| h.0);
+    let patch = |dword| Patch {
+        words,
+        word: words - 2,
+        dword,
+    };
+    match dword(HostConstant::BaseVertex) {
+        Some(d) => Some(patch(d)),
+        None if words == 5 => dword(HostConstant::VertexBase).map(patch),
+        None => None,
+    }
+}
+
+/// The host signature of the records of `body` behind the base vertex of
+/// `patch`, made the first time an execution needs it.
+fn patched_signature(body: &SignatureBody, patch: Patch) -> Option<ID3D12CommandSignature> {
+    let mut made = body.patched.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, s)) = made.iter().find(|(p, _)| *p == patch) {
+        return Some(s.clone());
+    }
+    if made.len() >= MAX_PATCHED {
+        return None;
+    }
+    let gpu = body.device.gpu();
+    let set = StageSet::Graphics;
+    let parameter = set.host_constants(crate::shader::Stage::Vertex)?;
+    let device = body.device.host().device();
+    let signature = indirect_draws::signature(device, gpu.roots().get(set), parameter, patch)
+        .inspect_err(|error| tracing::warn!(%error, "no host signature of a base vertex"))
+        .ok()?;
+    made.push((patch, signature.clone()));
+    Some(signature)
+}
+
+/// Records our copy of the `count` records `read` holds, behind the base
+/// vertex of `patch`, on list `list`: where in the program's buffer it
+/// lies; `None` when it finds no room.
+fn copy_records(
+    list: This,
+    (program, body): (&IndirectDraws, &SignatureBody),
+    patch: Patch,
+    (args, at): (&ID3D12Resource, u64),
+    count: u32,
+) -> Option<u64> {
+    let gpu = body.device.gpu();
+    // SAFETY: a plain query of a live buffer.
+    let from = unsafe { args.GetGPUVirtualAddress() } + at;
+    crate::xbox::list::with_recording(list, |recording, draw| {
+        let to = program.take(
+            &mut draw.draws_cursor,
+            (recording.epoch(), gpu.pool()),
+            count,
+            patch,
+        )?;
+        let l = recording.list();
+        let title = draw
+            .buffers
+            .require(l, args, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        let ours = draw
+            .buffers
+            .require(l, program.buffer(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        program.record(l, (from, body.stride), (to, count), patch);
+        title.record(l);
+        ours.record(l);
+        if draw.bound_set == Some(StageSet::Compute) {
+            draw.bound_set = None;
+        }
+        Some(to)
+    })
+    .flatten()
+}
+
+/// Runs an execution of at most `max` draws whose vertex program takes
+/// each record's base vertex as `patch` says: our copy of the records
+/// `read` holds, then the execution over it, its count from `counted`;
+/// skipped and counted when the program, the signature or room for the
+/// copy cannot be had.
+fn execute_patched(
+    list: This,
+    body: &SignatureBody,
+    (patch, max): (Patch, u32),
+    read: Read,
+    counted: Option<&Read>,
+) {
+    let gpu = body.device.gpu();
+    let (Some(program), Some(host)) = (gpu.indirect_draws(), patched_signature(body, patch)) else {
+        list_commands::skipped_for(list, body.kind, Outcome::NoSignature);
+        return;
+    };
+    let (args, at, left) = read;
+    let count = indirect_draws::records(max, body.stride, patch.words, left);
+    let Some(to) = copy_records(list, (program, body), patch, (&args, at), count) else {
+        list_commands::skipped_for(list, body.kind, Outcome::Unbound);
+        return;
+    };
+    let ours = program.buffer().clone();
+    let count_buffer = counted.map(|(r, ..)| r);
+    let ran = list_commands::run(list, body.kind, DrawValues::default(), |l| {
+        // SAFETY: an indirect execution over our live records and the
+        // title's count, inside them, with the list's pipeline and root
+        // signature bound.
+        unsafe {
+            l.ExecuteIndirect(
+                &host,
+                count,
+                &ours,
+                to,
+                count_buffer,
+                counted.map_or(0, |(_, o, _)| *o),
+            );
+        }
+    });
+    if ran {
+        crate::xbox::list::with_recording(list, |recording, draw| {
+            for resource in [Some(&ours), count_buffer].into_iter().flatten() {
+                draw.buffers.promoted(
+                    recording.list(),
+                    resource,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                );
+            }
+        });
+    }
 }
 
 extern "system" fn query_interface(this: This, iid: *const GUID, out: *mut This) -> Hresult {

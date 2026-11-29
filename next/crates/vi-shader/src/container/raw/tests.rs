@@ -770,8 +770,17 @@ fn a_vertex_program_reads_its_vertex_buffer_table_and_base_vertex_from_the_conso
         [
             (0, UserSource::VertexTable { high: false }),
             (1, UserSource::VertexTable { high: true }),
-            (2, UserSource::BaseVertex),
         ]
+    );
+    let base = t
+        .interface
+        .host_constants
+        .iter()
+        .find(|c| c.1 == crate::hlsl::HostConstant::BaseVertex);
+    assert!(
+        base.is_some_and(|&(k, _)| t.source.contains(&format!("vi_hc({k})"))),
+        "dword 2 is the base vertex host constant: {:?}",
+        t.interface.host_constants
     );
 
     assert!(
@@ -802,4 +811,82 @@ fn a_vertex_program_reads_its_vertex_buffer_table_and_base_vertex_from_the_conso
         )),
         "the host's table has no format"
     );
+}
+
+/// A wave32 pixel program whose loop adds 1 to v0 and discards the lanes
+/// where `0.5 < v0`, its only way out the discard's exit (no lane left);
+/// with `counted`, the loop also ends after a scalar count of 4.
+fn discard_loop(counted: bool) -> NativeProgram {
+    const V_CMPX_LT_F32: u32 = 0x11;
+    const S_ANDN2_B32: u32 = 0x14;
+    const S_ADD_U32: u32 = 0x00;
+    let mut a = Asm::new();
+    a.w(asm::sop1(op::S_MOV_B32, 18, asm::EXEC))
+        .w(asm::sop1(op::S_MOV_B32, 19, int(0)))
+        .label("loop")
+        .w(asm::vop2(op::V_ADD_F32, 0, 242, 0))
+        .w(asm::vopc(V_CMPX_LT_F32, 240, 0))
+        .w(asm::sop2(S_ANDN2_B32, 18, 18, asm::EXEC))
+        .branch(op::S_CBRANCH_SCC0, "kill")
+        .w(asm::sop1(op::S_MOV_B32, asm::EXEC, 18));
+    if counted {
+        a.w(asm::sop2(S_ADD_U32, 19, 19, int(1)))
+            .w(asm::sopc(op::S_CMP_LG_U32, 19, int(4)))
+            .branch(op::S_CBRANCH_SCC1, "loop")
+            .w(asm::vop1(op::V_MOV_B32, 2, 242))
+            .w(asm::vop1(op::V_MOV_B32, 3, 242))
+            .w(asm::vop1(op::V_MOV_B32, 4, 242))
+            .w(asm::vop1(op::V_MOV_B32, 5, 242))
+            .i(&asm::exp_mrt0(2))
+            .end();
+    } else {
+        a.branch(op::S_BRANCH, "loop");
+    }
+    a.label("kill")
+        .w(asm::sop1(op::S_MOV_B32, asm::EXEC, 18))
+        .end();
+    NativeProgram {
+        stage: HwStage::Ps,
+        wave: WaveSize::Wave32,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: Vec::new(),
+        resources: Vec::new(),
+        io: StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 2,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn a_loop_only_the_discard_of_every_lane_leaves_is_refused() {
+    // Here a discarded lane runs on as its quad's helper, so such a loop
+    // would never end (DXC refuses it: "Loop must have break").
+    let raw = RawProgram {
+        program: discard_loop(false),
+        targets: [3, 0, 0, 0, 0, 0, 0, 0],
+    };
+    let outputs = raw.outputs();
+    let sigs = Signatures {
+        outputs: &outputs,
+        ..Signatures::default()
+    };
+    assert_eq!(
+        translate(&raw.program, sigs, &Options::default()).map(|_| ()),
+        Err(crate::hlsl::Refusal::Flow(
+            "a loop that only the discard of every lane leaves"
+        ))
+    );
+    // With an exit of its own, it translates and compiles.
+    let t = translated(RawProgram {
+        program: discard_loop(true),
+        targets: [3, 0, 0, 0, 0, 0, 0, 0],
+    });
+    assert!(t.source.contains("discard;"), "{}", t.source);
+    dxc_compile(&t);
 }
