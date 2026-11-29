@@ -4,13 +4,17 @@
 //!
 //! A block's reach is a lane condition ([`Bool`]). Where every atom of it
 //! that differs between lanes is an equality of a value with a constant,
-//! and that value is a function of the lane's place in the group alone
-//! (its thread id, or the lane index and the wave index: `v_mbcnt` of all
-//! lanes, the mesh program's s3, and integer arithmetic on them and on
-//! constants), the value is evaluated for every lane of every console
-//! wave. Each wave then runs the block where some lane's reach holds with
-//! those atoms fixed: a condition over the atoms the same in every lane
-//! ([`of`]), which every thread of the wave can decide alike.
+//! or a compare of two operands ([`super::lane_test`]), and each value is
+//! a function of the lane's place in the group alone (its thread id, or
+//! the lane index and the wave index: `v_mbcnt` of all lanes, the mesh
+//! program's s3, and integer arithmetic on them and on constants), the
+//! value is evaluated for every lane of every console wave. Each wave then
+//! runs the block where some lane's reach holds with those atoms fixed: a
+//! condition over the atoms the same in every lane ([`of`]), which every
+//! thread of the wave can decide alike. One compare per reach may test a
+//! scalar the program computes against the lanes' values; the wave then
+//! has a lane there where the scalar passes the test for some lane's value
+//! ([`super::lane_test::LaneTest`]), decided at run time.
 //!
 //! Relies on the structuring stage's reach and guards: a vector op is
 //! evaluated only where every lane that reaches its block runs it. Does
@@ -19,6 +23,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::emit::{Cx, op_reg};
+use super::lane_test::{self, InLane, LaneAtom, LaneTest};
 use super::{Refusal, Stage, lanes};
 use crate::cfg::BlockId;
 use crate::container::StageIo;
@@ -33,51 +38,131 @@ const MAX_LANE_ATOMS: usize = 8;
 /// Nodes of one reach walked to find its atoms.
 const MAX_WALK: usize = 1 << 16;
 
-/// Per console wave of the group, the condition (over atoms the same in
-/// every lane) under which the wave has a lane at block `b`; `None` where
-/// it cannot be told.
-pub(super) fn of(cx: &mut Cx<'_>, b: BlockId) -> Result<Option<Vec<Bool>>, Refusal> {
-    let too = |_| Refusal::Flow("a lane condition too large");
+/// One term of a wave's condition: a condition over atoms the same in
+/// every lane, and where set a test of a scalar some lane of the wave must
+/// pass ([`LaneTest`]).
+pub(super) type Term = (Bool, Option<LaneTest>);
+
+/// Per console wave of the group, the terms (any of which holds) under
+/// which the wave has a lane at block `b`; `None` where it cannot be told.
+pub(super) fn of(cx: &mut Cx<'_>, b: BlockId) -> Result<Option<Vec<Vec<Term>>>, Refusal> {
     let Some(reach) = cx.p.structured.blocks().get(b.index()).map(|l| l.reach) else {
         return Ok(None);
     };
-    let waves = lanes::console_waves(cx);
     let Some(atoms) = lane_atoms(cx, reach, b) else {
         return Ok(None);
     };
-    let width: u32 = if cx.wave64 { 64 } else { 32 };
-    let threads = group_threads(cx);
     let mut out = Vec::new();
-    for w in 0..waves {
-        let mut seen: HashSet<Vec<bool>> = HashSet::new();
-        let mut any = Bool::FALSE;
-        for l in (0..width).take_while(|l| w * width + l < threads) {
-            let mut key = Vec::with_capacity(atoms.len());
-            for &(_, value, constant) in &atoms {
-                let Some(x) = lane_value(cx, value, w, l) else {
-                    return Ok(None);
-                };
-                key.push(x == constant);
-            }
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            let mut at = reach;
-            for (&(atom, _, _), &holds) in atoms.iter().zip(&key) {
-                let a = cx.bools.atom(atom).map_err(too)?;
-                let lit = if holds {
-                    a
-                } else {
-                    cx.bools.not(a).map_err(too)?
-                };
-                at = cx.bools.and(at, lit).map_err(too)?;
-            }
-            let fixed = cx.bools.exists_lane(at).map_err(too)?;
-            any = cx.bools.or(any, fixed).map_err(too)?;
+    for w in 0..lanes::console_waves(cx) {
+        let Some(groups) = lane_groups(cx, &atoms, w) else {
+            return Ok(None);
+        };
+        let mut terms = Vec::new();
+        for (known, tests) in groups {
+            wave_terms(cx, reach, &atoms, (&known, &tests), &mut terms)?;
         }
-        out.push(any);
+        out.push(terms);
     }
     Ok(Some(out))
+}
+
+/// The lanes of wave `w` grouped by what they know of `atoms`: per group
+/// the known atoms (`None` for the one tested at run time) and the tests
+/// its lanes make. `None` where a lane cannot tell, or more than one atom
+/// needs a run-time test.
+#[allow(
+    clippy::type_complexity,
+    reason = "a group's key and its lanes' tests, spelled where they are built"
+)]
+fn lane_groups(
+    cx: &Cx<'_>,
+    atoms: &[LaneAtom],
+    w: u32,
+) -> Option<Vec<(Vec<Option<bool>>, Vec<InLane>)>> {
+    let width: u32 = if cx.wave64 { 64 } else { 32 };
+    let threads = group_threads(cx);
+    let mut groups: Vec<(Vec<Option<bool>>, Vec<InLane>)> = Vec::new();
+    for l in (0..width).take_while(|l| w * width + l < threads) {
+        let mut key = Vec::with_capacity(atoms.len());
+        let mut test = None;
+        for a in atoms {
+            match lane_test::in_lane(cx, a, w, l)? {
+                InLane::Known(k) => key.push(Some(k)),
+                t @ InLane::Test { .. } => {
+                    key.push(None);
+                    test = Some(t);
+                }
+            }
+        }
+        if key.iter().filter(|k| k.is_none()).count() > 1 {
+            return None;
+        }
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(g) => g.1.extend(test),
+            None => groups.push((key, test.into_iter().collect())),
+        }
+    }
+    Some(groups)
+}
+
+/// The terms of one group of lanes: the reach with the atoms they know
+/// fixed and, for the atom they test, each outcome some lane may have.
+fn wave_terms(
+    cx: &mut Cx<'_>,
+    reach: Bool,
+    atoms: &[LaneAtom],
+    (known, tests): (&[Option<bool>], &[InLane]),
+    out: &mut Vec<Term>,
+) -> Result<(), Refusal> {
+    let too = |_| Refusal::Flow("a lane condition too large");
+    let mut at = reach;
+    let mut tested = None;
+    for (a, k) in atoms.iter().zip(known) {
+        let x = cx.bools.atom(a.atom).map_err(too)?;
+        match k {
+            Some(true) => at = cx.bools.and(at, x).map_err(too)?,
+            Some(false) => {
+                let nx = cx.bools.not(x).map_err(too)?;
+                at = cx.bools.and(at, nx).map_err(too)?;
+            }
+            None => tested = Some(x),
+        }
+    }
+    let (Some(x), Some(&first)) = (tested, tests.first()) else {
+        let c = cx
+            .bools
+            .exists_atoms(at, &|a| atoms.iter().any(|x| x.atom == *a))
+            .map_err(too)?;
+        if c != Bool::FALSE && !out.contains(&(c, None)) {
+            out.push((c, None));
+        }
+        return Ok(());
+    };
+    let mut values: Vec<u32> = tests
+        .iter()
+        .filter_map(|t| match t {
+            InLane::Test { value, .. } => Some(*value),
+            InLane::Known(_) => None,
+        })
+        .collect();
+    values.sort_unstable();
+    values.dedup();
+    for want in [true, false] {
+        let lit = if want {
+            x
+        } else {
+            cx.bools.not(x).map_err(too)?
+        };
+        let with = cx.bools.and(at, lit).map_err(too)?;
+        let c = cx
+            .bools
+            .exists_atoms(with, &|a| atoms.iter().any(|x| x.atom == *a))
+            .map_err(too)?;
+        if c != Bool::FALSE {
+            out.push((c, LaneTest::new(first, values.clone(), want)));
+        }
+    }
+    Ok(())
 }
 
 /// `c` as a thread at the end of block `b` can decide it. Where `c` tests
@@ -167,11 +252,11 @@ fn group_threads(cx: &Cx<'_>) -> u32 {
     }
 }
 
-/// The atoms of `reach` that differ between lanes, each an equality of a
-/// value defined in a block dominating `b` with a constant; `None` where
-/// one is not, or there are too many.
-fn lane_atoms(cx: &Cx<'_>, reach: Bool, b: BlockId) -> Option<Vec<(Atom, ValueId, u32)>> {
-    let mut out: Vec<(Atom, ValueId, u32)> = Vec::new();
+/// The atoms of `reach` that differ between lanes, as lane atoms
+/// ([`lane_test::classify`]); `None` where one is not, or there are too
+/// many.
+fn lane_atoms(cx: &Cx<'_>, reach: Bool, b: BlockId) -> Option<Vec<LaneAtom>> {
+    let mut out: Vec<LaneAtom> = Vec::new();
     let mut stack = vec![reach];
     let mut seen = HashSet::new();
     for _ in 0..MAX_WALK {
@@ -187,24 +272,22 @@ fn lane_atoms(cx: &Cx<'_>, reach: Bool, b: BlockId) -> Option<Vec<(Atom, ValueId
         stack.push(node.lo);
         stack.push(node.hi);
         let atom = *cx.bools.atoms().get(usize::try_from(node.var).ok()?)?;
-        if atom.is_uniform() || out.iter().any(|a| a.0 == atom) {
+        if atom.is_uniform()
+            || lane_test::wave_alike(cx, atom)
+            || out.iter().any(|a| a.atom == atom)
+        {
             continue;
         }
-        let Atom::Equal {
-            value, constant, ..
-        } = atom
-        else {
-            return None;
-        };
-        if !dominates_def(cx, value, b) || out.len() >= MAX_LANE_ATOMS {
+        if out.len() >= MAX_LANE_ATOMS {
             return None;
         }
-        out.push((atom, value, constant));
+        out.push(lane_test::classify(cx, atom, b)?);
     }
     None
 }
 
-fn dominates_def(cx: &Cx<'_>, v: ValueId, b: BlockId) -> bool {
+/// Whether `v` is defined on entry or in a block dominating `b`.
+pub(super) fn dominates_def(cx: &Cx<'_>, v: ValueId, b: BlockId) -> bool {
     match cx.p.ir.value(v).map(|i| i.def) {
         Some(Def::Entry) => true,
         Some(Def::Op(at)) => cx.p.cfg.dominates(at.block, b),
@@ -214,7 +297,7 @@ fn dominates_def(cx: &Cx<'_>, v: ValueId, b: BlockId) -> bool {
 
 /// `v` in lane `l` of console wave `w`, where it is a function of the
 /// lane's place alone.
-fn lane_value(cx: &Cx<'_>, v: ValueId, w: u32, l: u32) -> Option<u32> {
+pub(super) fn lane_value(cx: &Cx<'_>, v: ValueId, w: u32, l: u32) -> Option<u32> {
     let mut known: HashMap<ValueId, u32> = HashMap::new();
     let mut stack = vec![v];
     for _ in 0..MAX_STEPS {

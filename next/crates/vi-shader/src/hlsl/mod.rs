@@ -32,6 +32,7 @@ mod emit;
 mod flow;
 mod image;
 mod interface;
+mod lane_test;
 mod lanes;
 mod memory;
 mod prelude;

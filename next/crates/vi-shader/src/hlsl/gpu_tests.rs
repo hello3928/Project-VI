@@ -1420,6 +1420,58 @@ fn barrier_of_the_first_thread() -> Vec<u32> {
     a.words()
 }
 
+/// The threads with an id below title dword 256 (s9, `v_cmpx_gt_u32`)
+/// write their a to LDS and wait at a barrier, which their whole wave
+/// runs; then every lane waits at another and reads thread 0's (v5).
+fn barrier_below_a_count() -> Vec<u32> {
+    const V_CMPX_GT_U32: u32 = 0xd4;
+    let mut a = Asm::new();
+    a.i(&asm::smem(S_LOAD_DWORD, 9, 0, 1024))
+        .w(asm::sopp(op::S_WAITCNT, 0))
+        .w(asm::sop1(op::S_MOV_B32, 10, EXEC))
+        .w(asm::vopc(V_CMPX_GT_U32, 9, 0))
+        .branch(op::S_CBRANCH_EXECZ, "join")
+        .i(&ds(DS_WRITE_B32, 0, 1, 2, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .label("join")
+        .w(asm::sop1(op::S_MOV_B32, EXEC, 10))
+        .w(asm::sopp(S_BARRIER, 0))
+        .w(asm::vop1(op::V_MOV_B32, 6, int(0)))
+        .i(&ds(DS_READ_B32, 5, 6, 0, 0));
+    a.words()
+}
+
+#[test]
+fn a_barrier_lanes_below_a_count_reach_is_their_waves_on_the_gpu() {
+    let t = ok(
+        &compute(
+            lanes_program(&barrier_below_a_count()),
+            WaveSize::Wave32,
+            64,
+            512,
+        ),
+        Options::default(),
+    );
+    // Wave 0 has such a lane where the count passes 0, wave 1 where it
+    // passes 32.
+    assert!(
+        t.source.contains("> 0u)") && t.source.contains("> 32u)"),
+        "{}",
+        t.source
+    );
+    let ins = || [ints(171), ints(172), ints(173)];
+    for count in [5, 40, 64] {
+        check_with(
+            &format!("a barrier below a count of {count}"),
+            &barrier_below_a_count(),
+            WaveSize::Wave32,
+            (&ins(), &[(256, count)]),
+            |_, _, _, _| Some(ints(171)[0]),
+            Options::default(),
+        );
+    }
+}
+
 #[test]
 fn a_barrier_one_lane_reaches_is_its_whole_waves_on_the_gpu() {
     let ins = || [ints(161), ints(162), ints(163)];

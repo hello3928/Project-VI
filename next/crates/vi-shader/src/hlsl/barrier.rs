@@ -48,6 +48,7 @@
 use std::collections::HashMap;
 
 use super::emit::{Cx, OpOut};
+use super::wave_reach::Term;
 use super::{Halves, Refusal, Stage, bools, lanes, wave_reach};
 use crate::cfg::BlockId;
 use crate::ir::OpClass;
@@ -76,7 +77,7 @@ pub(super) enum Barriers {
 pub(super) struct Plan {
     /// How.
     pub mode: Barriers,
-    waves: HashMap<BlockId, Vec<Bool>>,
+    waves: HashMap<BlockId, Vec<Vec<Term>>>,
 }
 
 /// The barrier ops' blocks.
@@ -153,13 +154,13 @@ pub(super) fn plan(cx: &mut Cx<'_>) -> Result<(), Refusal> {
 /// Whether every loop around block `b` runs as many iterations in every
 /// lane of a console wave.
 fn loops_alike(cx: &Cx<'_>, b: BlockId) -> bool {
-    lanes::loops_alike_at(cx, b, &|w| cx.bools.is_uniform(w))
+    lanes::loops_alike_at(cx, b, &|w| super::lane_test::decided_alike(cx, w))
 }
 
 /// Whether every lane of a console wave reaches block `b` alike.
 fn reach_alike(cx: &Cx<'_>, b: BlockId) -> bool {
     let reach = cx.p.structured.blocks().get(b.index()).map(|l| l.reach);
-    reach.is_some_and(|r| cx.bools.is_uniform(r))
+    reach.is_some_and(|r| super::lane_test::decided_alike(cx, r))
 }
 
 /// `s_barrier`: the host's group barrier, through [`prelude`]'s
@@ -180,19 +181,29 @@ pub(super) fn lower(cx: &mut Cx<'_>) -> Result<OpOut, Refusal> {
     };
     let refuse = Refusal::Flow("a group barrier a wave runs on a lane condition, in no closed arm");
     let (from, per_wave) = wave_point(cx, &per_wave)?.ok_or(refuse)?;
-    let mut terms = Vec::new();
+    let mut waves = Vec::new();
     let shift = if cx.wave64 { 6 } else { 5 };
-    for (w, &c) in per_wave.iter().enumerate() {
-        if c == Bool::FALSE {
-            continue;
+    for (w, terms) in per_wave.iter().enumerate() {
+        let mut any = Vec::new();
+        for (c, test) in terms {
+            let mut e = bools::expr(cx, *c)?;
+            if let Some(t) = test {
+                let s = cx.val(t.scalar)?;
+                e = format!("({e} && {})", t.render(&s));
+            }
+            any.push(e);
         }
-        let e = bools::expr(cx, c)?;
-        terms.push(format!("((vi_gi >> {shift}u) == {w}u && ({e}))"));
+        if !any.is_empty() {
+            waves.push(format!(
+                "((vi_gi >> {shift}u) == {w}u && ({}))",
+                any.join(" || ")
+            ));
+        }
     }
-    let cond = if terms.is_empty() {
+    let cond = if waves.is_empty() {
         "false".to_owned()
     } else {
-        terms.join(" || ")
+        waves.join(" || ")
     };
     let arms = cx.out.split(from)?;
     cx.out.line(&format!("if ({cond}) vi_barrier();"))?;
@@ -200,12 +211,16 @@ pub(super) fn lower(cx: &mut Cx<'_>) -> Result<OpOut, Refusal> {
     Ok(out)
 }
 
+/// Where a wave-run barrier goes: the first arm it closes, and the waves'
+/// terms there.
+type WavePoint = (usize, Vec<Vec<Term>>);
+
 /// The first of the open arms a wave-run barrier closes, and the waves'
-/// conditions as a thread there decides them ([`wave_reach::decidable_at`]):
+/// terms as a thread there decides them ([`wave_reach::decidable_at`]):
 /// the innermost arm whose branch whole console waves reach (on a
 /// condition the same in every lane), with only arms inside it, where
-/// every wave's condition can be decided.
-fn wave_point(cx: &mut Cx<'_>, per_wave: &[Bool]) -> Result<Option<(usize, Vec<Bool>)>, Refusal> {
+/// every term can be decided, its scalar tested defined.
+fn wave_point(cx: &mut Cx<'_>, per_wave: &[Vec<Term>]) -> Result<Option<WavePoint>, Refusal> {
     let arms: Vec<Option<(BlockId, Bool)>> = cx
         .out
         .scopes()
@@ -216,21 +231,41 @@ fn wave_point(cx: &mut Cx<'_>, per_wave: &[Bool]) -> Result<Option<(usize, Vec<B
         let Some((block, outer)) = *arm else {
             return Ok(None);
         };
-        if !cx.bools.is_uniform(outer) {
+        if !super::lane_test::decided_alike(cx, outer) {
             continue;
         }
-        let mut decided = Vec::with_capacity(per_wave.len());
-        for &c in per_wave {
-            match wave_reach::decidable_at(cx, c, block)? {
-                Some(d) => decided.push(d),
-                None => break,
-            }
-        }
-        if decided.len() == per_wave.len() {
+        if let Some(decided) = decide_terms(cx, per_wave, block)? {
             return Ok(Some((i, decided)));
         }
     }
     Ok(None)
+}
+
+/// `per_wave` as a thread at the end of `block` decides it; `None` where
+/// it cannot.
+fn decide_terms(
+    cx: &mut Cx<'_>,
+    per_wave: &[Vec<Term>],
+    block: BlockId,
+) -> Result<Option<Vec<Vec<Term>>>, Refusal> {
+    let mut decided = Vec::with_capacity(per_wave.len());
+    for terms in per_wave {
+        let mut wave = Vec::with_capacity(terms.len());
+        for (c, test) in terms {
+            let Some(d) = wave_reach::decidable_at(cx, *c, block)? else {
+                return Ok(None);
+            };
+            if test
+                .as_ref()
+                .is_some_and(|t| !super::lanes::defined_by(cx, t.scalar, block))
+            {
+                return Ok(None);
+            }
+            wave.push((d, test.clone()));
+        }
+        decided.push(wave);
+    }
+    Ok(Some(decided))
 }
 
 /// Whether a barrier closes the arms around it: the program has one a

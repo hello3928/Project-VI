@@ -161,7 +161,7 @@ fn half_firsts(cx: &mut Cx<'_>, value: &str) -> Result<(String, String, String),
 
 /// Whether value `v` is defined by the end of block `b` on every path
 /// to it: on entry, or in a block that dominates `b`.
-fn defined_by(cx: &Cx<'_>, v: ValueId, b: BlockId) -> bool {
+pub(super) fn defined_by(cx: &Cx<'_>, v: ValueId, b: BlockId) -> bool {
     match cx.p.ir.value(v).map(|i| i.def) {
         Some(crate::ir::Def::Entry) => true,
         Some(crate::ir::Def::Op(at)) => cx.p.cfg.dominates(at.block, b),
