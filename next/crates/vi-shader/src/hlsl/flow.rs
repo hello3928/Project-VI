@@ -673,6 +673,7 @@ fn branch(
         .copied()
         .flatten()
         .filter(|j| w.ctx.last().is_none_or(|&l| w.loops[l].contains(*j)));
+    let (when, taken, not_taken) = super::barrier::arms(cx, cur, (when, taken, not_taken), join)?;
     let cond = bools::expr(cx, when)?;
     let attr = if kind == BranchKind::Uniform {
         "[branch] "
@@ -718,7 +719,7 @@ fn open_arms(cx: &mut Cx<'_>, attr: &str, cond: &str) -> Result<(), Refusal> {
     let var = format!("c{}", cx.arm_vars);
     cx.arm_vars += 1;
     cx.out.line(&format!("{var} = {cond};"))?;
-    let outer = cx.reach();
+    let outer = super::barrier::reach_of(cx, cx.block);
     cx.out.open_arm(
         attr,
         super::text::Arm {

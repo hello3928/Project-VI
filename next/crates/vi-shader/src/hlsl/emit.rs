@@ -172,7 +172,7 @@ pub(super) fn emit(parts: &Parts<'_>, bools: Bools) -> Result<Translation, Refus
     find_dead(&mut cx)?;
     stage::entry_values(&mut cx)?;
     flow::emit_body(&mut cx)?;
-    barrier::check(&cx)?;
+    barrier::check(&mut cx)?;
     cx.check_forms()?;
     cx.check_group_shared()?;
     if writes_typed_views(&cx.iface) {
