@@ -140,9 +140,31 @@ uint vi_view_slot(uint i) { return vi_view_slots[i]; }
 uint vi_written_slot(uint i) { return vi_written_slots[i]; }
 uint vi_sampler_slot(uint i) { return vi_sampler_slots[i]; }
 uint vi_view_stride(uint i) { return vi_view_strides[i]; }
+bool vi_is_nan(uint x) { return (x & 0x7FFFFFFFu) > 0x7F800000u; }
+uint vi_float_order(uint x) { return x ^ ((x >> 31) != 0u ? 0xFFFFFFFFu : 0x80000000u); }
+uint vi_float_minmax(uint m, uint d, bool most) {
+  if (vi_is_nan(d)) return vi_is_nan(m) ? (m | 0x00400000u) : m;
+  if (vi_is_nan(m)) return d;
+  return (vi_float_order(d) > vi_float_order(m)) == most && d != m ? d : m;
+}
+uint vi_atomic_float(RWByteAddressBuffer b, uint a, uint v, bool most) {
+  uint o = 0u;
+  b.InterlockedOr(a, 0u, o);
+  [loop] for (;;) {
+    uint n = vi_float_minmax(o, v, most);
+    if (n == o) return o;
+    uint seen = 0u;
+    b.InterlockedCompareExchange(a, o, n, seen);
+    if (seen == o) return o;
+    o = seen;
+  }
+  return o;
+}
 uint vi_atomic_raw(RWByteAddressBuffer b, uint op, uint a, uint v, uint c) {
   uint o = 0u; int oi = 0;
   switch (op) {
+    case 12u: return vi_atomic_float(b, a, v, false);
+    case 13u: return vi_atomic_float(b, a, v, true);
     case 0u: b.InterlockedAdd(a, v, o); break;
     case 1u: b.InterlockedAdd(a, 0u - v, o); break;
     case 2u: b.InterlockedMin(a, asint(v), oi); o = asuint(oi); break;

@@ -562,6 +562,15 @@ impl BufferAccess {
 }
 
 /// Atomic operations, as the prelude's `vi_*_atomic` number them.
+///
+/// The float minimum and maximum (12, 13) have no host atomic: they are
+/// a compare-and-swap loop (`vi_atomic_float`) on the value the console
+/// computes (`vi_float_minmax`), its IEEE `minNum`/`maxNum`: a NaN
+/// operand gives the other, two NaNs a quiet NaN, and -0 is below +0.
+/// Whether the console flushes denormals here is not documented; they
+/// compare as their values. The loop writes only where the value
+/// changes, and a pass fails only when another lane's write came first,
+/// so it ends.
 const ATOMICS: &[(&str, u32)] = &[
     ("add", 0),
     ("sub", 1),
@@ -574,6 +583,8 @@ const ATOMICS: &[(&str, u32)] = &[
     ("xor", 8),
     ("swap", 9),
     ("cmpswap", 10),
+    ("fmin", 12),
+    ("fmax", 13),
     ("min_i32", 2),
     ("min_u32", 3),
     ("max_i32", 4),
@@ -796,27 +807,65 @@ fn buffer_atomic(
     (addr, bound): (&str, &str),
 ) -> Result<OpOut, Refusal> {
     let stem = name.strip_prefix("buffer_atomic_").unwrap_or(name);
-    let code = atomic_code(stem).ok_or(Refusal::Opcode(name))?;
     let d = b
         .data
         .ok_or(Refusal::Inconsistent("an atomic without data"))?;
-    let v = cx.operand(op, d, 0)?;
+    // MUBUF returns the old value in the data registers.
+    let ret = if b.cache.glc { cx.dst(op, d, 0)? } else { None };
+    memory_atomic(cx, op, (name, stem), d, ret, mem, (addr, bound))
+}
+
+/// The atomic `stem` of `name` on `mem` at byte `addr`: `data` holds the
+/// operand (a compare-and-swap's compare value in its second dword), and
+/// `ret`, where the op returns it, takes the old value.
+fn memory_atomic(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    (name, stem): (&'static str, &str),
+    data: Operand,
+    ret: Option<ValueId>,
+    mem: &BufferAccess,
+    (addr, bound): (&str, &str),
+) -> Result<OpOut, Refusal> {
+    let code = atomic_code(stem).ok_or(Refusal::Opcode(name))?;
+    let v = cx.operand(op, data, 0)?;
     let cmp = if code == 10 {
-        cx.operand(op, d, 1)?
+        cx.operand(op, data, 1)?
     } else {
         "0u".into()
     };
     let mut out = OpOut::default();
     let e = mem.atomic(code, addr, bound, &v, &cmp);
-    match (b.cache.glc, cx.dst(op, d, 0)?) {
-        (true, Some(r)) => {
+    match ret {
+        Some(r) => {
             let name = cx.name_def(r)?;
             out.effects.push(format!("{name} = {e};"));
             out.effect_defs.push(r);
         }
-        _ => out.effects.push(format!("{e};")),
+        None => out.effects.push(format!("{e};")),
     }
     Ok(out)
+}
+
+/// A global atomic on title memory: the old value returns in VDST,
+/// which the op has where GLC asks for it.
+fn global_atomic(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    name: &'static str,
+    f: &Flat,
+    mem: &BufferAccess,
+) -> Result<OpOut, Refusal> {
+    let stem = name.strip_prefix("global_atomic_").unwrap_or(name);
+    let d = f
+        .data
+        .ok_or(Refusal::Inconsistent("an atomic without data"))?;
+    let ret = match f.dst {
+        Some(o) => cx.dst(op, o, 0)?,
+        None => None,
+    };
+    cx.iface.page_writes = true;
+    memory_atomic(cx, op, (name, stem), d, ret, mem, ("0u", "0u"))
 }
 
 pub(super) fn flat(
@@ -849,6 +898,7 @@ pub(super) fn flat(
             cx.iface.page_writes = true;
             buffer_store(cx, op, name, f.data, &words, ("0u", "0u"))
         }
+        FlatKind::Atomic => global_atomic(cx, op, name, &f, &words),
         _ => Err(Refusal::Opcode(name)),
     }
 }

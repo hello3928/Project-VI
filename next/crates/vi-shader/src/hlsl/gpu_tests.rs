@@ -9,9 +9,9 @@
 
 use super::gpu_host::{TITLE_BASE, TITLE_BYTES, host};
 use super::tests::{
-    DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, S_LOAD_DWORD, S_LSHR_B32, compile,
-    compute, ds, joined_scalar_body, joined_scalar_body64, lanes_program, ok, shared_tail_body,
-    vop1_dpp,
+    DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, S_LOAD_DWORD, S_LSHR_B32, V_LSHLREV_B32,
+    compile, compute, ds, global_atomic, joined_scalar_body, joined_scalar_body64, lanes_program,
+    ok, shared_tail_body, vop1_dpp,
 };
 use super::{HostWave, Options, Signatures, translate};
 use crate::asm::{self, Asm, EXEC, LITERAL, VCC, int, op, v};
@@ -110,16 +110,47 @@ fn check(
 
 /// [`check`], with `more` title memory dwords set (index, value) beside
 /// the inputs.
-#[allow(
-    clippy::many_single_char_names,
-    reason = "a, b, c are the sources, as the programs name them"
-)]
 fn check_with(
     name: &str,
     body: &[u32],
     wave: WaveSize,
     (inputs, more): (&[Vec<u32>; 3], &[(usize, u32)]),
     model: Model,
+    options: Options,
+) {
+    check_compared(name, body, wave, (inputs, more), (model, same), options);
+}
+
+/// [`check_with`], with results compared bit for bit: no NaN or zero
+/// counts as another.
+fn check_bits(
+    name: &str,
+    body: &[u32],
+    (inputs, more): (&[Vec<u32>; 3], &[(usize, u32)]),
+    model: Model,
+) {
+    let exact = |got: u32, want: u32| got == want;
+    check_compared(
+        name,
+        body,
+        WaveSize::Wave32,
+        (inputs, more),
+        (model, exact),
+        Options::default(),
+    );
+}
+
+/// [`check_with`], with results compared by `same`.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "a, b, c are the sources, as the programs name them"
+)]
+fn check_compared(
+    name: &str,
+    body: &[u32],
+    wave: WaveSize,
+    (inputs, more): (&[Vec<u32>; 3], &[(usize, u32)]),
+    (model, same): (Model, fn(u32, u32) -> bool),
     options: Options,
 ) {
     let Some(host) = host() else {
@@ -1766,4 +1797,186 @@ fn a_mask_test_of_lanes_outside_exec_is_refused_where_its_path_keeps_the_others(
             "{r:?}"
         );
     }
+}
+
+const GLOBAL_ATOMIC_CMPSWAP: u32 = 0x31;
+const GLOBAL_ATOMIC_ADD: u32 = 0x32;
+const GLOBAL_ATOMIC_FMIN: u32 = 0x3f;
+const GLOBAL_ATOMIC_FMAX: u32 = 0x40;
+/// The title memory dword the atomic tests' lanes start at (byte 1024).
+const ATOMIC_DWORD: usize = 256;
+
+/// The console's float atomic minimum or maximum of memory `m` and data
+/// `d` (IEEE `minNum`/`maxNum`): a NaN gives the other, two NaNs a quiet
+/// NaN, and -0 is below +0.
+fn float_atomic(m: u32, d: u32, most: bool) -> u32 {
+    let nan = |x: u32| x & 0x7FFF_FFFF > 0x7F80_0000;
+    if nan(d) {
+        return if nan(m) { m | 0x40_0000 } else { m };
+    }
+    if nan(m) {
+        return d;
+    }
+    let order = |x: u32| if x >> 31 != 0 { !x } else { x | 0x8000_0000 };
+    if (order(d) > order(m)) == most && d != m {
+        d
+    } else {
+        m
+    }
+}
+
+/// Floats with their opposite signs every third lane, and two signaling
+/// NaNs: what memory holds before the float atomics.
+fn atomic_memory() -> Vec<u32> {
+    let mut m: Vec<u32> = floats()
+        .iter()
+        .zip(floats().iter().rev())
+        .enumerate()
+        .map(|(i, (&a, &r))| if i % 3 == 0 { a ^ 0x8000_0000 } else { r })
+        .collect();
+    m[7] = 0x7F80_0001;
+    m[11] = 0xFFA0_0000;
+    m
+}
+
+/// `global_atomic_<code>` of a into lane `i`'s dword (lanes `i` and
+/// `i ^ 1` share one where `pairs`), then the dword read back through a
+/// maximum with NaN (which leaves it as it is) into v5.
+fn float_atomic_body(code: u32, pairs: bool) -> Vec<u32> {
+    let mut a = Asm::new();
+    if pairs {
+        a.w(asm::vop2(0x16, 7, int(1), 0))
+            .w(asm::vop2(V_LSHLREV_B32, 7, int(2), 7));
+    } else {
+        a.w(asm::vop1(op::V_MOV_B32, 7, v(1)));
+    }
+    let off = u32::try_from(ATOMIC_DWORD * 4).unwrap_or(0);
+    a.i(&global_atomic(code, (0, false), 7, 2, (0, off)))
+        .w(asm::vop1(op::V_MOV_B32, 6, LITERAL))
+        .w(0x7FC0_0000)
+        .i(&global_atomic(
+            GLOBAL_ATOMIC_FMAX,
+            (5, true),
+            7,
+            6,
+            (0, off),
+        ));
+    a.words()
+}
+
+fn memory_presets(values: &[u32]) -> Vec<(usize, u32)> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| (ATOMIC_DWORD + i, x))
+        .collect()
+}
+
+#[test]
+fn global_float_atomics_match_the_console_on_the_gpu() {
+    let ins = [floats(), ints(71), ints(72)];
+    let more = memory_presets(&atomic_memory());
+    let off = u32::try_from(ATOMIC_DWORD * 4).unwrap_or(0);
+    // With GLC the old value returns.
+    let body = global_atomic(GLOBAL_ATOMIC_FMAX, (5, true), 1, 2, (0, off));
+    check_bits(
+        "global_atomic_fmax returns",
+        &body,
+        (&ins, &more),
+        |_, _, _, i| Some(atomic_memory()[i]),
+    );
+    check_bits(
+        "global_atomic_fmax",
+        &float_atomic_body(GLOBAL_ATOMIC_FMAX, false),
+        (&ins, &more),
+        |a, _, _, i| Some(float_atomic(atomic_memory()[i], a, true)),
+    );
+    check_bits(
+        "global_atomic_fmin",
+        &float_atomic_body(GLOBAL_ATOMIC_FMIN, false),
+        (&ins, &more),
+        |a, _, _, i| Some(float_atomic(atomic_memory()[i], a, false)),
+    );
+    // Two lanes of a pair race on one dword: the result is both maxima.
+    let pair_memory: Vec<u32> = (0..LANES / 2).map(|k| atomic_memory()[2 * k]).collect();
+    let more = memory_presets(&pair_memory);
+    for (name, code, most) in [
+        (
+            "global_atomic_fmax, two lanes a dword",
+            GLOBAL_ATOMIC_FMAX,
+            true,
+        ),
+        (
+            "global_atomic_fmin, two lanes a dword",
+            GLOBAL_ATOMIC_FMIN,
+            false,
+        ),
+    ] {
+        let model: Model = if most {
+            |_, _, _, i| {
+                let (f, m) = (floats(), atomic_memory()[i & !1]);
+                Some(float_atomic(
+                    float_atomic(m, f[i & !1], true),
+                    f[i | 1],
+                    true,
+                ))
+            }
+        } else {
+            |_, _, _, i| {
+                let (f, m) = (floats(), atomic_memory()[i & !1]);
+                Some(float_atomic(
+                    float_atomic(m, f[i & !1], false),
+                    f[i | 1],
+                    false,
+                ))
+            }
+        };
+        check_bits(name, &float_atomic_body(code, true), (&ins, &more), model);
+    }
+}
+
+#[test]
+fn global_integer_atomics_match_the_console_on_the_gpu() {
+    let ins = [ints(81), ints(82), ints(83)];
+    let off = u32::try_from(ATOMIC_DWORD * 4).unwrap_or(0);
+    let memory: Vec<u32> = (0..LANES)
+        .map(|i| if i % 2 == 0 { ins[1][i] } else { ins[2][i] })
+        .collect();
+    let more = memory_presets(&memory);
+    let mut add = Asm::new();
+    add.i(&global_atomic(GLOBAL_ATOMIC_ADD, (5, true), 1, 2, (0, off)))
+        .i(&global_atomic(GLOBAL_ATOMIC_ADD, (6, true), 1, 2, (0, off)))
+        .w(asm::vop2(0x25, 5, v(5), 6));
+    // v5 = the old value plus the value after the first add.
+    check_bits(
+        "global_atomic_add",
+        &add.words(),
+        (&ins, &more),
+        |a, b, c, i| {
+            let old = if i % 2 == 0 { b } else { c };
+            Some(old.wrapping_add(old.wrapping_add(a)))
+        },
+    );
+    // v[2:3] = (a, b): where memory holds b (the even lanes), a
+    // replaces it; the old value returns.
+    let mut cmp = Asm::new();
+    cmp.i(&global_atomic(
+        GLOBAL_ATOMIC_CMPSWAP,
+        (5, true),
+        1,
+        2,
+        (0, off),
+    ))
+    .w(asm::vop1(op::V_MOV_B32, 6, int(0)))
+    .i(&global_atomic(GLOBAL_ATOMIC_ADD, (6, true), 1, 6, (0, off)))
+    .w(asm::vop2(0x25, 5, v(5), 6));
+    check_bits(
+        "global_atomic_cmpswap",
+        &cmp.words(),
+        (&ins, &more),
+        |a, b, c, i| {
+            let old = if i % 2 == 0 { b } else { c };
+            Some(old.wrapping_add(if old == b { a } else { old }))
+        },
+    );
 }

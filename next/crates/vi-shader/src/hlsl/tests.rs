@@ -38,6 +38,21 @@ pub(super) fn global_store(vaddr: u32, vdata: u32, saddr: u32, off: u32) -> [u32
     ]
 }
 
+/// `global_atomic_<code> [vdst,] vaddr, vdata, s[saddr:saddr+1]
+/// offset:off`, returning the old value to `vdst` with `glc`.
+pub(super) fn global_atomic(
+    code: u32,
+    (vdst, glc): (u32, bool),
+    vaddr: u32,
+    vdata: u32,
+    (saddr, off): (u32, u32),
+) -> [u32; 2] {
+    [
+        0x37 << 26 | code << 18 | u32::from(glc) << 16 | 2 << 14 | (off & 0xFFF),
+        vdst << 24 | saddr << 16 | vdata << 8 | vaddr,
+    ]
+}
+
 /// A DS op with a 16-bit offset: `vdst`, `addr`, `data0`.
 pub(super) fn ds(opcode: u32, vdst: u32, addr: u32, data0: u32, offset: u32) -> [u32; 2] {
     [
