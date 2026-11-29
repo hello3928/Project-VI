@@ -690,6 +690,7 @@ fn branch(
         .copied()
         .flatten()
         .filter(|j| w.ctx.last().is_none_or(|&l| w.loops[l].contains(*j)));
+    let (when, taken, not_taken) = super::barrier::arms(cx, cur, (when, taken, not_taken), join)?;
     let cond = bools::expr(cx, when)?;
     let attr = if kind == BranchKind::Uniform {
         "[branch] "
@@ -735,7 +736,7 @@ fn open_arms(cx: &mut Cx<'_>, attr: &str, cond: &str) -> Result<(), Refusal> {
     let var = format!("c{}", cx.arm_vars);
     cx.arm_vars += 1;
     cx.out.line(&format!("{var} = {cond};"))?;
-    let outer = cx.reach();
+    let outer = super::barrier::reach_of(cx, cx.block);
     cx.out.open_arm(
         attr,
         super::text::Arm {
@@ -877,18 +878,33 @@ fn parallel(cx: &mut Cx<'_>, pairs: Vec<(String, String)>) -> Vec<String> {
 fn loops(cx: &Cx<'_>, ipdom: &[Option<BlockId>]) -> Result<Vec<Loop>, Refusal> {
     let cfg = cx.p.cfg;
     let mut out = Vec::new();
+    let discards = cx.p.structured.discards();
     for info in cx.p.structured.loops() {
         let mut exits: Vec<BlockId> = Vec::new();
+        // Whether every edge out of the loop is a discard's to its kill
+        // exit, which a discarded lane never takes here.
+        let mut only_kills = true;
         for &b in &info.blocks {
             let block = cfg.block(b).ok_or(Refusal::Inconsistent("a loop block"))?;
             for &s in &block.succs {
-                if info.blocks.binary_search(&s).is_err() && !exits.contains(&s) {
-                    exits.push(s);
+                if info.blocks.binary_search(&s).is_err() {
+                    only_kills &= discards.iter().any(|d| d.at.block == b);
+                    if !exits.contains(&s) {
+                        exits.push(s);
+                    }
                 }
             }
         }
         if exits.len() > MAX_LOOP_EXITS {
             return Err(Refusal::Flow("a loop with too many exit blocks"));
+        }
+        if only_kills && !exits.is_empty() {
+            // On the console the wave leaves it once its every lane is
+            // discarded; here a discarded lane runs on as its quad's
+            // helper, so the loop would never end.
+            return Err(Refusal::Flow(
+                "a loop that only the discard of every lane leaves",
+            ));
         }
         let join = if exits.len() > 1 {
             meeting_point(ipdom, &exits)

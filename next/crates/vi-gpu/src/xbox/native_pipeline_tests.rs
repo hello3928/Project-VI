@@ -512,13 +512,19 @@ fn fetching_pipeline(device: This, root: This) -> This {
     for source in [
         crate::binding::UserSource::VertexTable { high: false },
         crate::binding::UserSource::VertexTable { high: true },
-        crate::binding::UserSource::BaseVertex,
     ] {
         assert!(
             reads.iter().any(|u| u.source == source),
             "{source:?}: {reads:?}"
         );
     }
+    assert!(
+        build.interfaces().any(|i| i
+            .host_constants
+            .iter()
+            .any(|c| c.1 == crate::binding::HostConstant::BaseVertex)),
+        "the base vertex is a host constant"
+    );
     drop(build);
     crate::xbox::present::tests::ready(pipeline);
     pipeline
@@ -582,6 +588,123 @@ fn a_raw_vertex_program_fetches_through_the_vertex_buffer_table_at_its_base_vert
         release(object, 1);
     }
     for object in [vertices, indices, root] {
+        release(object, 1);
+    }
+    release(device, 1);
+    assert_eq!(live_objects(), before);
+}
+
+/// A command signature description as the title passes it.
+#[repr(C)]
+struct SignatureDescX {
+    stride: u32,
+    count: u32,
+    arguments: *const [u32; 4],
+    nodes: u32,
+}
+
+type CreateSignature =
+    extern "system" fn(This, *const SignatureDescX, This, *const GUID, *mut This) -> Hresult;
+type ExecuteIndirect = extern "system" fn(This, This, u32, This, u64, This, u64);
+
+/// A command signature of one argument of the title's type `kind` and
+/// records `stride` bytes apart, made through the device.
+fn command_signature(device: This, kind: u32, stride: u32) -> This {
+    let argument = [kind, 0, 0, 0];
+    let desc = SignatureDescX {
+        stride,
+        count: 1,
+        arguments: &raw const argument,
+        nodes: 0,
+    };
+    let mut out = core::ptr::null_mut();
+    let iid = iid::<windows::Win32::Graphics::Direct3D12::ID3D12CommandSignature>();
+    let made = method::<CreateSignature>(device, 0x148)(
+        device,
+        &raw const desc,
+        core::ptr::null_mut(),
+        &raw const iid,
+        &raw mut out,
+    );
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// Binds the test's vertex and index buffers on `list`, then executes
+/// one record of `signature` at `offset` of `arguments`.
+fn execute_one(list: This, buffers: (u64, u64), (signature, arguments, offset): (This, This, u64)) {
+    let vertex_view = [buffers.0, 64 | 16 << 32];
+    method::<SetVertexBuffers>(list, 0x180)(list, 0, 1, &raw const vertex_view);
+    // R16_UINT.
+    let index_view = [buffers.1, 6 | 57 << 32];
+    method::<SetIndexBuffer>(list, 0x178)(list, &raw const index_view);
+    let execute = method::<ExecuteIndirect>(list, 0x1e8);
+    execute(
+        list,
+        signature,
+        1,
+        arguments,
+        offset,
+        core::ptr::null_mut(),
+        0,
+    );
+}
+
+#[test]
+fn an_indirect_draw_of_a_raw_vertex_program_takes_each_records_base_vertex() {
+    use crate::xbox::present::tests::{target, target_heap};
+    let _serial = serial();
+    let before = live_objects();
+    let Some(device) = device() else {
+        return;
+    };
+    if !crate::xbox::test_programs::installed() {
+        release(device, 1);
+        return;
+    }
+    let root = root_signature(device);
+    let pipeline = fetching_pipeline(device, root);
+    let (vertices, at) = buffer_of(device, &vertex_bytes());
+    let index_bytes: Vec<u8> = [0u16, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect();
+    let (indices, index_at) = buffer_of(device, &index_bytes);
+    // An indexed draw's record (base vertex 1), then a draw's (first
+    // vertex 1).
+    let words: [u32; 9] = [3, 1, 0, 1, 0, 3, 1, 1, 0];
+    let (arguments, _) = buffer_of(device, &bytes(&words));
+    let signatures = [
+        command_signature(device, 1, 20),
+        command_signature(device, 0, 16),
+    ];
+    let (queue, allocator, list, fence) = crate::xbox::queue::tests::objects(device);
+    let target = target(device);
+    let (heap, handle) = target_heap(device);
+    method::<CreateRtv>(device, 0xa0)(device, target, core::ptr::null(), handle);
+    let drawn = [255, 0, 255, 0];
+    for (k, (signature, offset)) in (1u64..).zip(signatures.into_iter().zip([0u64, 20])) {
+        if k > 1 {
+            let reset = method::<Reset>(list, 0x50);
+            assert_eq!(reset(list, allocator, core::ptr::null_mut()), S_OK);
+        }
+        let pixels = frame(
+            (device, queue, list, fence),
+            (pipeline, handle, target),
+            k,
+            |l| {
+                execute_one(l, (at, index_at), (signature, arguments, offset));
+            },
+        );
+        let end = pixels.len() - 4;
+        assert_eq!(
+            (&pixels[..4], &pixels[end..]),
+            (&drawn[..], &drawn[..]),
+            "record {k}"
+        );
+        release(signature, 1);
+    }
+    for object in [list, allocator, fence, queue, pipeline, heap, target] {
+        release(object, 1);
+    }
+    for object in [vertices, indices, arguments, root] {
         release(object, 1);
     }
     release(device, 1);

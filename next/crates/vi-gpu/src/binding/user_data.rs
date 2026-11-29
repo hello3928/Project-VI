@@ -156,9 +156,6 @@ pub struct DrawInputs {
     /// The title GPU address of the draw's vertex buffer table
     /// (`crate::binding::vertex_table`), if one was written.
     pub vertex_table: Option<u64>,
-    /// The base vertex of an indexed draw; the first vertex of a draw of
-    /// no index buffer.
-    pub base_vertex: u32,
 }
 
 /// The user data `interface` reads, from `args`, the list's `heaps` and
@@ -214,7 +211,6 @@ fn resolve(
             .vertex_table
             .map(|address| half(address, high))
             .ok_or(Miss::Unset),
-        UserSource::BaseVertex => Ok(draw.base_vertex),
         UserSource::Constant { parameter, offset } => match args.value(u32::from(parameter)) {
             RootValue::Constants => Ok(args.constant(u32::from(parameter), u32::from(offset))),
             _ => Err(Miss::Unset),
@@ -360,26 +356,21 @@ mod tests {
     }
 
     #[test]
-    fn a_vertex_program_gets_the_draws_vertex_table_and_base_vertex() {
+    fn a_vertex_program_gets_the_draws_vertex_table() {
         let interface = reading(&[
             (0, UserSource::VertexTable { high: false }),
             (1, UserSource::VertexTable { high: true }),
-            (2, UserSource::BaseVertex),
         ]);
         let draw = DrawInputs {
             vertex_table: Some(0x0000_0042_8765_4320),
-            base_vertex: (-3i32).cast_unsigned(),
         };
         let args = RootArgs::default();
         let (data, missed) = assemble(&interface, &args, Heaps::default(), draw);
-        assert_eq!(&data[..3], &[0x8765_4320, 0x42, (-3i32).cast_unsigned()]);
+        assert_eq!(&data[..2], &[0x8765_4320, 0x42]);
         assert_eq!(missed, Unresolved::default());
-        let none = DrawInputs {
-            vertex_table: None,
-            ..draw
-        };
+        let none = DrawInputs { vertex_table: None };
         let (data, missed) = assemble(&interface, &args, Heaps::default(), none);
-        assert_eq!(&data[..3], &[0, 0, (-3i32).cast_unsigned()]);
+        assert_eq!(&data[..2], &[0, 0]);
         assert_eq!(missed.unset, 2, "no table: both halves count");
     }
 }

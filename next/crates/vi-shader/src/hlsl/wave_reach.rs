@@ -44,11 +44,13 @@ const MAX_WALK: usize = 1 << 16;
 pub(super) type Term = (Bool, Option<LaneTest>);
 
 /// Per console wave of the group, the terms (any of which holds) under
-/// which the wave has a lane at block `b`; `None` where it cannot be told.
-pub(super) fn of(cx: &mut Cx<'_>, b: BlockId) -> Result<Option<Vec<Vec<Term>>>, Refusal> {
-    let Some(reach) = cx.p.structured.blocks().get(b.index()).map(|l| l.reach) else {
-        return Ok(None);
-    };
+/// which the wave has a lane at block `b`, which a lane reaches where
+/// `reach` holds; `None` where it cannot be told.
+pub(super) fn of(
+    cx: &mut Cx<'_>,
+    b: BlockId,
+    reach: Bool,
+) -> Result<Option<Vec<Vec<Term>>>, Refusal> {
     let Some(atoms) = lane_atoms(cx, reach, b) else {
         return Ok(None);
     };

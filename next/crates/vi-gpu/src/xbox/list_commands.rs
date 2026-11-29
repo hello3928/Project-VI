@@ -117,6 +117,9 @@ pub(crate) struct DrawState {
     pub(crate) table_cursor: Cursor,
     /// The table of the buffers set now, if this recording wrote one.
     pub(crate) vertex_table: Option<u64>,
+    /// Where the recording writes its next indirect draw records
+    /// (`crate::xbox::indirect_draws`).
+    pub(crate) draws_cursor: Cursor,
     /// The buffers copies, resolves and indirect executions moved out of
     /// common since the last draw.
     pub(crate) buffers: BufferStates,
@@ -155,6 +158,7 @@ impl DrawState {
         self.vertex_views.clear();
         self.table_cursor = Cursor::default();
         self.vertex_table = None;
+        self.draws_cursor = Cursor::default();
         self.buffers.clear();
         self.targets = DrawTargets::default();
         self.views.clear();
@@ -199,6 +203,14 @@ impl DrawState {
         self.buffers.clear();
         self.table_cursor = Cursor::default();
         self.vertex_table = None;
+        self.draws_cursor = Cursor::default();
+    }
+
+    /// The pipeline the list set, or null.
+    pub(crate) fn pipeline(&self) -> This {
+        self.pipeline
+            .as_ref()
+            .map_or(core::ptr::null_mut(), Held::this)
     }
 
     /// Sets vertex buffer slots `start` on to `views`; the next draw that

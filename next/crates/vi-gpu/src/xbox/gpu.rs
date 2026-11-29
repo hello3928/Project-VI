@@ -48,6 +48,7 @@ use crate::xbox::counters::CounterLine;
 use crate::xbox::fence_watch::FenceWatch;
 use crate::xbox::fixed_samplers::{FixedSamplers, MAX_DISTINCT_FIXED_SAMPLERS};
 use crate::xbox::frame::FrameClock;
+use crate::xbox::indirect_draws::IndirectDraws;
 use crate::xbox::indirect_mesh::MeshCounts;
 use crate::xbox::page_pool::PagePools;
 use crate::xbox::page_views::PageViews;
@@ -124,6 +125,9 @@ pub struct GpuDiagnostics {
     /// Vertex buffer table blocks held by recordings, and the pool's
     /// blocks (0 before the pool is made).
     pub vertex_table_blocks: (usize, usize),
+    /// Indirect draw record blocks held by recordings, and the pool's
+    /// blocks (0 before the program is made).
+    pub indirect_draw_blocks: (usize, usize),
 }
 
 /// What the frame line counts: draws, dispatches and mesh dispatches
@@ -333,6 +337,9 @@ struct OwnPrograms {
     /// The check of indirect mesh dispatches' group counts (without it
     /// they are skipped).
     mesh_counts: OnceLock<Option<MeshCounts>>,
+    /// The copy of indirect draw records behind their base vertices
+    /// (without it such executions are skipped).
+    indirect_draws: OnceLock<Option<IndirectDraws>>,
     /// The memory vertex buffer tables are written in, made with the
     /// first raw vertex program (without it vertex table draws are
     /// skipped).
@@ -436,6 +443,21 @@ impl Gpu {
             detiles: AtomicU64::new(0),
             copies: Copies::default(),
         })
+    }
+
+    /// The indirect draw program, compiled at its first use; `None`
+    /// (logged once) when it cannot be.
+    pub(crate) fn indirect_draws(&self) -> Option<&IndirectDraws> {
+        self.own
+            .indirect_draws
+            .get_or_init(|| {
+                IndirectDraws::new(&self.device)
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "indirect draws of a base vertex are skipped");
+                    })
+                    .ok()
+            })
+            .as_ref()
     }
 
     /// The check of indirect mesh dispatches' group counts
@@ -1109,6 +1131,12 @@ impl Gpu {
             ring_blocks: self.ring.counts(self.pool()),
             vertex_table_blocks: self
                 .vertex_tables()
+                .map_or((0, 0), |t| t.counts(self.pool())),
+            indirect_draw_blocks: self
+                .own
+                .indirect_draws
+                .get()
+                .and_then(Option::as_ref)
                 .map_or((0, 0), |t| t.counts(self.pool())),
             lists: self.pool().counts(),
             resources,

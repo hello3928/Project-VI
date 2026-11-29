@@ -39,9 +39,10 @@
 //! vertex programs of the title's first boot that read the table load
 //! entry `k`, at 16 bytes an entry, for exactly the input slots `k` of
 //! their pipeline's input layout (the other two for fewer slots than it
-//! lists), and every one fetches at v0 plus dword 2. The translator binds them as such
-//! (`hlsl::UserSource::VertexTable`, `BaseVertex`); a program that reads
-//! any other is refused, as any system value it does not supply.
+//! lists), and every one fetches at v0 plus dword 2. The translator binds
+//! them as such (`hlsl::UserSource::VertexTable`, and the host constant
+//! `hlsl::HostConstant::BaseVertex`); a program that reads any other is
+//! refused, as any system value it does not supply.
 //!
 //! **Mesh programs** (slot 2 of a graphics description) are read as the
 //! container's are: their group from the subgroup registers

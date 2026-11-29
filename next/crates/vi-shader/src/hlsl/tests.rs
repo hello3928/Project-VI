@@ -785,6 +785,244 @@ fn a_barrier_a_waves_lanes_reach_apart_is_refused_where_the_group_reaches_it_apa
     compile(&ok(&one, Options::default()));
 }
 
+/// Where a consuming wave's exchange lies against its barrier, in
+/// [`producer_consumer_mesh`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Consumer {
+    /// Waits, reads LDS, then takes the first lane's copy.
+    ExchangesAfter,
+    /// Takes the first lane's copy, then waits.
+    ExchangesBefore,
+    /// Takes the first lane's copy, waits, and takes it again.
+    ExchangesAround,
+    /// Takes the first lane's copy and never waits.
+    NeverWaits,
+}
+
+/// A mesh program of two 64-lane console waves (each two host waves on a
+/// 32-lane host) in a producer's and a consumer's branch on the wave
+/// index (s3 bits 24-27), the form in which a mesh program's first wave
+/// hands the second its output counts: wave 0 writes v2 to LDS and waits
+/// at a barrier, wave 1 reads it back and takes the first lane's copy
+/// (`v_readfirstlane_b32`, an exchange across the halves), waiting at a
+/// barrier of its own where `consumer` says; then every lane exports.
+fn producer_consumer_mesh(consumer: Consumer) -> NativeProgram {
+    const V_MBCNT_HI_U32_B32: u32 = 0x366;
+    const S_BFE_U32: u32 = 0x27;
+    const V_ADD_NC_U32: u32 = 0x25;
+    let mut a = Asm::new();
+    a.i(&asm::vop3(op::V_MBCNT_LO_U32_B32, 0, [int(-1), int(0), 0]))
+        .i(&asm::vop3(V_MBCNT_HI_U32_B32, 0, [int(-1), v(0), 0]))
+        .w(asm::vop2(V_LSHLREV_B32, 1, int(2), 0))
+        .w(asm::vop1(op::V_MOV_B32, 2, int(3)))
+        .w(asm::sop2(S_BFE_U32, 8, 3, asm::LITERAL))
+        .w(0x18 | 4 << 16)
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(0)))
+        .branch(op::S_CBRANCH_SCC1, "consumer")
+        .i(&ds(DS_WRITE_B32, 0, 1, 2, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .branch(op::S_BRANCH, "join")
+        .label("consumer");
+    if consumer == Consumer::ExchangesAfter {
+        a.w(asm::sopp(S_BARRIER, 0));
+    }
+    a.i(&ds(DS_READ_B32, 2, 1, 0, 0))
+        .w(asm::vop1(op::V_READFIRSTLANE_B32, 9, v(2)))
+        .w(asm::vop1(op::V_MOV_B32, 2, 9));
+    if matches!(
+        consumer,
+        Consumer::ExchangesBefore | Consumer::ExchangesAround
+    ) {
+        a.w(asm::sopp(S_BARRIER, 0));
+    }
+    if consumer == Consumer::ExchangesAround {
+        a.w(asm::vop2(V_ADD_NC_U32, 2, v(1), 2))
+            .w(asm::vop1(op::V_READFIRSTLANE_B32, 9, v(2)))
+            .w(asm::vop1(op::V_MOV_B32, 2, 9));
+    }
+    a.label("join");
+    for k in [1, 3, 4] {
+        a.w(asm::vop1(op::V_MOV_B32, k, int(0)));
+    }
+    a.i(&exp(12, 0xF, 1)).i(&exp(20, 1, 1)).end();
+    let mut p = mesh_of(a.words(), 0);
+    p.lds_bytes = Some(512);
+    if let StageIo::Ms(m) = &mut p.io {
+        m.threads = 128;
+        m.max_vertices = 128;
+        m.max_primitives = 128;
+    }
+    p
+}
+
+#[test]
+fn an_exchange_after_barriers_each_wave_meets_in_its_own_branch_is_counted() {
+    // Before: refused for a barrier the waves reach apart, before an
+    // exchange across halves.
+    let t = ok(
+        &producer_consumer_mesh(Consumer::ExchangesAfter),
+        Options::default(),
+    );
+    let body = t.source.split("void main").nth(1).unwrap_or("");
+    assert!(body.contains("vi_bar_end();"), "{}", t.source);
+    // The producer's arm is written first, so every thread meets the
+    // exchange after one barrier: its own arm's, or the producer's.
+    let producer = body.find("vi_lds_store(").unwrap_or(usize::MAX);
+    let share = body.find("vi_share(").unwrap_or(0);
+    assert!(producer < share, "{}", t.source);
+    assert_eq!(body.matches("vi_barrier();").count(), 2, "{}", t.source);
+    compile(&t);
+    // The consumer exchanging before its barrier: its arm is written
+    // first, where no thread has met a barrier yet.
+    let t = ok(
+        &producer_consumer_mesh(Consumer::ExchangesBefore),
+        Options::default(),
+    );
+    let body = t.source.split("void main").nth(1).unwrap_or("");
+    let producer = body.find("vi_lds_store(").unwrap_or(0);
+    let share = body.find("vi_share(").unwrap_or(usize::MAX);
+    assert!(share < producer, "{}", t.source);
+    compile(&t);
+    // A consumer that never waits exchanges where no thread has met a
+    // barrier; the producer's waits for it to end, as on the console.
+    compile(&ok(
+        &producer_consumer_mesh(Consumer::NeverWaits),
+        Options::default(),
+    ));
+}
+
+#[test]
+fn an_exchange_where_the_waves_have_met_different_barriers_is_refused() {
+    // The consumer exchanges before its barrier and after it: whichever
+    // arm is written first, at one of its exchanges the producer's threads
+    // have met one barrier more or one fewer, and the exchange's host
+    // barriers would pair with the producer's.
+    let r = translate(
+        &producer_consumer_mesh(Consumer::ExchangesAround),
+        Signatures::default(),
+        &Options::default(),
+    );
+    assert_eq!(
+        r.map(|_| ()),
+        Err(Refusal::Flow(
+            "a group barrier the waves reach apart, before an exchange across halves"
+        ))
+    );
+}
+
+/// `while (a != 0) { v5 += 1; a >>= 1; }` with EXEC narrowed per lane
+/// (its 64-bit form where `wave64`): the lanes leave the loop at
+/// different iterations.
+fn bit_length_loop(wave64: bool) -> Vec<u32> {
+    const S_AND_B32: u32 = 0x0e;
+    const V_CMP_NE_U32: u32 = 0xc5;
+    const V_ADD_NC_U32: u32 = 0x25;
+    const V_LSHRREV_B32: u32 = 0x16;
+    let (mov, and) = if wave64 {
+        (op::S_MOV_B64, op::S_AND_B64)
+    } else {
+        (op::S_MOV_B32, S_AND_B32)
+    };
+    let mut a = Asm::new();
+    a.w(asm::sop1(mov, 6, EXEC))
+        .w(asm::vop1(op::V_MOV_B32, 5, int(0)))
+        .label("loop")
+        .w(asm::vopc(V_CMP_NE_U32, int(0), 2))
+        .w(asm::sop2(and, EXEC, EXEC, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "end")
+        .w(asm::vop2(V_ADD_NC_U32, 5, int(1), 5))
+        .w(asm::vop2(V_LSHRREV_B32, 2, int(1), 2))
+        .branch(op::S_BRANCH, "loop")
+        .label("end")
+        .w(asm::sop1(mov, EXEC, 6));
+    a.words()
+}
+
+/// [`bit_length_loop`], then every lane writes its count to LDS, waits
+/// at a barrier and reads the count of the thread 32 on (v5): in the
+/// other console wave of a group of two 32-lane waves.
+pub(super) fn barrier_after_a_divergent_loop(wave64: bool) -> Vec<u32> {
+    const V_ADD_NC_U32: u32 = 0x25;
+    const V_AND_B32: u32 = 0x1b;
+    let mut a = Asm::new();
+    a.i(&bit_length_loop(wave64))
+        .i(&ds(DS_WRITE_B32, 0, 1, 5, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .w(asm::vop2(V_ADD_NC_U32, 6, asm::LITERAL, 1))
+        .w(128)
+        .w(asm::vop2(V_AND_B32, 6, asm::LITERAL, 6))
+        .w(0xFF)
+        .i(&ds(DS_READ_B32, 5, 6, 0, 0));
+    a.words()
+}
+
+#[test]
+fn a_barrier_every_thread_reaches_after_a_divergent_loop_is_the_groups() {
+    // Two 32-lane console waves whose lanes leave the loop apart: the
+    // barrier after it is reached on a lane condition, but by every lane
+    // once. Before: refused for a barrier the waves reach apart, which a
+    // wave's lanes reach apart.
+    let p = compute(
+        lanes_program(&barrier_after_a_divergent_loop(false)),
+        WaveSize::Wave32,
+        64,
+        512,
+    );
+    let t = ok(&p, Options::default());
+    assert!(!t.source.contains("vi_bar_end"), "{}", t.source);
+    assert!(t.source.contains("\n  vi_barrier();\n"), "{}", t.source);
+    compile(&t);
+    // One split 64-lane console wave, whose halves meet it together.
+    let p = compute(
+        lanes_program(&barrier_after_a_divergent_loop(true)),
+        WaveSize::Wave64,
+        64,
+        512,
+    );
+    compile(&ok(&p, Options::default()));
+}
+
+/// [`bit_length_loop`] on a 32-lane wave, then wave 0 (by its first
+/// lane's thread id) writes its counts to LDS and waits at a barrier in
+/// its own branch, and wave 1 waits at another and reads them (v5).
+pub(super) fn wave_barriers_after_a_divergent_loop() -> Vec<u32> {
+    const V_SUBREV_NC_U32: u32 = 0x27;
+    let mut a = Asm::new();
+    a.i(&bit_length_loop(false))
+        .w(asm::vop1(op::V_READFIRSTLANE_B32, 8, v(0)))
+        .w(asm::sop2(S_LSHR_B32, 8, 8, int(5)))
+        .w(asm::sopc(op::S_CMP_LG_U32, 8, int(0)))
+        .branch(op::S_CBRANCH_SCC1, "other")
+        .i(&ds(DS_WRITE_B32, 0, 1, 5, 0))
+        .w(asm::sopp(S_BARRIER, 0))
+        .branch(op::S_BRANCH, "join")
+        .label("other")
+        .w(asm::sopp(S_BARRIER, 0))
+        .w(asm::vop2(V_SUBREV_NC_U32, 6, asm::LITERAL, 1))
+        .w(128)
+        .i(&ds(DS_READ_B32, 5, 6, 0, 0))
+        .label("join");
+    a.words()
+}
+
+#[test]
+fn barriers_behind_the_waves_scalars_after_a_divergent_loop_are_counted() {
+    // The loop's lanes leave it apart, so the structuring stage's reach of
+    // the blocks after it holds their compare; from the loop's exit, which
+    // every lane reaches, the barriers are behind the wave's own scalars.
+    // Before: refused for a barrier the waves reach apart, which a wave's
+    // lanes reach apart.
+    let p = compute(
+        lanes_program(&wave_barriers_after_a_divergent_loop()),
+        WaveSize::Wave32,
+        64,
+        512,
+    );
+    let t = ok(&p, Options::default());
+    assert!(t.source.contains("vi_bar_end();"), "{}", t.source);
+    compile(&t);
+}
+
 /// The (semantic, index, register) of each element of signature part
 /// `part` (`OSG1`, `PSG1`) of a DXIL container.
 fn signature_registers(dxil: &[u8], part: [u8; 4]) -> Vec<(String, u32, u32)> {
