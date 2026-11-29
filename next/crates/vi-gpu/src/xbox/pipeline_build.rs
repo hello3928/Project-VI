@@ -28,11 +28,11 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface as _;
 
-use crate::binding::{Interface, RootSignatures, StageSet, interface};
+use crate::binding::{Components, Interface, RootSignatures, StageSet, interface};
 use crate::breadcrumbs::ShaderHashes;
 use crate::device::{Caps, TextureFormats};
 use crate::error::{GpuError, Result};
-use crate::shader::{Refusal, Stage, Translated};
+use crate::shader::{Link, Refusal, ShaderTranslator, Stage, Translated};
 use crate::xbox::native_census::reason_class;
 use crate::xbox::pipeline::Shader;
 use crate::xbox::pipeline_mesh::{self, NO_MESH_SHADERS};
@@ -163,6 +163,9 @@ pub(crate) struct Build {
     hashes: ShaderHashes,
     /// The graphics state, for graphics and mesh pipelines.
     graphics: Option<GraphicsState>,
+    /// The programs it runs in place of its `shaders`, where their
+    /// parameters are packed ([`pack`]).
+    packed: OnceLock<Vec<Arc<Shader>>>,
     host: OnceLock<ID3D12PipelineState>,
 }
 
@@ -178,6 +181,7 @@ impl Build {
             hashes: ShaderHashes([hash(0), hash(1)]),
             shaders,
             graphics,
+            packed: OnceLock::new(),
             host: OnceLock::new(),
         }
     }
@@ -211,6 +215,11 @@ impl Build {
         self.host.get()
     }
 
+    /// The programs it runs: its shaders, or their packed layouts.
+    pub(crate) fn running(&self) -> &[Arc<Shader>] {
+        self.packed.get().unwrap_or(&self.shaders)
+    }
+
     /// The interfaces of its translated programs, once ready.
     pub(crate) fn interfaces(&self) -> impl Iterator<Item = &Interface> {
         self.programs().map(|(_, interface)| interface)
@@ -218,7 +227,7 @@ impl Build {
 
     /// Its translated programs, once ready, with their interfaces.
     pub(crate) fn programs(&self) -> impl Iterator<Item = (&Shader, &Interface)> {
-        self.shaders.iter().filter_map(|s| {
+        self.running().iter().filter_map(|s| {
             let translated = s.translated().and_then(core::result::Result::ok)?;
             Some((s.as_ref(), &translated.interface))
         })
@@ -349,10 +358,42 @@ pub(crate) enum NotMade {
     Host(GpuError),
 }
 
-/// The translation of each of `build`'s shaders, made now if need be.
+/// Lays out the parameters of mesh pipeline `build` packed where its mesh
+/// program's outputs are over the host's limit by rows: its pixel program
+/// then declares the components it reads, and its mesh program outputs
+/// those and no others.
+fn pack(build: &Build, translator: &dyn ShaderTranslator) -> core::result::Result<(), NotMade> {
+    let of = |stage: Stage| build.shaders.iter().find(|s| s.stage() == stage);
+    let Some(mesh) = of(Stage::Mesh) else {
+        return Ok(());
+    };
+    if *mesh.translate_with(translator) != Err(Refusal::MeshOutputs) {
+        return Ok(());
+    }
+    let pixel = of(Stage::Pixel).map(|s| s.variant(Link::Packed));
+    let reads = match pixel.as_ref().map(|p| p.translate_with(translator)) {
+        Some(Ok(program)) => program
+            .interface
+            .packed
+            .ok_or(NotMade::Unbindable("a pixel program of no packed layout"))?,
+        Some(Err(refusal)) => return Err(NotMade::Refused(refusal.clone())),
+        None => Components::default(),
+    };
+    let mesh = mesh.variant(Link::Reads(reads));
+    let packed = build.shaders.iter().map(|s| match s.stage() {
+        Stage::Mesh => Arc::clone(&mesh),
+        Stage::Pixel => Arc::clone(pixel.as_ref().unwrap_or(s)),
+        _ => Arc::clone(s),
+    });
+    let _ = build.packed.set(packed.collect());
+    Ok(())
+}
+
+/// The translation of each program `build` runs, made now if need be.
 fn translate(build: &Build) -> core::result::Result<(), NotMade> {
     let translator = crate::xbox::translator();
-    for shader in &build.shaders {
+    pack(build, translator)?;
+    for shader in build.running() {
         let translated = shader.translate_with(translator);
         let program = translated
             .as_ref()
@@ -386,7 +427,7 @@ fn make(
     let root = roots.get(build.set);
     let program = |stage: Stage| -> Option<&Translated> {
         build
-            .shaders
+            .running()
             .iter()
             .find(|s| s.stage() == stage)
             .and_then(|s| s.translated())

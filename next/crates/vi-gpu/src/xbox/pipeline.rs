@@ -32,7 +32,7 @@
 //! the rest of such a stream is ignored, logged.
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_GRAPHICS_PIPELINE_STATE_DESC, ID3D12DeviceChild, ID3D12Object, ID3D12Pageable,
@@ -41,7 +41,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::{GUID, Interface};
 
 use crate::breadcrumbs::ShaderHashes;
-use crate::shader::{Refusal, ShaderCode, ShaderTranslator, Stage, Translated, shader_hash};
+use crate::shader::{Link, Refusal, ShaderCode, ShaderTranslator, Stage, Translated, shader_hash};
 use crate::xbox::device::{DeviceRef, answer_device};
 use crate::xbox::object::{
     self, E_INVALIDARG, E_UNEXPECTED, Hresult, Kind, Object, S_FALSE, S_OK, Table, This, guard,
@@ -51,6 +51,10 @@ use crate::xbox::pipeline_state::GraphicsState;
 
 /// The most distinct shader containers kept at once.
 pub(crate) const MAX_SHADERS: usize = 65_536;
+
+/// The most parameter layouts kept of one container; a mesh program has
+/// one per set of components its pixel programs read.
+const MAX_VARIANTS: usize = 64;
 
 /// The largest shader container or root signature taken.
 pub(crate) const MAX_SHADER_BYTES: usize = 4 << 20;
@@ -76,11 +80,44 @@ pub(crate) struct Shader {
     stage: Stage,
     hash: u64,
     bytes: Vec<u8>,
+    /// How its parameters are laid out: by rows, but for a variant.
+    link: Link,
     translated: OnceLock<core::result::Result<Translated, Refusal>>,
     fixed_table: OnceLock<u64>,
+    /// The same container with other layouts, as pipelines asked
+    /// ([`Shader::variant`]), at most [`MAX_VARIANTS`].
+    variants: Mutex<Vec<Arc<Shader>>>,
 }
 
 impl Shader {
+    /// A container, not yet translated.
+    fn new(stage: Stage, hash: u64, bytes: Vec<u8>, link: Link) -> Self {
+        Self {
+            stage,
+            hash,
+            bytes,
+            link,
+            translated: OnceLock::new(),
+            fixed_table: OnceLock::new(),
+            variants: Mutex::default(),
+        }
+    }
+
+    /// The container with its parameters laid out as `link` says, a
+    /// program of its own, shared by the pipelines that ask for the same
+    /// layout (past [`MAX_VARIANTS`] layouts, one of this pipeline's own).
+    pub(crate) fn variant(&self, link: Link) -> Arc<Shader> {
+        let mut known = self.variants.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(shader) = known.iter().find(|s| s.link == link) {
+            return Arc::clone(shader);
+        }
+        let shader = Arc::new(Self::new(self.stage, self.hash, self.bytes.clone(), link));
+        if known.len() < MAX_VARIANTS {
+            known.push(Arc::clone(&shader));
+        }
+        shader
+    }
+
     /// Its stage.
     pub(crate) fn stage(&self) -> Stage {
         self.stage
@@ -106,6 +143,7 @@ impl Shader {
                 stage: self.stage,
                 bytes: &self.bytes,
                 hash: self.hash,
+                link: self.link,
             })
         })
     }
@@ -141,13 +179,7 @@ impl Shaders {
         {
             return shader;
         }
-        let shader = Arc::new(Shader {
-            stage,
-            hash,
-            bytes: bytes.to_vec(),
-            translated: OnceLock::new(),
-            fixed_table: OnceLock::new(),
-        });
+        let shader = Arc::new(Shader::new(stage, hash, bytes.to_vec(), Link::Rows));
         if self.0.len() >= MAX_SHADERS {
             self.0.retain(|_, s| s.strong_count() > 0);
         }

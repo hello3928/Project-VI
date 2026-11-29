@@ -27,10 +27,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{Options, Signatures, Translation, translate};
-use crate::container::{NativeProgram, ShaderContainer, SignatureElement};
+use super::{Components, Link, MESH_OUTPUTS_OVER, Options, Signatures, Translation, translate};
+use crate::container::{HwStage, NativeProgram, ShaderContainer, SignatureElement, StageIo};
 use crate::dxc::{Dxc, DxcError, Job};
-use crate::isa::WaveSize;
+use crate::isa::{Fields, WaveSize};
 use crate::pack_tests::{MARKER, find_all, record};
 
 /// Compile threads, unless `PVI_CENSUS_WORKERS` says otherwise.
@@ -59,6 +59,9 @@ struct Tally {
     compiled: BTreeMap<String, usize>,
     validated: BTreeMap<String, usize>,
     refused: BTreeMap<String, usize>,
+    /// Mesh programs over the host's output limit by rows that fit packed
+    /// ([`translate_linked`]), per stage.
+    packed: BTreeMap<String, usize>,
     refused_by_stage: BTreeMap<String, BTreeMap<String, usize>>,
     emit_by_stage: BTreeMap<String, Duration>,
     slowest: Vec<(Duration, u64, String)>,
@@ -177,7 +180,7 @@ fn run_one(dxc: &Dxc, (item, plan): (&Item, Plan), options: Options, tally: &Mut
         primitive_outputs: &item.prims,
     };
     let started = Instant::now();
-    let t = translate(&item.program, sigs, &options);
+    let t = translate_linked(&item.program, sigs, &options);
     let emit_time = started.elapsed();
     note_emit(tally, &key, &item.program, emit_time);
     let lock = || {
@@ -200,6 +203,9 @@ fn run_one(dxc: &Dxc, (item, plan): (&Item, Plan), options: Options, tally: &Mut
             return;
         }
     };
+    if item.program.stage == HwStage::Ms && t.interface.packed.is_some() {
+        *lock().packed.entry(key.clone()).or_default() += 1;
+    }
     if emit_only() || !plan.compile {
         let mut g = lock();
         note_new(&mut g, item.id, plan, &key);
@@ -226,6 +232,45 @@ fn run_one(dxc: &Dxc, (item, plan): (&Item, Plan), options: Options, tally: &Mut
         *g.new_validated.entry(key.clone()).or_default() += 1;
     }
     count_compile(&mut g, key, r, elapsed, &t);
+}
+
+/// [`translate`]; a mesh program over the host's output limit by rows is
+/// laid out packed for a pixel program that reads everything it exports,
+/// the most its pipeline's pixel program can read of it.
+fn translate_linked(
+    program: &NativeProgram,
+    sigs: Signatures<'_>,
+    options: &Options,
+) -> Result<Translation, super::Refusal> {
+    match translate(program, sigs, options) {
+        Err(e) if e == MESH_OUTPUTS_OVER && !link_is("rows") => {
+            let link = Link::Reads(exported(program));
+            translate(program, sigs, &Options { link, ..*options })
+        }
+        r => r,
+    }
+}
+
+/// The parameter components mesh program `program`'s vertices export.
+fn exported(program: &NativeProgram) -> Components {
+    let mut out = Components::default();
+    let StageIo::Ms(io) = &program.io else {
+        return out;
+    };
+    let code = program.patched_code();
+    let Ok(decoded) = crate::isa::Program::decode(&code, program.wave) else {
+        return out;
+    };
+    for inst in decoded.instructions() {
+        let Fields::Exp(e) = inst.fields else {
+            continue;
+        };
+        let param = e.target.wrapping_sub(32);
+        if let Some(o) = io.outputs.iter().find(|o| o.param == param) {
+            assert!(out.add(u32::from(o.row), e.en), "a row of a signature");
+        }
+    }
+    out
 }
 
 /// Records that the program `id` emits, and whether it is new.
@@ -384,6 +429,7 @@ fn the_users_shader_pack_translates_compiles_and_validates() {
         .unwrap_or(usize::MAX);
     let options = Options {
         approximate_halves: std::env::var("PVI_CENSUS_APPROX").is_ok_and(|v| v == "1"),
+        link: census_link(),
         ..Options::default()
     };
     let data = std::fs::read(&path).expect("PVI_SHADER_PACK names a readable file");
@@ -433,6 +479,21 @@ fn the_users_raw_records_translate_compile_and_validate() {
         ..Options::default()
     };
     run_census(dxc, items, limit, options);
+}
+
+/// `PVI_CENSUS_LINK=packed`: pixel programs in the packed layout; `rows`:
+/// mesh programs by rows alone.
+fn link_is(name: &str) -> bool {
+    std::env::var("PVI_CENSUS_LINK").is_ok_and(|v| v == name)
+}
+
+/// The layout every program is first translated with.
+fn census_link() -> Link {
+    if link_is("packed") {
+        Link::Packed
+    } else {
+        Link::Rows
+    }
 }
 
 /// Translates, compiles and counts `items` (those of `PVI_CENSUS_STAGE`,
@@ -502,8 +563,14 @@ fn plans(items: &[Item]) -> Vec<Plan> {
         .collect()
 }
 
-/// The new programs per stage, and `PVI_CENSUS_EMITTED` written.
+/// The packed and the new programs per stage, and `PVI_CENSUS_EMITTED`
+/// written.
 fn write_emitted(t: &mut Tally) {
+    for (k, n) in &t.packed {
+        eprintln!(
+            "hlsl census: {k}: {n} of them packed for a pixel program reading all they export"
+        );
+    }
     for (k, n) in &t.new_emitted {
         let v = t.new_validated.get(k).copied().unwrap_or(0);
         eprintln!("hlsl census: {k}: {n} new programs emit, {v} of them validate");

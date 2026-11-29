@@ -3,8 +3,8 @@
 //! [`gpu_tests`](super::gpu_tests) runs some of them on the GPU.
 
 use super::{
-    HostConstant, HostWave, Interface, Options, Refusal, Signatures, Stage, Translation,
-    UserSource, ViewKind, translate,
+    Components, HostConstant, HostWave, Interface, Link, Options, Refusal, Signatures, Stage,
+    Translation, UserSource, ViewKind, translate,
 };
 use crate::asm::{self, Asm, EXEC, NULL, VCC, int, op, v};
 use crate::container::{
@@ -1106,6 +1106,163 @@ fn mesh_outputs_past_the_hosts_size_limit_are_refused() {
     );
     // Up to row 29 fits (32,000 bytes).
     compile(&ok(&mesh_rows([0, 1, 29]), Options::default()));
+}
+
+/// A pixel program reading channels x and y of input rows `rows` flat
+/// (`v_interp_mov_f32`, one attribute each) and exporting them to MRT 0.
+pub(super) fn reading_pixel_program(rows: &[u8]) -> NativeProgram {
+    let mut a = Asm::new();
+    for (k, _) in rows.iter().enumerate().take(2) {
+        let k = u32::try_from(k).unwrap_or(0);
+        for chan in 0..2 {
+            let dst = 4 + 2 * k + chan;
+            a.w(0x32 << 26 | dst << 18 | 2 << 16 | k << 10 | chan << 8 | 2);
+        }
+    }
+    a.i(&asm::exp_mrt0(4)).end();
+    let inputs = rows
+        .iter()
+        .enumerate()
+        .map(|(attr, &row)| PsInput {
+            usage: Usage::Generic,
+            row,
+            mask: 3,
+            attr: u8::try_from(attr).unwrap_or(0),
+            flat: true,
+            fp16: false,
+            pack2: false,
+            row2: 0,
+        })
+        .collect();
+    NativeProgram {
+        stage: HwStage::Ps,
+        wave: WaveSize::Wave64,
+        code: a.words(),
+        vgprs: 8,
+        sgprs: None,
+        lds_bytes: None,
+        user_data: Vec::new(),
+        resources: Vec::new(),
+        io: StageIo::Ps {
+            inputs,
+            input_addr: 2,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+    }
+}
+
+/// Options with the parameters laid out as `link` says.
+fn linked(link: Link) -> Options {
+    Options {
+        link,
+        ..Options::default()
+    }
+}
+
+#[test]
+fn packed_mesh_outputs_are_the_components_the_pixel_program_reads() {
+    // A pixel program reading rows 0 and 31 (x and y of each), and the mesh
+    // program of rows 0, 1 and 31 that is refused by rows.
+    let pixel = reading_pixel_program(&[0, 31]);
+    let target = [signature("SV_Target", 0, 64, 3)];
+    let sigs = Signatures {
+        outputs: &target,
+        ..Signatures::default()
+    };
+    let ps = translate(&pixel, sigs, &linked(Link::Packed)).expect("the pixel program");
+    let reads = ps.interface.packed.expect("a packed layout");
+    let listed: Vec<_> = reads.iter().collect();
+    assert_eq!(listed, [(0, 0), (0, 1), (31, 0), (31, 1)]);
+    let ms = ok(&mesh_rows([0, 1, 31]), linked(Link::Reads(reads)));
+    assert_eq!(ms.interface.packed, Some(reads));
+    assert!(
+        !ms.source.contains("vi_verts[vi_gi].a1") && !ms.source.contains("ATTR4;"),
+        "row 1 nothing reads: {}",
+        ms.source
+    );
+    let (Some(ms_dxil), Some(ps_dxil)) = (compile(&ms), compile(&ps)) else {
+        return;
+    };
+    let attributes =
+        |dxil: &[u8], part: [u8; 4]| -> Vec<(u32, u32, u8)> { signature_components(dxil, part) };
+    let written = attributes(&ms_dxil, *b"OSG1");
+    assert_eq!(
+        written,
+        attributes(&ps_dxil, *b"ISG1"),
+        "the same registers"
+    );
+    assert_eq!(
+        written,
+        [(0, 1, 1), (1, 1, 2), (124, 1, 4), (125, 1, 8)],
+        "four components of one register"
+    );
+    // By rows neither declares a packed layout.
+    assert_eq!(
+        ok(&mesh_rows([0, 1, 2]), Options::default())
+            .interface
+            .packed,
+        None
+    );
+}
+
+#[test]
+fn a_packed_component_the_mesh_program_never_exports_is_0() {
+    let mut reads = Components::default();
+    assert!(reads.add(5, 0b0100) && reads.add(1, 0b0001));
+    let t = ok(&mesh_rows([0, 1, 2]), linked(Link::Reads(reads)));
+    assert!(t.source.contains("vi_verts[k].l5_2 = 0u;"), "{}", t.source);
+    assert!(!t.source.contains("vi_verts[k].l1_0"), "{}", t.source);
+    compile(&t);
+    // With no pixel program nothing is read, and only the position goes
+    // out.
+    let t = ok(
+        &mesh_rows([0, 1, 31]),
+        linked(Link::Reads(Components::default())),
+    );
+    assert!(!t.source.contains("ATTR"), "{}", t.source);
+    compile(&t);
+}
+
+#[test]
+fn packed_mesh_outputs_past_the_hosts_size_limit_are_refused() {
+    // 128 components of 64 vertices with the position: over 32 KiB; one
+    // group of 32 vertices fewer fits.
+    let mut reads = Components::default();
+    for row in 0..32 {
+        assert!(reads.add(row, 0xF));
+    }
+    let mut p = mesh_rows([0, 1, 31]);
+    let options = linked(Link::Reads(reads));
+    let r = translate(&p, Signatures::default(), &options);
+    assert_eq!(r.map(|_| ()), Err(super::MESH_OUTPUTS_OVER));
+    if let StageIo::Ms(m) = &mut p.io {
+        m.max_vertices = 32;
+    }
+    assert!(translate(&p, Signatures::default(), &options).is_ok());
+}
+
+/// The (semantic index, register, component mask) of each `ATTR` element
+/// of signature part `part` of a DXIL container.
+fn signature_components(dxil: &[u8], part: [u8; 4]) -> Vec<(u32, u32, u8)> {
+    let u32_at = |b: &[u8], at: usize| -> u32 {
+        b.get(at..at + 4)
+            .map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+    };
+    for k in 0..u32_at(dxil, 28) as usize {
+        let at = u32_at(dxil, 32 + 4 * k) as usize;
+        if dxil.get(at..at + 4) != Some(&part[..]) {
+            continue;
+        }
+        let data = &dxil[at + 8..];
+        let first = u32_at(data, 4) as usize;
+        return (0..u32_at(data, 0) as usize)
+            .map(|e| first + 32 * e)
+            .filter(|&el| data[u32_at(data, el + 4) as usize..].starts_with(b"ATTR\0"))
+            .map(|el| (u32_at(data, el + 8), u32_at(data, el + 20), data[el + 24]))
+            .collect();
+    }
+    Vec::new()
 }
 
 #[test]

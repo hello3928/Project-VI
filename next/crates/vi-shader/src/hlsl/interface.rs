@@ -321,6 +321,9 @@ pub struct Interface {
     /// Stage-to-stage parameters written (vertex, mesh) or read (pixel):
     /// signature registers, each a `nointerpolation uint4 : ATTR<n>`.
     pub parameters: Vec<u32>,
+    /// The parameter components declared, each a `nointerpolation uint`, in
+    /// a packed layout ([`super::Link`]); `None` by rows.
+    pub packed: Option<super::Components>,
     /// Pixel outputs.
     pub pixel_outputs: Vec<PixelOutput>,
     /// Mesh limits.
@@ -353,6 +356,7 @@ impl Interface {
             host_constants: Vec::new(),
             vertex_inputs: Vec::new(),
             parameters: Vec::new(),
+            packed: None,
             pixel_outputs: Vec::new(),
             mesh: None,
             lds_bytes: 0,

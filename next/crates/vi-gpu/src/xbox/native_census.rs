@@ -327,7 +327,7 @@ fn tally(all: &[Arc<Build>]) -> Tally {
             Status::Failed => 1,
             Status::Unrequested | Status::Queued => 2,
         }] += 1;
-        for shader in &build.shaders {
+        for shader in build.running() {
             if !seen.insert(Arc::as_ptr(shader)) {
                 continue;
             }

@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::emit::{Cx, OpOut, Reader};
 use super::interface::{HostConstant, MeshLimits, PixelOutput, Stage, UserSource, VertexInput};
+use super::link::{self, Components, Link, MAX_MESH_OUTPUT_BYTES};
 use super::text::hex;
 use super::{MAX_USER_DWORDS, Refusal, bools, valu};
 use crate::container::{HwStage, ResourceClass, RootKind, StageIo};
@@ -66,6 +67,9 @@ pub(super) struct StageState {
     pub group_id: bool,
     pub attrs: BTreeSet<u32>,
     pub prim_attrs: BTreeSet<u32>,
+    /// The parameter components a pixel program reads or a mesh program's
+    /// vertices export.
+    pub components: Components,
     pub targets: BTreeMap<u8, u32>,
     pub depth: bool,
     pub out_position: bool,
@@ -459,11 +463,43 @@ fn attr_row(cx: &mut Cx<'_>, attr: u8) -> Result<u32, Refusal> {
     Ok(row)
 }
 
-/// Vertex `k`'s dword of attribute channel `chan`, as a float (or the
-/// 16-bit half `high`).
-fn vertex_value(row: u32, chan: u8, high: Option<bool>, k: u8) -> String {
-    let c = ["x", "y", "z", "w"][usize::from(chan & 3)];
-    let raw = format!("GetAttributeAtVertex(vi_a{row}, {k}).{c}");
+/// What an interpolation op reads of an attribute: its row, channel and,
+/// for 16-bit values, which half. Records the component as read.
+#[derive(Clone, Copy)]
+struct Channel {
+    row: u32,
+    chan: u8,
+    high: Option<bool>,
+    packed: bool,
+}
+
+/// The channel `chan` of attribute `attr`.
+fn channel(cx: &mut Cx<'_>, attr: u8, chan: u8, high: Option<bool>) -> Result<Channel, Refusal> {
+    let row = attr_row(cx, attr)?;
+    let chan = chan & 3;
+    let packed = cx.p.options.link == Link::Packed;
+    if !cx.st.components.add(row, 1 << chan) && packed {
+        return Err(Refusal::Input("an attribute row past the host's registers"));
+    }
+    Ok(Channel {
+        row,
+        chan,
+        high,
+        packed,
+    })
+}
+
+/// Vertex `k`'s dword of a channel, as a float (or the 16-bit half).
+fn vertex_value(ch: Channel, k: u8) -> String {
+    let Channel {
+        row, chan, high, ..
+    } = ch;
+    let raw = if ch.packed {
+        format!("GetAttributeAtVertex(vi_l{row}_{chan}, {k})")
+    } else {
+        let c = ["x", "y", "z", "w"][usize::from(chan)];
+        format!("GetAttributeAtVertex(vi_a{row}, {k}).{c}")
+    };
     match high {
         None => format!("asfloat({raw})"),
         Some(h) => format!("f16tof32({raw} >> {}u)", if h { 16 } else { 0 }),
@@ -471,11 +507,11 @@ fn vertex_value(row: u32, chan: u8, high: Option<bool>, k: u8) -> String {
 }
 
 /// `P0`, `P10` or `P20` of an attribute channel.
-fn param(row: u32, chan: u8, high: Option<bool>, which: u8) -> String {
-    let p0 = vertex_value(row, chan, high, 0);
+fn param(ch: Channel, which: u8) -> String {
+    let p0 = vertex_value(ch, 0);
     match which {
         0 => p0,
-        k => format!("({} - {p0})", vertex_value(row, chan, high, k)),
+        k => format!("({} - {p0})", vertex_value(ch, k)),
     }
 }
 
@@ -529,28 +565,21 @@ fn interp32(
     v: crate::isa::Vintrp,
 ) -> Result<OpOut, Refusal> {
     let (attr, chan, _) = attr_of(v.attr)?;
-    let row = attr_row(cx, attr)?;
+    let ch = channel(cx, attr, chan, None)?;
     let dst = dst_value(cx, op, v.dst)?;
     let mut out = OpOut::default();
     let e = match inst.name() {
         "v_interp_p1_f32" => {
             let i = vgpr_value(cx, op, v.src)?;
-            format!(
-                "mad(asfloat({i}), {}, {})",
-                param(row, chan, None, 1),
-                param(row, chan, None, 0)
-            )
+            format!("mad(asfloat({i}), {}, {})", param(ch, 1), param(ch, 0))
         }
         "v_interp_p2_f32" => {
             let j = vgpr_value(cx, op, v.src)?;
             let d = vgpr_value(cx, op, v.dst)?;
-            format!(
-                "mad(asfloat({j}), {}, asfloat({d}))",
-                param(row, chan, None, 2)
-            )
+            format!("mad(asfloat({j}), {}, asfloat({d}))", param(ch, 2))
         }
         "v_interp_mov_f32" => match v.src {
-            Operand::InterpParam(p) if p <= 2 => param(row, chan, None, [1, 2, 0][usize::from(p)]),
+            Operand::InterpParam(p) if p <= 2 => param(ch, [1, 2, 0][usize::from(p)]),
             _ => {
                 return Err(Refusal::Form {
                     op: "v_interp_mov_f32",
@@ -567,7 +596,7 @@ fn interp32(
 fn interp16(cx: &mut Cx<'_>, op: &Op, inst: &Instruction, v: &Valu) -> Result<OpOut, Refusal> {
     let (attr, chan, high) = attr_of(v.src[0].ok_or(Refusal::Inconsistent("v_interp source"))?)?;
     let high = high || v.mods.opsel & 1 != 0;
-    let row = attr_row(cx, attr)?;
+    let ch = channel(cx, attr, chan, Some(high))?;
     let dst = v.dst.ok_or(Refusal::Inconsistent("v_interp destination"))?;
     let dst = dst_value(cx, op, dst)?;
     let bary = vgpr_value(
@@ -578,20 +607,13 @@ fn interp16(cx: &mut Cx<'_>, op: &Op, inst: &Instruction, v: &Valu) -> Result<Op
     let mut out = OpOut::default();
     match inst.name() {
         "v_interp_p1ll_f16" => {
-            let e = format!(
-                "mad(asfloat({bary}), {}, {})",
-                param(row, chan, Some(high), 1),
-                param(row, chan, Some(high), 0)
-            );
+            let e = format!("mad(asfloat({bary}), {}, {})", param(ch, 1), param(ch, 0));
             out.def(dst, format!("asuint({e})"));
         }
         "v_interp_p2_f16" => {
             let s2 = v.src[2].ok_or(Refusal::Inconsistent("v_interp source"))?;
             let d = vgpr_value(cx, op, s2)?;
-            let e = format!(
-                "mad(asfloat({bary}), {}, asfloat({d}))",
-                param(row, chan, Some(high), 2)
-            );
+            let e = format!("mad(asfloat({bary}), {}, asfloat({d}))", param(ch, 2));
             let half = format!("f32tof16({e})");
             let merged = valu::merge_half(cx, op, dst, &half, v.mods.opsel & 8 != 0)?;
             out.def(dst, merged);
@@ -783,6 +805,9 @@ fn param_export(
         .ok_or(Refusal::Output("a parameter the stage data does not list"))?;
     let row = u32::from(o.row);
     let per_prim = o.param & 0x80 != 0;
+    if let (Stage::Mesh, Link::Reads(reads)) = (cx.stage, cx.p.options.link) {
+        return packed_export(cx, (row, per_prim), ch, (en, &reads), out);
+    }
     let name = match (cx.stage, per_prim) {
         (Stage::Mesh, true) => format!("vi_prims[vi_gi].a{row}"),
         (Stage::Mesh, false) => format!("vi_verts[vi_gi].a{row}"),
@@ -792,6 +817,7 @@ fn param_export(
         cx.st.prim_attrs.insert(row);
     } else {
         cx.st.attrs.insert(row);
+        let _ = cx.st.components.add(row, en);
     }
     for c in (0..4).filter(|c| en >> c & 1 != 0) {
         out.effects
@@ -805,6 +831,38 @@ fn param_export(
         let body = std::mem::take(&mut out.effects);
         out.effects.push(format!("if (vi_gi < {max}u) {{"));
         out.effects.extend(body);
+        out.effects.push("}".into());
+    }
+    Ok(())
+}
+
+/// A mesh program's parameter export in a packed layout: the components
+/// its pipeline's pixel program declares, each its own output; the others
+/// nothing reads.
+fn packed_export(
+    cx: &mut Cx<'_>,
+    (row, per_prim): (u32, bool),
+    ch: &[String; 4],
+    (en, reads): (u8, &Components),
+    out: &mut OpOut,
+) -> Result<(), Refusal> {
+    if per_prim {
+        return Err(Refusal::Output(
+            "a parameter per primitive in a packed layout",
+        ));
+    }
+    let max = cx.iface.mesh.map_or(0, |m| m.vertices);
+    let mut kept = Vec::new();
+    for (c, value) in (0u8..4).zip(ch) {
+        if en >> c & 1 != 0 && reads.has(row, c) {
+            let _ = cx.st.components.add(row, 1 << c);
+            kept.push(format!("vi_verts[vi_gi].l{row}_{c} = {value};"));
+        }
+    }
+    if !kept.is_empty() {
+        cx.st.attrs.insert(row);
+        out.effects.push(format!("if (vi_gi < {max}u) {{"));
+        out.effects.extend(kept);
         out.effects.push("}".into());
     }
     Ok(())
@@ -882,6 +940,20 @@ fn mesh_prologue(cx: &Cx<'_>, lines: &mut Vec<String>) {
     lines.push(format!(
         "for (uint k = vi_gi; k < {p}u; k += {threads}u) {{ vi_tris[k] = {zero}; vi_prims[k].cull = true; }}"
     ));
+    // What the pixel program reads and no export writes is 0.
+    if let Link::Reads(reads) = cx.p.options.link {
+        let unwritten: Vec<String> = reads
+            .iter()
+            .filter(|&(row, c)| !cx.st.components.has(row, c))
+            .map(|(row, c)| format!("vi_verts[k].l{row}_{c} = 0u;"))
+            .collect();
+        if !unwritten.is_empty() {
+            lines.push(format!(
+                "for (uint k = vi_gi; k < {v}u; k += {threads}u) {{ {} }}",
+                unwritten.join(" ")
+            ));
+        }
+    }
 }
 
 pub(super) fn discard(cx: &mut Cx<'_>, lanes: Bool) -> Result<(), Refusal> {
@@ -938,11 +1010,18 @@ pub(super) fn entry_open(cx: &mut Cx<'_>) -> Result<Vec<String>, Refusal> {
 /// then the distances.
 fn mesh_vertex_fields(cx: &Cx<'_>) -> Vec<String> {
     let mut vert = vec!["float4 pos : SV_Position;".to_owned()];
-    vert.extend(
-        linked_rows(cx)
-            .iter()
-            .map(|r| format!("uint4 a{r} : ATTR{r};")),
-    );
+    match cx.p.options.link {
+        Link::Reads(reads) => vert.extend(
+            reads
+                .iter()
+                .map(|(r, c)| format!("uint l{r}_{c} : ATTR{};", link::semantic(r, c))),
+        ),
+        Link::Rows | Link::Packed => vert.extend(
+            linked_rows(cx)
+                .iter()
+                .map(|r| format!("uint4 a{r} : ATTR{r};")),
+        ),
+    }
     for (kind, semantic, sizes) in [
         ("clip", "SV_ClipDistance", cx.st.clip),
         ("cull", "SV_CullDistance", cx.st.cull),
@@ -959,18 +1038,19 @@ fn mesh_vertex_fields(cx: &Cx<'_>) -> Vec<String> {
     vert
 }
 
-/// The most bytes a mesh program's vertex and primitive outputs may take
-/// (shader model 6.5), counted as the validator counts them.
-const MAX_MESH_OUTPUT_BYTES: u32 = 32 * 1024;
-
 /// Refuses a mesh program whose outputs the validator would refuse: each
 /// output's dwords times the vertex (or primitive) count rounded up to
 /// 32, at most [`MAX_MESH_OUTPUT_BYTES`]. Every row up to the highest is
 /// declared whole, written or not, since D3D12 links the pixel program's
 /// inputs by register and DXC packs narrower rows together; a program
-/// that writes few of many rows can then be over the limit.
+/// that writes few of many rows can then be over the limit, and fit in a
+/// packed layout ([`Link::Reads`]), counted by its components.
 fn check_mesh_output_size(cx: &Cx<'_>, m: super::MeshLimits) -> Result<(), Refusal> {
     let rows = u32::try_from(linked_rows(cx).len()).map_err(|_| Refusal::TooLarge)?;
+    let parameters = match cx.p.options.link {
+        Link::Reads(reads) => reads.count(),
+        Link::Rows | Link::Packed => 4 * rows,
+    };
     let prim_rows = u32::try_from(cx.st.prim_attrs.len()).map_err(|_| Refusal::TooLarge)?;
     let distances: u32 = cx
         .st
@@ -979,12 +1059,12 @@ fn check_mesh_output_size(cx: &Cx<'_>, m: super::MeshLimits) -> Result<(), Refus
         .chain(&cx.st.cull)
         .map(|&n| u32::from(n))
         .sum();
-    let vertex_dwords = 4 + 4 * rows + distances;
+    let vertex_dwords = 4 + parameters + distances;
     let prim_dwords = 1 + 4 * prim_rows;
     let align = |n: u32| n.max(1).div_ceil(32) * 32;
     let bytes = 4 * (vertex_dwords * align(m.vertices) + prim_dwords * align(m.primitives));
     if bytes > MAX_MESH_OUTPUT_BYTES {
-        return Err(Refusal::Output("mesh outputs above the host's 32 KiB"));
+        return Err(super::MESH_OUTPUTS_OVER);
     }
     Ok(())
 }
@@ -1018,6 +1098,9 @@ fn mesh_open(
         .chain(&cx.st.prim_attrs)
         .copied()
         .collect();
+    if let Link::Reads(reads) = cx.p.options.link {
+        cx.iface.packed = Some(reads);
+    }
     let topo = if m.topology == 1 { "line" } else { "triangle" };
     lines.push(format!("[numthreads({}, 1, 1)]", cx.iface.threads[0]));
     lines.push(format!("[outputtopology(\"{topo}\")]"));
@@ -1047,8 +1130,18 @@ fn pixel_params(cx: &mut Cx<'_>, params: &mut Vec<String>) {
     // The linked inputs first, as the vertex or mesh program declares its
     // outputs ([`linked_rows`]); the system values after them.
     params.push("float4 vi_pos : SV_Position".into());
-    for r in linked_rows(cx) {
-        params.push(format!("nointerpolation uint4 vi_a{r} : ATTR{r}"));
+    if cx.p.options.link == Link::Packed {
+        params.extend(cx.st.components.iter().map(|(r, c)| {
+            format!(
+                "nointerpolation uint vi_l{r}_{c} : ATTR{}",
+                link::semantic(r, c)
+            )
+        }));
+        cx.iface.packed = Some(cx.st.components);
+    } else {
+        for r in linked_rows(cx) {
+            params.push(format!("nointerpolation uint4 vi_a{r} : ATTR{r}"));
+        }
     }
     for (bit, used) in cx.st.barycentrics.iter().enumerate() {
         if *used {
