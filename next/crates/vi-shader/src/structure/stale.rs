@@ -8,10 +8,10 @@
 //! *stale* in the lanes where the two can differ (a [`Bool`]; for a mask,
 //! per bit). A loop whose lanes leave at different iterations leaves the
 //! wave with its last iteration's scalars, while each lane has its own
-//! last iteration's: a scalar the same in every iteration is exact; one
-//! whose block runs in every iteration a lane leaves from is handed on as
-//! the copy of a lane that left last ([`LoopExit`]); any other is stale in
-//! every lane after the loop.
+//! last iteration's: a scalar the same in every iteration is exact; any
+//! other is handed on as the copy of a lane that ran its block when the
+//! wave last did ([`LoopExit`]), unless it is stale or a waterfall loop
+//! lies around the loop, where it is stale in every lane after the loop.
 //!
 //! Staleness flows forward through the values computed from a stale one:
 //! scalar ops (each lane computes its copy from its own inputs), phis (in
@@ -33,14 +33,21 @@ use std::collections::{HashMap, HashSet};
 use super::analysis::{Analysis, block_id};
 use super::bools::{Bool, Bools, TooComplex};
 use super::masks::is_mask_op;
-use super::{JoinCopy, LoopExit, LoopInfo, StaleRead, StructureError, loops};
+use super::{JoinCopy, LoopExit, LoopInfo, StaleRead, StructureError, Waterfall, loops};
 use crate::cfg::BlockId;
 use crate::ir::{BranchOn, Ir, OpClass, OpRef, Reg, RegFile, Terminator, ValueId};
 
 /// Growths of one value's stale lanes before they become every lane.
 const MAX_WIDEN: u32 = 8;
 /// Scalar joins one program may take from the wave.
-const MAX_JOIN_COPIES: usize = 32;
+const MAX_JOIN_COPIES: usize = 256;
+
+/// Edges into a join the wave's order of which is not known.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Unordered;
+
+/// A program's natural loops and, of them, its waterfall loops.
+pub(super) type Loops<'a> = (&'a [LoopInfo], &'a [Waterfall]);
 
 /// Where a stale value comes from: what a refusal names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,23 +225,23 @@ impl Analysis<'_> {
     pub(super) fn check_stale(
         &mut self,
         derived: &HashSet<ValueId>,
-        loops: &[LoopInfo],
+        all: Loops<'_>,
         wave: &[JoinCopy],
     ) -> Result<(Vec<LoopExit>, Vec<JoinCopy>), StructureError> {
         let sites = sites(self.ir)?;
         let mut copies: Vec<JoinCopy> = wave.to_vec();
         for _ in 0..=MAX_JOIN_COPIES {
-            match self.check_stale_once(derived, loops, &sites, &copies) {
+            match self.check_stale_once(derived, all, &sites, &copies) {
                 Err(StructureError::DivergentScalarJoin { block, reg, read })
                     if copies.len() < MAX_JOIN_COPIES =>
                 {
-                    let Some(value) = self.copyable(block, reg, loops) else {
+                    let Some(copy) = self.copyable(block, reg, all) else {
                         return Err(StructureError::DivergentScalarJoin { block, reg, read });
                     };
-                    if copies.iter().any(|c| c.value == value) {
+                    if copies.iter().any(|c| c.value == copy.value) {
                         return Err(StructureError::DivergentScalarJoin { block, reg, read });
                     }
-                    copies.push(JoinCopy { block, value });
+                    copies.push(copy);
                 }
                 r => {
                     copies.sort_unstable_by_key(|c| (c.block, c.value));
@@ -245,20 +252,32 @@ impl Analysis<'_> {
         Err(StructureError::TooComplex)
     }
 
-    /// The phi of `reg` at `block`, if every lane can take the wave's copy
-    /// of it on entry: the block is entered by forward edges only, none of
-    /// which leaves a loop (where lanes that leave at different iterations
-    /// meet, the last path the wave ran is not the latest in order).
-    fn copyable(&self, block: BlockId, reg: Reg, loops: &[LoopInfo]) -> Option<ValueId> {
+    /// The copy of the phi of `reg` at `block`, if every lane can take
+    /// the wave's copy of it on entry: the block is entered by forward
+    /// edges only, which leave no loop or one ([`left_loop`]),
+    /// and lies in no waterfall loop (whose single pass on the host meets
+    /// the lanes of every group at once, where the console meets each
+    /// group's apart).
+    fn copyable(
+        &self,
+        block: BlockId,
+        reg: Reg,
+        (loops, waterfalls): Loops<'_>,
+    ) -> Option<JoinCopy> {
         let blk = self.ir.block(block)?;
-        let inside = |l: &LoopInfo, b: BlockId| l.blocks.binary_search(&b).is_ok();
-        let entered = blk.preds.iter().all(|&p| {
-            self.forward(p, block) && loops.iter().all(|l| inside(l, p) == inside(l, block))
-        });
-        if !entered {
+        let forward = blk.preds.iter().all(|&p| self.forward(p, block));
+        let waterfall = |l: &LoopInfo| waterfalls.iter().any(|w| w.header == l.header);
+        let in_waterfall = loops.iter().any(|l| inside(l, block) && waterfall(l));
+        if !forward || in_waterfall {
             return None;
         }
-        blk.phis.iter().find(|p| p.reg == reg).map(|p| p.value)
+        let leaves = left_loop(self.cfg, self.ir, &self.order, block, (loops, waterfalls)).ok()?;
+        let value = blk.phis.iter().find(|p| p.reg == reg)?.value;
+        Some(JoinCopy {
+            block,
+            value,
+            leaves,
+        })
     }
 
     /// One walk of [`Analysis::check_stale`], with the joins `copies`
@@ -266,7 +285,7 @@ impl Analysis<'_> {
     fn check_stale_once(
         &mut self,
         derived: &HashSet<ValueId>,
-        loops: &[LoopInfo],
+        loops: Loops<'_>,
         sites: &[(ValueId, Site)],
         copies: &[JoinCopy],
     ) -> Result<Vec<LoopExit>, StructureError> {
@@ -288,7 +307,7 @@ impl Analysis<'_> {
                 return Err(t.origin.refuse(StaleRead::Copy));
             }
         }
-        let exits = self.loop_exits(&mut w, derived, loops)?;
+        let exits = self.loop_exits(&mut w, derived, loops, copies)?;
         self.drain(&mut w, derived)?;
         // A value handed on must not have become stale since: its last
         // lane's copy could be one that differs.
@@ -603,80 +622,130 @@ impl Analysis<'_> {
 
     /// Scalars (not masks) that a loop lanes leave at different iterations
     /// can change between iterations: code after the loop reads what the
-    /// wave computed in its last iteration. Where the value's block runs in
-    /// every iteration a lane leaves from, that is the copy of a lane that
-    /// left last ([`LoopExit`]); otherwise it is stale in every lane there.
+    /// wave computed the last time it ran the value's block, the copy of a
+    /// lane that ran it then ([`LoopExit`], [`Analysis::hands_on`]); where
+    /// no such lane can be told, the value is stale in every lane there. A
+    /// read after a divergent loop around this one is that loop's to hand
+    /// on, where the value varies in it too; a join that takes the wave's
+    /// copy where it is entered from the loop ([`JoinCopy::leaves`]) takes
+    /// a lane's that left last by those edges, which is exact.
     fn loop_exits(
         &mut self,
         w: &mut Walk,
         derived: &HashSet<ValueId>,
-        list: &[LoopInfo],
+        (list, waterfalls): Loops<'_>,
+        copies: &[JoinCopy],
     ) -> Result<Vec<LoopExit>, StructureError> {
+        let mut varying: HashMap<BlockId, HashSet<ValueId>> = HashMap::new();
+        for l in list.iter().filter(|l| l.divergent_exit) {
+            varying.insert(l.header, loops::varying(self.program, self.ir, l)?);
+        }
         let mut out = Vec::new();
         for l in list.iter().filter(|l| l.divergent_exit) {
-            let varying = loops::varying(self.program, self.ir, l)?;
             let mut values: Vec<ValueId> = varying
+                .get(&l.header)
                 .into_iter()
+                .flatten()
+                .copied()
                 .filter(|v| scalar(self.ir, *v) && !derived.contains(v))
                 .collect();
             values.sort_unstable();
             for v in values {
-                let first = w.sites.partition_point(|s| s.0 < v);
-                let outside: Vec<Site> = w.sites[first..]
-                    .iter()
-                    .take_while(|s| s.0 == v)
-                    .map(|s| s.1)
-                    .filter(|s| l.blocks.binary_search(&s.block()).is_err())
+                // Reads after a divergent loop around `l` in which the
+                // value varies are that loop's.
+                let outer = |s: &Site| {
+                    list.iter().any(|o| {
+                        o.divergent_exit
+                            && o.header != l.header
+                            && inside(o, l.header)
+                            && !inside(o, s.block())
+                            && varying.get(&o.header).is_some_and(|x| x.contains(&v))
+                    })
+                };
+                let taken_at_join = |s: &Site| {
+                    let Site::Phi { block, phi, pred } = *s else {
+                        return false;
+                    };
+                    let Some(b) = self.ir.block(block) else {
+                        return false;
+                    };
+                    let from_l = b.preds.get(pred).is_some_and(|&p| inside(l, p));
+                    from_l
+                        && copies.iter().any(|c| {
+                            c.block == block
+                                && c.leaves == Some(l.header)
+                                && b.phis.get(phi).is_some_and(|p| p.value == c.value)
+                        })
+                };
+                let outside: Vec<Site> = reads_of(w, v)
+                    .filter(|s| !inside(l, s.block()) && !outer(s) && !taken_at_join(s))
                     .collect();
                 if outside.is_empty() {
                     continue;
                 }
-                if self.hands_on(w, l, list, v, &outside) {
-                    out.push(LoopExit {
-                        header: l.header,
-                        value: v,
-                    });
+                if let Some(e) = self.hands_on(w, l, (list, waterfalls), v) {
+                    out.push(e);
                     continue;
                 }
-                let reg = self.ir.value(v).ok_or(StructureError::Inconsistent)?.reg;
-                let t = Taint {
-                    lanes: Bool::TRUE,
-                    origin: Origin::Loop {
-                        header: l.header,
-                        reg,
-                    },
-                    growths: MAX_WIDEN,
-                    bitwise: false,
-                };
-                for site in outside {
-                    self.read(w, site, v, t, derived)?;
-                }
+                self.stale_after(w, l, v, &outside, derived)?;
             }
         }
         Ok(out)
     }
 
-    /// Whether the wave's last iteration of `l` leaves `v` as the copy of
-    /// a lane that left last: `v` is not stale, its block runs in every
-    /// iteration before a lane leaves (it dominates every block the loop is
-    /// left from), and every read outside `l` is inside each other loop
-    /// with a divergent exit that `v` comes from, so no other loop's last
-    /// iteration decides it.
+    /// Follows the reads `outside` loop `l` of a value `v` it does not
+    /// hand on: stale in every lane there.
+    fn stale_after(
+        &mut self,
+        w: &mut Walk,
+        l: &LoopInfo,
+        v: ValueId,
+        outside: &[Site],
+        derived: &HashSet<ValueId>,
+    ) -> Result<(), StructureError> {
+        let reg = self.ir.value(v).ok_or(StructureError::Inconsistent)?.reg;
+        let t = Taint {
+            lanes: Bool::TRUE,
+            origin: Origin::Loop {
+                header: l.header,
+                reg,
+            },
+            growths: MAX_WIDEN,
+            bitwise: false,
+        };
+        for &site in outside {
+            self.read(w, site, v, t, derived)?;
+        }
+        Ok(())
+    }
+
+    /// How loop `l` hands on `v`, if it can ([`LoopExit::at`]): `v` is not stale, and no waterfall loop lies
+    /// around `l` (on the host its single pass runs together the groups
+    /// the console runs apart). Where `v`'s block lies directly in `l`, a
+    /// loop that is no waterfall, and dominates every block `l` is left
+    /// from, a lane that left last ran it last (`None`); otherwise the
+    /// lanes record when they run it.
     fn hands_on(
         &self,
         w: &Walk,
         l: &LoopInfo,
-        list: &[LoopInfo],
+        (list, waterfalls): Loops<'_>,
         v: ValueId,
-        outside: &[Site],
-    ) -> bool {
-        let Some(d) = loops::def_block(self.ir, v) else {
-            return false;
-        };
+    ) -> Option<LoopExit> {
+        let d = loops::def_block(self.ir, v)?;
         if w.taint.contains_key(&v) {
-            return false;
+            return None;
         }
-        let inside = |l: &LoopInfo, b: BlockId| l.blocks.binary_search(&b).is_ok();
+        let waterfall = |o: &LoopInfo| waterfalls.iter().any(|f| f.header == o.header);
+        let around = list
+            .iter()
+            .any(|o| o.header != l.header && inside(o, l.header) && waterfall(o));
+        if around {
+            return None;
+        }
+        let nested = list
+            .iter()
+            .any(|o| o.header != l.header && inside(l, o.header) && inside(o, d));
         let exits_after_d = l.blocks.iter().all(|&x| {
             let leaves = self
                 .cfg
@@ -684,10 +753,72 @@ impl Analysis<'_> {
                 .is_some_and(|c| c.succs.iter().any(|s| !inside(l, *s)));
             !leaves || self.cfg.dominates(d, x)
         });
-        let others_hold = list
-            .iter()
-            .filter(|o| o.divergent_exit && o.header != l.header && inside(o, d))
-            .all(|o| outside.iter().all(|s| inside(o, s.block())));
-        exits_after_d && others_hold
+        let at = (!exits_after_d || nested || waterfall(l)).then_some(d);
+        Some(LoopExit {
+            header: l.header,
+            value: v,
+            at,
+        })
     }
+}
+
+/// The loop the forward edges into `block` leave, if they can be ordered
+/// as the wave runs them (else [`Unordered`]): none where no edge leaves
+/// a loop; else every edge that does leaves the same one, no waterfall
+/// loop, and only it, every edge out of it enters `block`, and every
+/// other edge comes from a block before its header or after all its
+/// blocks in reverse post-order `order` (so before or after it).
+pub(super) fn left_loop(
+    cfg: &crate::cfg::Cfg,
+    ir: &Ir,
+    order: &[usize],
+    block: BlockId,
+    (loops, waterfalls): Loops<'_>,
+) -> Result<Option<BlockId>, Unordered> {
+    let blk = ir.block(block).ok_or(Unordered)?;
+    let mut left: Option<&LoopInfo> = None;
+    for &p in &blk.preds {
+        let mut out = loops.iter().filter(|l| inside(l, p) && !inside(l, block));
+        let Some(l) = out.next() else {
+            continue;
+        };
+        let enters = loops.iter().any(|l| !inside(l, p) && inside(l, block));
+        if out.next().is_some() || enters || left.is_some_and(|m| m.header != l.header) {
+            return Err(Unordered);
+        }
+        left = Some(l);
+    }
+    let Some(l) = left else {
+        return Ok(None);
+    };
+    let waterfall = waterfalls.iter().any(|w| w.header == l.header);
+    let exits_here = l.blocks.iter().all(|&x| {
+        cfg.block(x)
+            .is_none_or(|c| c.succs.iter().all(|s| inside(l, *s) || *s == block))
+    });
+    let at = |b: BlockId| order.get(b.index()).copied().unwrap_or(usize::MAX);
+    let last = l.blocks.iter().map(|&b| at(b)).max().unwrap_or(0);
+    let apart = blk
+        .preds
+        .iter()
+        .filter(|&&p| !inside(l, p))
+        .all(|&p| at(p) < at(l.header) || at(p) > last);
+    if waterfall || !exits_here || !apart {
+        return Err(Unordered);
+    }
+    Ok(Some(l.header))
+}
+
+/// Whether loop `l` holds block `b`.
+pub(super) fn inside(l: &LoopInfo, b: BlockId) -> bool {
+    l.blocks.binary_search(&b).is_ok()
+}
+
+/// The reads of `v`.
+fn reads_of(w: &Walk, v: ValueId) -> impl Iterator<Item = Site> + '_ {
+    let first = w.sites.partition_point(|s| s.0 < v);
+    w.sites[first..]
+        .iter()
+        .take_while(move |s| s.0 == v)
+        .map(|s| s.1)
 }

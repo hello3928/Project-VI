@@ -29,6 +29,7 @@
 mod barrier;
 mod bools;
 mod emit;
+mod exits;
 mod flow;
 mod image;
 mod interface;
@@ -39,6 +40,7 @@ mod outside;
 mod prelude;
 mod refusal;
 mod salu;
+mod spill;
 mod stage;
 mod text;
 mod valu;
