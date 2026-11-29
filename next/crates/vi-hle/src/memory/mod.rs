@@ -291,6 +291,15 @@ impl TitleMemory {
         self.with(|c| c.unmap(vi_memory::TitleAddress::new(at), len))
     }
 
+    /// Runs `call` on console memory as it is now, under its lock, if it is
+    /// made yet: for readers of where title memory lies (`vi-gpu` reaches
+    /// a buffer in physical pages through the sections they are pages
+    /// of, `ConsoleMemory::runs`). `call` makes no system call it can
+    /// avoid: every memory call waits for it.
+    pub fn inspect<R>(&self, call: impl FnOnce(&ConsoleMemory) -> R) -> Option<R> {
+        lock(&self.console).as_ref().map(call)
+    }
+
     /// Whether `address` lies in console memory's arenas (never before
     /// first use).
     pub(crate) fn contains(&self, address: usize) -> bool {

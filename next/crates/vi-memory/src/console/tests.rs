@@ -604,3 +604,65 @@ fn a_fault_in_a_cut_is_retried_where_memory_stays_and_passed_on_where_it_went() 
     assert!(!gaps::should_retry(at.get(), false), "released");
     assert_empty(&memory);
 }
+
+/// Pages mapped in the order they were allocated are one run of their
+/// section; a page remapped under the range is counted as a view change
+/// and splits it, and a view of that part of the section shows the bytes
+/// the title's views show.
+#[test]
+fn pages_in_allocation_order_are_one_run_until_one_is_remapped() {
+    let (mut memory, _arenas) = memory();
+    let numbers = pages(&mut memory, 3);
+    let at = reserve(&mut memory, 3);
+    memory.map_pages(at, &numbers).unwrap();
+    let mut runs = [SectionRun {
+        at,
+        len: 0,
+        section: SectionId::from_raw(1).unwrap(),
+        offset: SectionOffset::new(0),
+    }; 4];
+    let inside = TitleAddress::new(at.get() + 10);
+    assert_eq!(memory.runs(inside, 3 * PAGE_SIZE - 20, &mut runs), Ok(1));
+    let (section, offset) = memory.lookup(at).unwrap();
+    assert_eq!((runs[0].at, runs[0].len), (at, 3 * PAGE_SIZE));
+    assert_eq!((runs[0].section, runs[0].offset), (section, offset));
+    memory.write(page(at, 1), &[77]).unwrap();
+    let part = memory.section(section).unwrap();
+    let view = part
+        .view(SectionOffset::new(offset.get() + PAGE_SIZE), PAGE_SIZE)
+        .unwrap();
+    let first: *const u8 = core::ptr::with_exposed_provenance(view.address());
+    // SAFETY: the view is a page of readable memory, alive here.
+    assert_eq!(unsafe { first.read() }, 77, "the same memory");
+    drop(view);
+    let changes = memory.view_changes();
+    let before = changes.count();
+    memory.map_shown(page(at, 1), &[page(at, 0)]).unwrap();
+    assert!(changes.count() > before, "the page's view was unmapped");
+    assert_eq!(memory.runs(at, 3 * PAGE_SIZE, &mut runs), Ok(3));
+    assert_eq!(runs[1].offset, offset, "page 1 shows page 0 now");
+    memory.free_pages(&numbers).unwrap();
+    memory.release(at).unwrap();
+    assert_empty(&memory);
+}
+
+#[test]
+fn a_section_view_is_refused_off_the_page_grid_or_past_the_end() {
+    let section = Section::new(2 * PAGE_SIZE, Backing::Committed).unwrap();
+    assert!(matches!(
+        section.view(SectionOffset::new(4096), PAGE_SIZE),
+        Err(MemoryError::Unaligned { .. })
+    ));
+    assert!(matches!(
+        section.view(SectionOffset::new(PAGE_SIZE), 2 * PAGE_SIZE),
+        Err(MemoryError::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        section.view(SectionOffset::new(0), 0),
+        Err(MemoryError::OutOfRange { .. })
+    ));
+    let view = section
+        .view(SectionOffset::new(PAGE_SIZE), PAGE_SIZE)
+        .unwrap();
+    assert_eq!((view.len(), view.is_empty()), (PAGE_SIZE, false));
+}

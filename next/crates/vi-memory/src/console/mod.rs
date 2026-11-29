@@ -24,6 +24,10 @@
 //!   addresses is two views of one section: aliasing. Pages are also
 //!   written by number, mapped or not ([`write_physical`], for
 //!   `DirectStorage`).
+//! - **Runs.** Where a range lies ([`ConsoleMemory::runs`]): runs of
+//!   pages showing consecutive pages of one section, which the GPU side
+//!   opens a heap over each (`Section::view`); they hold until
+//!   [`ConsoleMemory::view_changes`], the count of views unmapped, moves.
 //! - **Lifetimes.** A section lives while a page number of it is held or
 //!   a view shows it, and no longer; releasing a reservation unmaps every
 //!   view in it. Dropping [`ConsoleMemory`] releases everything.
@@ -51,6 +55,7 @@ mod arena;
 pub(crate) mod gaps;
 mod page_io;
 mod physical;
+mod runs;
 mod sections;
 
 #[cfg(test)]
@@ -61,6 +66,7 @@ use std::sync::Arc;
 pub use gaps::{MAX_GAP_WAIT, RECENT_GAPS, fault_handler_registered, retried_faults};
 pub use page_io::{PhysicalPage, write_physical};
 pub use physical::PageNumber;
+pub use runs::{SectionRun, ViewChanges};
 pub use sections::ViewsMade;
 
 use crate::error::{MemoryError, Result};
@@ -580,6 +586,25 @@ impl ConsoleMemory {
     #[must_use]
     pub fn lookup(&self, at: TitleAddress) -> Option<(SectionId, SectionOffset)> {
         self.arenas().find_map(|a| a.space().lookup(at))
+    }
+
+    /// Writes to `out` where the pages holding `[at, at + len)` lie, as
+    /// runs of consecutive pages of one section, in address order; how
+    /// many (`runs`). They hold until [`ConsoleMemory::view_changes`]
+    /// counts on.
+    ///
+    /// # Errors
+    /// [`MemoryError::BadSize`] for an empty range or more runs than
+    /// `out` holds; [`MemoryError::NotMapped`] for a page showing nothing.
+    pub fn runs(&self, at: TitleAddress, len: u64, out: &mut [SectionRun]) -> Result<usize> {
+        runs::runs_of(|page| self.lookup(page), at, len, out)
+    }
+
+    /// The count of views of console memory unmapped so far, shared: what
+    /// [`ConsoleMemory::runs`] gave holds while it stays the same.
+    #[must_use]
+    pub fn view_changes(&self) -> ViewChanges {
+        self.sections.changes().clone()
     }
 
     /// Copies `data` into title memory at `at`.
