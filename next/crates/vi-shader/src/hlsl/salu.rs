@@ -588,7 +588,7 @@ fn mask_op(cx: &mut Cx<'_>, at: OpRef, op: &Op) -> Result<Option<OpOut>, Refusal
 /// lane of its result (EXEC where it writes EXEC) is set.
 fn wave_test(
     cx: &mut Cx<'_>,
-    at: OpRef,
+    _at: OpRef,
     op: &Op,
     mask_writes: &[crate::ir::Use],
     out: &mut OpOut,
@@ -608,7 +608,7 @@ fn wave_test(
         .get(&result)
         .map(|m| m.2)
         .ok_or(Refusal::Inconsistent("a mask"))?;
-    let any = super::lanes::wave_any(cx, at, bits, LaneOpKind::WaveTest)?;
+    let any = super::lanes::wave_any(cx, result, bits, LaneOpKind::WaveTest)?;
     out.def(scc, format!("({any} ? 1u : 0u)"));
     Ok(())
 }

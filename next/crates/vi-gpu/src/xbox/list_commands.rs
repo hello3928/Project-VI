@@ -25,8 +25,11 @@
 //! recorded between breadcrumbs that carry its pipeline's shader hashes. Unordered access
 //! and aliasing barriers become host barriers on every resource; the
 //! title's transitions are not followed: buffers stay in the common state
-//! and are promoted on use, and textures are moved by the list's own
-//! state table (`crate::xbox::textures`). A buffer copy copies between the buffers' host
+//! and are promoted on use, except that copies, resolves and indirect
+//! executions move theirs by the list's buffer states and every draw or
+//! dispatch moves those back to common first
+//! (`crate::xbox::buffer_states`), and textures are moved by the list's
+//! own state table (`crate::xbox::textures`). A buffer copy copies between the buffers' host
 //! homes; a buffer with a copied home is copied in from title memory when
 //! the list is submitted ([`DrawState::touch`]).
 
@@ -38,9 +41,10 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_TYPE,
     D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_BARRIER_TYPE_UAV,
-    D3D12_RESOURCE_UAV_BARRIER, D3D12_VIEWPORT, ID3D12GraphicsCommandList,
-    ID3D12GraphicsCommandList6,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_UAV_BARRIER,
+    D3D12_VIEWPORT, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList6, ID3D12Resource,
 };
+use windows::core::Interface;
 
 use crate::binding::StageSet;
 use crate::binding::ring::Cursor;
@@ -50,10 +54,14 @@ use crate::breadcrumbs::{CommandKind, ShaderHashes};
 use crate::buffer::BufferHome;
 use crate::submit::Recording;
 use crate::xbox::bind::{self, DrawValues, SamplerTables};
+use crate::xbox::buffer_states::{AfterUse, BufferStates};
 use crate::xbox::fence_watch::Mirror;
+use crate::xbox::gpu::Gpu;
 use crate::xbox::list::with_recording;
 use crate::xbox::object::{Held, This, guard};
 use crate::xbox::pipeline;
+use crate::xbox::pipeline_build::Build;
+use crate::xbox::present_trace::{DrawTargets, DrawViews, Outcome};
 use crate::xbox::resource;
 use crate::xbox::resources::ResourceKey;
 use crate::xbox::textures::TextureStates;
@@ -109,6 +117,14 @@ pub(crate) struct DrawState {
     pub(crate) table_cursor: Cursor,
     /// The table of the buffers set now, if this recording wrote one.
     pub(crate) vertex_table: Option<u64>,
+    /// The buffers copies, resolves and indirect executions moved out of
+    /// common since the last draw.
+    pub(crate) buffers: BufferStates,
+    /// The targets bound, as the present trace names them.
+    pub(crate) targets: DrawTargets,
+    /// What the command being bound reads and writes through views, as
+    /// the present trace names them.
+    pub(crate) views: DrawViews,
 }
 
 impl DrawState {
@@ -139,6 +155,9 @@ impl DrawState {
         self.vertex_views.clear();
         self.table_cursor = Cursor::default();
         self.vertex_table = None;
+        self.buffers.clear();
+        self.targets = DrawTargets::default();
+        self.views.clear();
     }
 
     /// Whether the mapping whose placed buffer is at `placed` must be kept
@@ -177,6 +196,7 @@ impl DrawState {
         self.host_heaps_set = false;
         self.bound_set = None;
         self.mappings = [0; MAX_LIST_MAPPINGS];
+        self.buffers.clear();
         self.table_cursor = Cursor::default();
         self.vertex_table = None;
     }
@@ -299,14 +319,15 @@ extern "system" fn set_heaps(this: This, count: u32, heaps: *const This) {
 }
 
 /// Runs a draw or dispatch of `kind` with `record` when the list's
-/// pipeline is ready; skips and counts it otherwise.
+/// pipeline is ready; skips and counts it otherwise. Whether it was
+/// recorded.
 pub(crate) fn run(
     this: This,
     kind: CommandKind,
     values: DrawValues,
     record: impl FnOnce(&ID3D12GraphicsCommandList),
-) {
-    run_on(this, kind, values, |list, _| record(list));
+) -> bool {
+    run_on(this, kind, values, |list, _| record(list))
 }
 
 /// Whether a command of `kind` runs a pipeline of `set`: a dispatch a
@@ -327,50 +348,81 @@ pub(crate) fn run_on(
     kind: CommandKind,
     values: DrawValues,
     record: impl FnOnce(&ID3D12GraphicsCommandList, Option<&ID3D12GraphicsCommandList6>),
-) {
-    guard((), || {
+) -> bool {
+    guard(false, || {
         // SAFETY: called from list methods with the live list the title
         // passes.
         let gpu = unsafe { crate::xbox::list::body(this) }.device().gpu();
-        let ran = with_recording(this, |recording, draw| {
-            let pipeline = draw
-                .pipeline
-                .as_ref()
-                .map_or(core::ptr::null_mut(), Held::this);
-            let requested = crate::timing::PIPELINE_REQUEST.start();
-            // SAFETY: the list holds the pipeline it set.
-            let build = unsafe { pipeline::request(pipeline) };
-            drop(requested);
-            let Ok(build) = build else {
-                return false;
-            };
-            let Some(host) = build.host().filter(|_| runs(kind, build.stage_set())) else {
-                return false;
-            };
-            let mesh = (kind == CommandKind::Mesh).then(|| recording.mesh_list().cloned());
-            if mesh == Some(None) {
-                return false;
+        let outcome = with_recording(this, |recording, draw| {
+            draw.views.clear();
+            draw.views.groups = values.groups;
+            let (outcome, build) = record_command(gpu, recording, draw, kind, values, record);
+            if let Some(trace) = gpu.trace() {
+                trace.command(kind, outcome, &draw.targets, &draw.views, build.as_ref());
             }
-            let mesh = mesh.flatten();
-            let bound = crate::timing::BIND.start();
-            let binding = bind::bind(gpu, recording, draw, &build, values);
-            drop(bound);
-            if let Err(why) = binding {
-                gpu.note_unbound(&why);
-                return false;
-            }
-            recording.command(kind, build.hashes(), |list| {
-                // SAFETY: binds a live host pipeline on an open host list.
-                unsafe { list.SetPipelineState(host) };
-                record(list, mesh.as_ref());
-            });
-            gpu.note_recorded(kind);
-            true
+            outcome
         });
-        if ran != Some(true) {
+        let recorded = outcome == Some(Outcome::Recorded);
+        if !recorded {
             skipped(this, kind);
         }
+        recorded
+    })
+}
+
+/// Records a command of `kind` on `recording` with `record` when the
+/// list's pipeline is ready and binds: what became of it, and the
+/// pipeline's build.
+fn record_command(
+    gpu: &Gpu,
+    recording: &mut Recording,
+    draw: &mut DrawState,
+    kind: CommandKind,
+    values: DrawValues,
+    record: impl FnOnce(&ID3D12GraphicsCommandList, Option<&ID3D12GraphicsCommandList6>),
+) -> (Outcome, Option<Arc<Build>>) {
+    let pipeline = draw
+        .pipeline
+        .as_ref()
+        .map_or(core::ptr::null_mut(), Held::this);
+    if pipeline.is_null() {
+        return (Outcome::NoPipeline, None);
+    }
+    let requested = crate::timing::PIPELINE_REQUEST.start();
+    // SAFETY: the list holds the pipeline it set.
+    let build = unsafe { pipeline::request(pipeline) };
+    drop(requested);
+    let build = match build {
+        Ok(build) => build,
+        Err(status) => {
+            // SAFETY: the list holds the pipeline it set.
+            let build = unsafe { pipeline::build_of(pipeline) };
+            return (Outcome::of_status(status), Some(build));
+        }
+    };
+    let Some(host) = build.host().filter(|_| runs(kind, build.stage_set())) else {
+        return (Outcome::OtherKind, Some(build));
+    };
+    let mesh = (kind == CommandKind::Mesh).then(|| recording.mesh_list().cloned());
+    if mesh == Some(None) {
+        return (Outcome::NoMeshList, Some(build));
+    }
+    let mesh = mesh.flatten();
+    draw.buffers.settle(recording.list());
+    let bound = crate::timing::BIND.start();
+    let binding = bind::bind(gpu, recording, draw, &build, values);
+    drop(bound);
+    if let Err(why) = binding {
+        gpu.note_unbound(&why);
+        return (Outcome::Unbound, Some(build));
+    }
+    recording.command(kind, build.hashes(), |list| {
+        // SAFETY: binds a live host pipeline on an open host list.
+        unsafe { list.SetPipelineState(host) };
+        record(list, mesh.as_ref());
     });
+    gpu.note_recorded(kind);
+    (Outcome::Recorded, Some(build))
 }
 
 /// Counts a skipped command of `kind` on the device of list `this`.
@@ -382,6 +434,25 @@ pub(crate) fn skipped(this: This, kind: CommandKind) {
         gpu.note_mesh_skipped();
     }
     gpu.note_skipped(list_hashes(this));
+}
+
+/// Counts a command of `kind` skipped for `outcome` before its pipeline
+/// was asked for, and notes it for the present trace with what the list
+/// has bound.
+pub(crate) fn skipped_for(this: This, kind: CommandKind, outcome: Outcome) {
+    // SAFETY: called from list methods with the live list the title passes.
+    let gpu = unsafe { crate::xbox::list::body(this) }.device().gpu();
+    if let Some(trace) = gpu.trace() {
+        with_recording(this, |_, draw| {
+            let build = draw.pipeline.as_ref().map(|held| {
+                // SAFETY: the list holds the pipeline it set.
+                unsafe { pipeline::build_of(held.this()) }
+            });
+            draw.views.clear();
+            trace.command(kind, outcome, &draw.targets, &draw.views, build.as_ref());
+        });
+    }
+    skipped(this, kind);
 }
 
 /// The shader hashes of the pipeline list `this` has set.
@@ -412,6 +483,7 @@ extern "system" fn draw(
         vertex_base: 0,
         instance_base: first_instance,
         base_vertex: first,
+        groups: [0; 3],
     };
     run(this, CommandKind::Draw, values, |list| {
         // SAFETY: a draw on an open host list with a pipeline bound.
@@ -432,6 +504,7 @@ extern "system" fn draw_indexed(
         vertex_base: base.cast_unsigned(),
         instance_base: first_instance,
         base_vertex: base.cast_unsigned(),
+        groups: [0; 3],
     };
     run(this, CommandKind::DrawIndexed, values, |list| {
         // SAFETY: a draw on an open host list with a pipeline bound.
@@ -441,7 +514,11 @@ extern "system" fn draw_indexed(
 
 /// `Dispatch(x, y, z)`.
 extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-    run(this, CommandKind::Dispatch, DrawValues::default(), |list| {
+    let values = DrawValues {
+        groups: [x, y, z],
+        ..DrawValues::default()
+    };
+    run(this, CommandKind::Dispatch, values, |list| {
         // SAFETY: a dispatch on an open host list with a pipeline bound.
         unsafe { list.Dispatch(x, y, z) };
     });
@@ -485,10 +562,16 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         if let Some(count) = MESH_TOO_LARGE.tick() {
             tracing::debug!(x, y, z, count, "{}", MESH_TOO_LARGE.message());
         }
-        guard((), || skipped(this, CommandKind::Mesh));
+        guard((), || {
+            skipped_for(this, CommandKind::Mesh, Outcome::TooManyGroups);
+        });
         return;
     }
-    run_on(this, CommandKind::Mesh, DrawValues::default(), |_, mesh| {
+    let values = DrawValues {
+        groups: [x, y, z],
+        ..DrawValues::default()
+    };
+    run_on(this, CommandKind::Mesh, values, |_, mesh| {
         if let Some(mesh) = mesh {
             // SAFETY: a mesh dispatch the host takes, on an open host
             // list with a mesh pipeline bound.
@@ -510,7 +593,9 @@ extern "system" fn dispatch_mesh_x(this: This, x: u32, _flags: u64, indirect: u6
         if let Some(count) = MESH_INDIRECT.tick() {
             tracing::debug!(count, "{}", MESH_INDIRECT.message());
         }
-        guard((), || skipped(this, CommandKind::Mesh));
+        guard((), || {
+            skipped_for(this, CommandKind::Mesh, Outcome::CountInMemory);
+        });
         return;
     }
     dispatch_mesh(this, x, 1, 1);
@@ -636,6 +721,7 @@ pub(crate) fn copy_buffers(
                 to_host.place(dst_offset, bytes),
                 from_host.place(src_offset, bytes),
             );
+            let afters = copy_states(recording.list(), draw, to.resource, from.resource);
             recording.command(CommandKind::Copy, ShaderHashes::default(), |l| {
                 // SAFETY: a copy between live host buffers, inside both
                 // title buffers (checked above), each range where its
@@ -644,8 +730,34 @@ pub(crate) fn copy_buffers(
                     l.CopyBufferRegion(to.resource, to.offset, from.resource, from.offset, bytes);
                 }
             });
+            for after in afters {
+                after.record(recording.list());
+            }
         });
     });
+}
+
+/// Puts buffer `to` in the copy destination state and `from` in the
+/// copy source state for a copy on `list` (`crate::xbox::buffer_states`);
+/// one resource holding both ends is put in the destination state alone,
+/// the state its promotion by the copy would take. What each needs after
+/// the copy is returned.
+pub(crate) fn copy_states(
+    list: &ID3D12GraphicsCommandList,
+    draw: &mut DrawState,
+    to: &ID3D12Resource,
+    from: &ID3D12Resource,
+) -> [AfterUse; 2] {
+    let written = draw
+        .buffers
+        .require(list, to, D3D12_RESOURCE_STATE_COPY_DEST);
+    if to.as_raw() == from.as_raw() {
+        return [written, AfterUse::none()];
+    }
+    let read = draw
+        .buffers
+        .require(list, from, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    [written, read]
 }
 
 /// Fills `table` with the list methods of this module (newer layout).

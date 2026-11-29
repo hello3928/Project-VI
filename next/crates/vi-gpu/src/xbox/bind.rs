@@ -70,6 +70,7 @@ use crate::xbox::fixed_samplers::{fixed_sampler, fixed_table};
 use crate::xbox::gpu::Gpu;
 use crate::xbox::list_commands::DrawState;
 use crate::xbox::pipeline_build::Build;
+use crate::xbox::present_trace::{DrawViews, Tex};
 use crate::xbox::resources::ResourceKey;
 use crate::xbox::textures::TextureStates;
 use crate::xbox::view_maker::TitleViews;
@@ -107,6 +108,9 @@ pub(crate) struct DrawValues {
     pub(crate) base_vertex: u32,
     /// The first instance.
     pub(crate) instance_base: u32,
+    /// A direct dispatch's group counts, for the present trace (0 for
+    /// anything else).
+    pub(crate) groups: [u32; 3],
 }
 
 /// The list's two title heaps, as the binding needs them.
@@ -162,6 +166,7 @@ pub(crate) fn bind(
             textures: &mut draw.textures,
             copied: &mut copied,
             sampler_tables: &mut draw.sampler_tables,
+            views: &mut draw.views,
         };
         let data = program_data(gpu, uses, interface, (args, &heaps, inputs))?;
         for key in copied.take() {
@@ -244,14 +249,16 @@ fn set_root_signature(gpu: &Gpu, list: &ID3D12GraphicsCommandList, set: StageSet
 
 /// Where a draw's views are used: its list, what the recording stamps
 /// what it uses with, the states it put textures in, the buffers with
-/// copied homes its views read (copied in when the list is submitted), and
-/// the sampler tables the recording has made whole.
+/// copied homes its views read (copied in when the list is submitted), the
+/// sampler tables the recording has made whole, and the textures its views
+/// read and write (for the present trace).
 struct Uses<'a> {
     list: &'a ID3D12GraphicsCommandList,
     stamp: Stamp,
     textures: &'a mut TextureStates,
     copied: &'a mut CopiedViews,
     sampler_tables: &'a mut SamplerTables,
+    views: &'a mut DrawViews,
 }
 
 /// The most samplers a table read at computed indices makes: D3D12's
@@ -336,6 +343,7 @@ impl Uses<'_> {
         let Some(texture) = gpu.resources().texture_by_id(id) else {
             return;
         };
+        self.views.note(Tex::of(&texture), access.writes());
         let state = if access.writes() {
             texture.mark_gpu_written();
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS
@@ -372,6 +380,7 @@ fn program_data(
         let heap = heaps.views.as_ref().ok_or(Unbound::NoHeap("view"))?;
         let Some(at) = view.index else {
             computed += 1;
+            uses.views.computed_writes += u32::from(view.writes);
             continue;
         };
         let index = base(view.table_dword).wrapping_add(at);
@@ -396,6 +405,7 @@ fn program_data(
         }
     }
     if computed > 0 {
+        uses.views.computed += u32::try_from(computed).unwrap_or(u32::MAX);
         gpu.note_computed(computed);
     }
     Ok(data)

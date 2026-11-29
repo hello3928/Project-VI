@@ -188,6 +188,7 @@ pub(crate) fn take_for_submission(this: This) -> Option<(Recording, Signals)> {
     }
     let recording = state.recording.take()?;
     state.draw.textures.restore(recording.list());
+    state.draw.buffers.settle(recording.list());
     let gpu = list(this).device.gpu();
     gpu.copy_in(state.draw.touched());
     if state.draw.untouched() > 0 {

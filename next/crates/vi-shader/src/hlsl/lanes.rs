@@ -339,15 +339,22 @@ fn all_running(cx: &mut Cx<'_>, bits: Bool, what: &'static str) -> Result<(), Re
 }
 
 /// Whether some lane of the wave has `bits` (a wave test as data).
+/// Where some lane with `bits` set is not running, the test is of the
+/// ballot of `mask` (the mask `bits` is) taken earlier
+/// ([`super::outside`]).
 pub(super) fn wave_any(
     cx: &mut Cx<'_>,
-    _at: OpRef,
+    mask: ValueId,
     bits: Bool,
     kind: LaneOpKind,
 ) -> Result<String, Refusal> {
-    all_running(cx, bits, "a wave test of lanes not running")?;
-    let e = bools::expr(cx, bits)?;
     let t = cx.out.temp();
+    if let Err(refused) = all_running(cx, bits, "a wave test of lanes not running") {
+        let b = super::outside::read(cx, mask, refused)?;
+        cx.out.line(&format!("bool {t} = ({b}.x | {b}.y) != 0u;"))?;
+        return Ok(t);
+    }
+    let e = bools::expr(cx, bits)?;
     if exchanges(cx) {
         let m = share(cx, "0u", &e, kind)?;
         cx.out.line(&format!("bool {t} = ({m}.x | {m}.y) != 0u;"))?;
@@ -390,29 +397,45 @@ pub(super) fn branch_any(cx: &mut Cx<'_>, mask: &str) -> Result<String, Refusal>
     Ok(format!("WaveActiveAnyTrue({mask})"))
 }
 
-/// Dword `dword` of a derived mask, as data: a ballot.
+/// Dword `dword` of a derived mask, as data: a ballot; where some lane
+/// with its bit set is not running, the ballot taken earlier
+/// ([`super::outside`]).
 pub(super) fn ballot(cx: &mut Cx<'_>, v: ValueId) -> Result<String, Refusal> {
     let (lo, hi, bits) = *cx
         .masks
         .get(&v)
         .ok_or(Refusal::Inconsistent("a ballot of data"))?;
     let high = v == hi && v != lo;
-    all_running(cx, bits, "a ballot of lanes not running")?;
+    let (x, y) = match all_running(cx, bits, "a ballot of lanes not running") {
+        Ok(()) => ballot_pair(cx, bits)?,
+        Err(refused) => {
+            let b = super::outside::read(cx, v, refused)?;
+            (format!("{b}.x"), format!("{b}.y"))
+        }
+    };
+    Ok(if high { y } else { x })
+}
+
+/// Both dwords of the ballot of `bits` over the lanes running here, as
+/// the console wave holds them: through the exchange on a split wave.
+pub(super) fn ballot_pair(cx: &mut Cx<'_>, bits: Bool) -> Result<(String, String), Refusal> {
     let e = bools::expr(cx, bits)?;
     if exchanges(cx) {
         let m = share(cx, "0u", &e, LaneOpKind::Ballot)?;
-        return Ok(format!("{m}.{}", if high { "y" } else { "x" }));
+        return Ok((format!("{m}.x"), format!("{m}.y")));
     }
     let b = cx.out.temp();
     cx.out
         .line(&format!("uint4 {b} = WaveActiveBallot({e});"))?;
-    Ok(match (cx.halves, high) {
-        (Halves::Whole | Halves::Single, false) => format!("{b}.x"),
-        (Halves::Whole, true) => format!("{b}.y"),
-        (Halves::Single, true) => "0u".into(),
-        (Halves::Split, _) => {
+    Ok(match cx.halves {
+        Halves::Whole => (format!("{b}.x"), format!("{b}.y")),
+        Halves::Single => (format!("{b}.x"), "0u".into()),
+        Halves::Split => {
             cross(cx, LaneOpKind::Ballot)?;
-            format!("(vi_half() == {}u ? {b}.x : 0u)", u32::from(high))
+            (
+                format!("(vi_half() == 0u ? {b}.x : 0u)"),
+                format!("(vi_half() == 1u ? {b}.x : 0u)"),
+            )
         }
     })
 }
