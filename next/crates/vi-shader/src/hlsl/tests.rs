@@ -1446,14 +1446,8 @@ pub(super) fn joined_scalar_body() -> Vec<u32> {
     a.words()
 }
 
-#[test]
-fn a_scalar_joined_from_divergent_paths_reads_the_waves_copy() {
-    let body = joined_scalar_body();
-    let p = compute(lanes_program(&body), WaveSize::Wave32, 64, 0);
-    let t = ok(&p, Options::default());
-    assert!(t.source.contains("WaveActiveMax(o"), "{}", t.source);
-    compile(&t);
-    // The copy needs the whole console wave: a split wave refuses it.
+/// [`joined_scalar_body`] on a 64-lane wave.
+pub(super) fn joined_scalar_body64() -> Vec<u32> {
     let mut a = Asm::new();
     a.w(asm::sop1(op::S_MOV_B32, 8, int(3)))
         .w(asm::vopc(op::V_CMP_LT_F32, v(2), 3))
@@ -1463,12 +1457,27 @@ fn a_scalar_joined_from_divergent_paths_reads_the_waves_copy() {
         .label("end")
         .w(asm::sop2(op::S_OR_B64, EXEC, EXEC, 6))
         .w(asm::vop1(op::V_MOV_B32, 5, 8));
-    let p = compute(lanes_program(&a.words()), WaveSize::Wave64, 64, 0);
-    let r = translate(&p, Signatures::default(), &Options::default());
-    assert_eq!(
-        r.map(|_| ()),
-        Err(Refusal::CrossHalf(crate::structure::LaneOpKind::ReadLane))
+    a.words()
+}
+
+#[test]
+fn a_scalar_joined_from_divergent_paths_reads_the_waves_copy() {
+    let body = joined_scalar_body();
+    let p = compute(lanes_program(&body), WaveSize::Wave32, 64, 0);
+    let t = ok(&p, Options::default());
+    assert!(t.source.contains("WaveActiveMax(o"), "{}", t.source);
+    compile(&t);
+    // The copy needs the whole console wave: a split wave exchanges the
+    // halves' latest edges and the values.
+    let p = compute(
+        lanes_program(&joined_scalar_body64()),
+        WaveSize::Wave64,
+        64,
+        0,
     );
+    let t = ok(&p, Options::default());
+    assert!(t.source.contains("vi_share("), "{}", t.source);
+    compile(&t);
     let whole = Options {
         host_wave: HostWave::Lanes64,
         ..Options::default()

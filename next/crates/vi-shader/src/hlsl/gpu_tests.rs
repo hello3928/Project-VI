@@ -10,7 +10,8 @@
 use super::gpu_host::{TITLE_BASE, TITLE_BYTES, host};
 use super::tests::{
     DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, S_LOAD_DWORD, S_LSHR_B32, compile,
-    compute, ds, joined_scalar_body, lanes_program, ok, shared_tail_body, vop1_dpp,
+    compute, ds, joined_scalar_body, joined_scalar_body64, lanes_program, ok, shared_tail_body,
+    vop1_dpp,
 };
 use super::{HostWave, Options, Signatures, translate};
 use crate::asm::{self, Asm, EXEC, LITERAL, VCC, int, op, v};
@@ -979,19 +980,24 @@ fn lane_reads_in_a_lane_branch_of_a_split_wave_match_the_console_on_the_gpu() {
 
 /// The bit-length loop with a scalar counter (s8) read after the loop:
 /// the wave's count, its longest lane's.
-fn loop_counter() -> Vec<u32> {
+fn loop_counter(wave64: bool) -> Vec<u32> {
+    let (mov, and) = if wave64 {
+        (op::S_MOV_B64, op::S_AND_B64)
+    } else {
+        (op::S_MOV_B32, 0x0e)
+    };
     let mut a = Asm::new();
-    a.w(asm::sop1(op::S_MOV_B32, 6, EXEC))
+    a.w(asm::sop1(mov, 6, EXEC))
         .w(asm::sop1(op::S_MOV_B32, 8, int(0)))
         .label("loop")
         .w(asm::vopc(0xc5, int(0), 2))
-        .w(asm::sop2(0x0e, EXEC, EXEC, VCC))
+        .w(asm::sop2(and, EXEC, EXEC, VCC))
         .branch(op::S_CBRANCH_EXECZ, "end")
         .w(asm::sop2(op::S_ADD_U32, 8, 8, int(1)))
         .w(asm::vop2(0x16, 2, int(1), 2))
         .branch(0x02, "loop")
         .label("end")
-        .w(asm::sop1(op::S_MOV_B32, EXEC, 6))
+        .w(asm::sop1(mov, EXEC, 6))
         .w(asm::vop1(op::V_MOV_B32, 5, 8));
     a.words()
 }
@@ -1005,12 +1011,54 @@ fn a_scalar_left_by_a_divergent_loop_is_the_waves_last_iteration() {
     };
     check(
         "loop exit scalar",
-        &loop_counter(),
+        &loop_counter(false),
         WaveSize::Wave32,
         &bits,
         model,
         Options::default(),
     );
+    // A split 64-lane wave: the longest lane may be in either half. In the
+    // second set the high half's lanes are short, in the third the low
+    // half's, so the other half leaves last; each set has a 32-bit lane.
+    let longest = |a: &[u32]| a.iter().map(|a| 32 - a.leading_zeros()).max();
+    let short_high = || {
+        let mut a = ints(54);
+        for x in &mut a[32..] {
+            *x &= 0xF;
+        }
+        a
+    };
+    let short_low = || {
+        let mut a = ints(57);
+        for x in &mut a[..32] {
+            *x &= 0xF;
+        }
+        a
+    };
+    for (name, ins) in [
+        (
+            "loop exit scalar, split wave",
+            [ints(51), ints(52), ints(53)],
+        ),
+        (
+            "loop exit scalar, split wave, low half last",
+            [short_high(), ints(55), ints(56)],
+        ),
+        (
+            "loop exit scalar, split wave, high half last",
+            [short_low(), ints(58), ints(59)],
+        ),
+    ] {
+        assert!(longest(&ins[0]) == Some(32), "{name}: a lane of 32 bits");
+        check(
+            name,
+            &loop_counter(true),
+            WaveSize::Wave64,
+            &ins,
+            |_, _, _, _| Some(32),
+            Options::default(),
+        );
+    }
 }
 
 /// In the lanes with `3 < (a & 7)`, a loop of four iterations whose
@@ -1271,6 +1319,35 @@ fn a_scalar_joined_from_divergent_paths_is_the_waves_on_the_gpu() {
         model,
         Options::default(),
     );
+}
+
+#[test]
+fn a_scalar_joined_from_divergent_paths_is_the_split_waves_on_the_gpu() {
+    // Lanes taking the `if` in both halves, and in the high half only.
+    let only_high = || {
+        let a = vec![0f32.to_bits(); LANES];
+        let b = (0..LANES)
+            .map(|l| if (40..44).contains(&l) { 1f32 } else { -1f32 }.to_bits())
+            .collect();
+        [a, b, ints(122)]
+    };
+    for (name, ins) in [("both halves", join_inputs()), ("high half", only_high())] {
+        let any = (0..LANES).any(|l| f(ins[0][l]) < f(ins[1][l]));
+        let want = if any { 7 } else { 3 };
+        let model: Model = if want == 7 {
+            |_, _, _, _| Some(7)
+        } else {
+            |_, _, _, _| Some(3)
+        };
+        check(
+            &format!("joined scalar, split wave, {name}"),
+            &joined_scalar_body64(),
+            WaveSize::Wave64,
+            &ins,
+            model,
+            Options::default(),
+        );
+    }
 }
 
 /// s8 = the console wave's index in a group of 32-lane waves (lane 0's

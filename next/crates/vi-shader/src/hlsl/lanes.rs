@@ -9,7 +9,8 @@
 //! (the console's inactive lanes) reads as out of range, from a ballot of
 //! the running lanes. What needs the other half of a split 64-lane wave
 //! (a ballot's other dword, a lane read across halves, the first active
-//! lane where the other half may hold it, a wave test) goes through
+//! lane where the other half may hold it, a wave test, the wave's copy of
+//! a scalar joined from divergent paths) goes through
 //! group-shared memory ([`share`]) where every thread of the group gets
 //! there together, or gets there once the lane branches around the op
 //! are closed; elsewhere it is refused or, with
@@ -105,6 +106,57 @@ fn share_lanes(cx: &mut Cx<'_>, value: &str, source: Option<ValueId>) -> Result<
         .line(&format!("uint2 {m} = vi_share({value}, true);"))?;
     cx.out.rejoin(arms)?;
     Ok(m)
+}
+
+/// The wave's copy of each of `names` on a split wave: every thread takes
+/// the copy of the first lane of its console wave with the largest `key`
+/// among the lanes here (both halves through [`share`]). Each half finds
+/// its own largest key and its first lane with it, and the halves pick
+/// between them; then each value is exchanged and read at that lane.
+pub(super) fn split_wave_copy(cx: &mut Cx<'_>, key: &str, names: &[String]) -> Result<(), Refusal> {
+    let kind = LaneOpKind::ReadLane;
+    let (m, f) = (global_temp(cx), global_temp(cx));
+    cx.out.line(&format!("{m} = WaveActiveMax({key});"))?;
+    cx.out.line(&format!(
+        "{f} = WaveActiveMin({key} == {m} ? vi_lane : 64u);"
+    ))?;
+    // Per half, its largest key and its first lane with it, from the
+    // first lane of the half here (none: the half has no lane here).
+    let (lanes, m_lo, m_hi) = half_firsts(cx, &m)?;
+    let (_, f_lo, f_hi) = half_firsts(cx, &f)?;
+    let src = global_temp(cx);
+    cx.out.line(&format!(
+        "{src} = ({lanes}.y != 0u && ({lanes}.x == 0u || {m_hi} > {m_lo})) ? {f_hi} : {f_lo};"
+    ))?;
+    for name in names {
+        share(cx, name, "true", kind)?;
+        cx.out
+            .line(&format!("{name} = vi_wx[vi_wave_base() + ({src} & 63u)];"))?;
+    }
+    Ok(())
+}
+
+/// A new temporary of the thread's own at file scope (`static`), which
+/// stays in scope across the arms an exchange closes and opens again.
+fn global_temp(cx: &mut Cx<'_>) -> String {
+    let t = cx.out.temp();
+    cx.globals.push(format!("static uint {t};"));
+    t
+}
+
+/// `value` exchanged across a split wave, and its copy in the first lane
+/// here of each half (0 where the half has none): the exchange's mask of
+/// the lanes here, the low half's copy, the high half's.
+fn half_firsts(cx: &mut Cx<'_>, value: &str) -> Result<(String, String, String), Refusal> {
+    let lanes = share(cx, value, "true", LaneOpKind::ReadLane)?;
+    let (lo, hi) = (global_temp(cx), global_temp(cx));
+    cx.out.line(&format!(
+        "{lo} = {lanes}.x != 0u ? vi_wx[vi_wave_base() + firstbitlow({lanes}.x)] : 0u;"
+    ))?;
+    cx.out.line(&format!(
+        "{hi} = {lanes}.y != 0u ? vi_wx[vi_wave_base() + 32u + firstbitlow({lanes}.y)] : 0u;"
+    ))?;
+    Ok((lanes, lo, hi))
 }
 
 /// Whether value `v` is defined by the end of block `b` on every path
