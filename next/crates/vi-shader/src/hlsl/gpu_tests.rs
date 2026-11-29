@@ -1767,3 +1767,5 @@ fn a_mask_test_of_lanes_outside_exec_is_refused_where_its_path_keeps_the_others(
         );
     }
 }
+
+mod outside;

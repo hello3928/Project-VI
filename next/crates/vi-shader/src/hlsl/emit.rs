@@ -31,6 +31,9 @@ pub(super) struct Parts<'a> {
     pub options: Options,
     /// Fixed samplers go to the fixed-sampler table, not host constants.
     pub samplers_in_table: bool,
+    /// Ballots taken before their reads, where lanes of the mask are not
+    /// running ([`super::outside`]).
+    pub early: &'a [super::outside::Early],
 }
 
 /// Who reads a value.
@@ -121,6 +124,8 @@ pub(super) struct Cx<'a> {
     pub split_shares: u32,
     /// How the barriers are lowered ([`barrier::plan`]).
     pub barriers: barrier::Plan,
+    /// Ballots taken before their reads ([`super::outside`]).
+    pub outside: super::outside::State,
 }
 
 /// Steps [`Cx::constant_of`] may take.
@@ -161,18 +166,34 @@ pub(super) fn op_reg(o: Operand, dword: u8) -> Option<Reg> {
 }
 
 /// Writes the program of `parts`; `bools` are the structuring stage's
-/// diagrams, which every [`Bool`] of `parts` is a node of.
-pub(super) fn emit(parts: &Parts<'_>, bools: Bools) -> Result<Translation, Refusal> {
+/// diagrams, which every [`Bool`] of `parts` is a node of. Ballots a
+/// writing again would take earlier go to `wanted` ([`super::outside`]).
+pub(super) fn emit(
+    parts: &Parts<'_>,
+    bools: Bools,
+    wanted: &mut Vec<super::outside::Early>,
+) -> Result<Translation, Refusal> {
     let mut cx = Cx::new(parts, bools)?;
-    barrier::plan(&mut cx)?;
-    stage::prepare(&mut cx)?;
-    memory::check_descriptor_values(&mut cx)?;
-    image::find_sampler_phis(&mut cx)?;
-    bools::plan_atoms(&mut cx);
-    find_dead(&mut cx)?;
-    stage::entry_values(&mut cx)?;
-    flow::emit_body(&mut cx)?;
-    barrier::check(&cx)?;
+    let source = write(&mut cx);
+    wanted.extend(cx.outside.wanted());
+    Ok(Translation {
+        source: source?,
+        interface: cx.iface,
+    })
+}
+
+/// The source of the program, from the context made for it.
+fn write(cx: &mut Cx<'_>) -> Result<String, Refusal> {
+    barrier::plan(cx)?;
+    stage::prepare(cx)?;
+    memory::check_descriptor_values(cx)?;
+    image::find_sampler_phis(cx)?;
+    bools::plan_atoms(cx);
+    find_dead(cx)?;
+    stage::entry_values(cx)?;
+    flow::emit_body(cx)?;
+    super::outside::check(cx)?;
+    barrier::check(cx)?;
     cx.check_forms()?;
     cx.check_group_shared()?;
     if writes_typed_views(&cx.iface) {
@@ -186,11 +207,7 @@ pub(super) fn emit(parts: &Parts<'_>, bools: Bools) -> Result<Translation, Refus
         cx.iface.host_constant(super::HostConstant::PageBaseLow);
         cx.iface.host_constant(super::HostConstant::PageBaseHigh);
     }
-    let source = cx.assemble()?;
-    Ok(Translation {
-        source,
-        interface: cx.iface,
-    })
+    cx.assemble()
 }
 
 /// Whether the program writes a typed buffer view: it then reads every
@@ -309,6 +326,7 @@ impl<'a> Cx<'a> {
             flag_vars: std::collections::BTreeSet::new(),
             split_shares: 0,
             barriers: barrier::Plan::default(),
+            outside: super::outside::State::default(),
         };
         cx.find_readers();
         bools::more_masks(&mut cx)?;
