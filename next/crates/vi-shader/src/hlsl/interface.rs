@@ -24,8 +24,10 @@
 /// `SV_VertexID` alone, as it adds the base vertex itself. Version 7
 /// moves that base vertex from user data to the program's own host
 /// constants ([`HostConstant::BaseVertex`]), which an indirect draw sets
-/// per record.
-pub const ABI_VERSION: u32 = 7;
+/// per record. Version 8 puts the pages below 4 GiB, where the console's
+/// arena for 32-bit addresses lies, in the page table's first 65,536
+/// entries, and those of the window from its base after them.
+pub const ABI_VERSION: u32 = 8;
 
 /// The most user-data dwords a stage has (`b0`).
 pub const MAX_USER_DATA: usize = 32;

@@ -324,7 +324,7 @@ fn vertex_state() -> Vec<u8> {
     words[0x050 / 4] = 12 << 1;
     words[0x058 / 4] = 2;
     words[0x05c / 4] = 1;
-    words[0x174 / 4] = 1;
+    words[0x170 / 4] = 1;
     bytes(&words)
 }
 
@@ -519,7 +519,7 @@ fn mesh_state(inputs: &[u32]) -> Vec<u8> {
     words[0x0ac / 4] = 2;
     words[0x0b0 / 4] = u32::try_from(inputs.len()).unwrap();
     for (k, &cntl) in inputs.iter().enumerate() {
-        words[0x1c8 / 4 + k] = cntl;
+        words[0x1c4 / 4 + k] = cntl;
     }
     bytes(&words)
 }
@@ -608,30 +608,42 @@ fn a_mesh_group_the_host_does_not_run_is_unread() {
 }
 
 #[test]
-fn a_pixel_input_of_no_known_kind_is_left_out_unless_the_program_reads_it() {
+fn a_pixel_programs_inputs_start_and_end_where_its_registers_do() {
+    // Inputs of parameters 0 (flat), 1 and 2 (16 bits, two per dword),
+    // after zeros and before dwords that are no input's, in each layout.
+    let cntls = [1 << 10, 1, 2 | 1 << 19 | 1 << 25];
+    let mut mesh = mesh_state(&cntls);
+    mesh.extend(0x7006u32.to_le_bytes());
+    let mut vertex = vertex_state();
+    vertex[0x05c..0x060].copy_from_slice(&3u32.to_le_bytes());
+    vertex.truncate(0x170);
+    vertex.extend(bytes(&cntls));
+    vertex.extend(bytes(&[0x7006, 6]));
     let root = root_signature(&[], 0);
     let blob = resource_blob(GRAPHICS_BLOB, &[]);
-    let state = mesh_state(&[1, SPECIAL_INPUT | 6]);
-    let registers = Registers::parse(&state).unwrap();
     let code = bytes(&pixel_code());
-    let parts = |code| Parts {
-        code,
-        resources: &blob,
-        root: &root,
-    };
-    let ps = pixel(&registers, parts(&code)).unwrap();
-    let StageIo::Ps { inputs, .. } = &ps.io else {
-        panic!("{:?}", ps.io)
-    };
-    assert_eq!(inputs.len(), 1, "attribute 1 is not read");
-    assert_eq!((inputs[0].row, inputs[0].attr), (1, 0));
-    let swapped_blob = mesh_state(&[SPECIAL_INPUT | 6, 1]);
-    let swapped = Registers::parse(&swapped_blob).unwrap();
-    assert_eq!(
-        pixel(&swapped, parts(&code)).map(|_| ()),
-        Err(RawError::Unread(UNREAD_PIXEL_INPUT)),
-        "attribute 0 is"
-    );
+    for state in [mesh, vertex] {
+        let registers = Registers::parse(&state).unwrap();
+        let parts = Parts {
+            code: &code,
+            resources: &blob,
+            root: &root,
+        };
+        let ps = pixel(&registers, parts).unwrap();
+        let StageIo::Ps { inputs, .. } = &ps.io else {
+            panic!("{:?}", ps.io)
+        };
+        let seen: Vec<_> = inputs
+            .iter()
+            .map(|i| (i.attr, i.row, i.flat, i.fp16, i.pack2))
+            .collect();
+        let want = [
+            (0, 0, true, false, false),
+            (1, 1, false, false, false),
+            (2, 2, false, true, true),
+        ];
+        assert_eq!(seen, want);
+    }
 }
 
 /// `v_cvt_f32_u32_sdwa v<dst>, v<src> src0_sel:<sel>` (4 the low word, 5

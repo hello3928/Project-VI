@@ -187,7 +187,7 @@ fn vertex_state() -> Vec<u8> {
     words[0x058 / 4] = 2;
     words[0x05c / 4] = 1;
     words[0x0cc / 4] = 0xF;
-    words[0x174 / 4] = 1;
+    words[0x170 / 4] = 1;
     bytes(&words)
 }
 
@@ -212,7 +212,7 @@ fn mesh_state_of(inputs: &[u32]) -> Vec<u8> {
     words[0x0ac / 4] = 2;
     words[0x0b0 / 4] = u32::try_from(inputs.len()).unwrap();
     words[0x120 / 4] = 0xF;
-    words[0x1c8 / 4..0x1c8 / 4 + inputs.len()].copy_from_slice(inputs);
+    words[0x1c4 / 4..0x1c4 / 4 + inputs.len()].copy_from_slice(inputs);
     bytes(&words)
 }
 

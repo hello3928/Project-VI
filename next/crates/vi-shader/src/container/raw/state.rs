@@ -17,8 +17,8 @@
 //! 0x0b8 DB_DEPTH_CONTROL     0x0bc DB_STENCIL_CONTROL
 //! 0x0c0 DB_STENCILREFMASK, DB_STENCILREFMASK_BF
 //! 0x0cc CB_TARGET_MASK       0x0d0 CB_BLEND0_CONTROL .. CB_BLEND7_CONTROL
-//! 0x174 SPI_PS_INPUT_CNTL_0 .., as many as SPI_PS_IN_CONTROL's
-//!       NUM_INTERP, padded to an even count; two dwords follow
+//! 0x170 SPI_PS_INPUT_CNTL_0 .., as many as SPI_PS_IN_CONTROL's
+//!       NUM_INTERP; dwords of no known kind follow
 //! ```
 //!
 //! In the mesh layout the pixel program's `RSRC1`/`RSRC2` are at 0x04c and
@@ -33,10 +33,16 @@
 //! 0x088 VGT_GS_OUT_PRIM_TYPE: 1 lines, 2 triangles
 //! ```
 //!
-//! The pixel inputs (`SPI_PS_INPUT_CNTL_0` on, from 0x1c8) are as many as
-//! `NUM_INTERP` there too, padded to an even count; dword 3 of the blob
-//! holds that padded count in both layouts (in its low byte, with 0x40
-//! added in the vertex layout).
+//! The pixel inputs (`SPI_PS_INPUT_CNTL_0` on, from 0x1c4) are as many as
+//! `NUM_INTERP` there too; dword 3 of the blob holds that count rounded
+//! up to an even one in both layouts (in its low byte, with 0x40 added in
+//! the vertex layout). Where they start is known from the pixel programs
+//! (9,067 distinct ones with inputs): from there each input but the first
+//! reads the parameter of its own number (30,403 of 30,403), every one a
+//! program interpolates at 16 bits (8,679) is marked so and none it only
+//! interpolates at 32 bits (17,849) is, and every one it only reads
+//! uninterpolated (3,874) is flat. One dword on, where they were first
+//! taken to start, none of these holds, and the last is a dword past them.
 //!
 //! Each was matched to its register by its values over the title's
 //! pipelines (the fields' meanings in the hardware's register reference):
@@ -90,7 +96,7 @@ const STENCIL_CONTROL: usize = 0x0bc;
 const STENCIL_REF_MASK: usize = 0x0c0;
 const TARGET_MASK: usize = 0x0cc;
 const BLEND_CONTROL: usize = 0x0d0;
-const PS_INPUT_CNTL: usize = 0x174;
+const PS_INPUT_CNTL: usize = 0x170;
 
 /// Which programs a state blob is laid out for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

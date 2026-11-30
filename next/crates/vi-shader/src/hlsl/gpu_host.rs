@@ -56,6 +56,14 @@ pub const TITLE_BYTES: usize = 0x1_0000;
 const DEADLINE: Duration = Duration::from_secs(10);
 /// Pages the page table covers (page 1 is title memory).
 const PAGES: usize = 4;
+/// Page table entries below 4 GiB; those of the window from its base
+/// follow.
+const LOW_PAGES: usize = 1 << 16;
+/// Pages of the window the tables buffer has room for.
+pub const HIGH_PAGES: usize = 16;
+/// The words of the tables buffer: the page table's start, then both its
+/// parts.
+const TABLE_WORDS: usize = 256 + 2 * (LOW_PAGES + HIGH_PAGES);
 
 /// A failure of the host, with the call.
 pub type HostResult<T> = Result<T, String>;
@@ -74,6 +82,9 @@ pub struct Bindings {
     pub written_slots: Vec<(usize, u32)>,
     /// The first word of title memory heap slot 1 views.
     pub second_view: u32,
+    /// Maps title memory at this page of the page table's window (below
+    /// [`HIGH_PAGES`]) and at no page below 4 GiB.
+    pub high_page: Option<usize>,
 }
 
 /// The device and the objects every run reuses.
@@ -288,7 +299,7 @@ impl Host {
             device.CreateDescriptorHeap(&raw const heap_desc)
         })?;
         let memory = buffer(&device, TITLE_BYTES)?;
-        let tables = buffer(&device, 4096)?;
+        let tables = buffer(&device, 4 * TABLE_WORDS)?;
         let root = root_signature(&device)?;
         let host = Host {
             device,
@@ -462,12 +473,20 @@ impl Host {
     /// The tables: view slots at 0 (slot 0), page table at 1024, strides
     /// at 2048, written-view slots at 3072 (slot 0, or as `bindings` say).
     fn fill_tables(&self, bindings: &Bindings) -> HostResult<()> {
-        let mut tables = vec![0u32; 1024];
+        let words = bindings.high_page.map_or(1024, |_| TABLE_WORDS);
+        let mut tables = vec![0u32; words];
         tables[0] = 0;
         for p in 0..PAGES {
-            let (x, y) = if p == 1 { (0, 0) } else { (u32::MAX, 0) };
+            let mapped = p == 1 && bindings.high_page.is_none();
+            let (x, y) = if mapped { (0, 0) } else { (u32::MAX, 0) };
             tables[256 + 2 * p] = x;
             tables[256 + 2 * p + 1] = y;
+        }
+        if let Some(high) = bindings.high_page {
+            for p in 0..HIGH_PAGES {
+                tables[256 + 2 * p] = u32::MAX;
+                tables[256 + 2 * (LOW_PAGES + p)] = if p == high { 0 } else { u32::MAX };
+            }
         }
         for &(view, slot) in &bindings.written_slots {
             if let Some(t) = tables.get_mut(768 + view) {
