@@ -94,7 +94,7 @@ void main() {
     view.Store(0, u[0].y);
     uint64_t address = (uint64_t(u[0].w) << 32) | u[0].z;
     uint64_t base = (uint64_t(h[0].y) << 32) | h[0].x;
-    uint2 page = Pages[uint((address - base) >> 16)];
+    uint2 page = Pages[u[0].w == 0 ? u[0].z >> 16 : 0x10000 + uint((address - base) >> 16)];
     RWByteAddressBuffer memory = ResourceDescriptorHeap[page.x];
     memory.Store(page.y + uint(address & 0xffff), u[0].y + 1);
 }

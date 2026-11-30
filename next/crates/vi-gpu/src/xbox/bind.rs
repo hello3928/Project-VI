@@ -687,7 +687,7 @@ fn bind_host_constants(
     let Some(parameter) = set.host_constants(host_stage(interface.stage)) else {
         return Err(Unbound::NoStage);
     };
-    let base = gpu.page_table().base().unwrap_or(0);
+    let base = gpu.page_table().base();
     let mut constants = [0u32; HOST_CONSTANT_DWORDS];
     constants[0] = u32::try_from(base & 0xffff_ffff).unwrap_or(0);
     constants[1] = u32::try_from(base >> 32).unwrap_or(0);

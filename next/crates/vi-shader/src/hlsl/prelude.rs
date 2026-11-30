@@ -186,10 +186,11 @@ uint vi_view_atomic(uint op, uint i, uint a, uint v, uint c) {
   return vi_atomic_raw(b, op, a & ~3u, v, c);
 }
 uint2 vi_page(uint lo, uint hi) {
+  if (hi == 0u) return vi_pages[lo >> 16];
   uint blo = vi_hc(0); uint bhi = vi_hc(1);
   uint dlo = lo - blo; uint dhi = hi - bhi - (lo < blo ? 1u : 0u);
-  if (dhi >= 16u) return uint2(0xFFFFFFFFu, 0u);
-  return vi_pages[(dlo >> 16) | (dhi << 16)];
+  if (dhi >= 33u) return uint2(0xFFFFFFFFu, 0u);
+  return vi_pages[0x10000u + ((dlo >> 16) | (dhi << 16))];
 }
 uint vi_mem_word(uint lo, uint hi) {
   uint2 p = vi_page(lo, hi);

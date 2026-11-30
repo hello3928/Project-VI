@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DE
 
 use crate::error::{GpuError, Result};
 
-/// The largest mapped buffer made (the page table's 8 MiB is the largest
+/// The largest mapped buffer made (the page table's 17 MiB is the largest
 /// user).
 pub const MAX_MAPPED_BYTES: u64 = 64 << 20;
 
