@@ -10,6 +10,8 @@
 //! function with the reason they are sound. It runs on the first hardware
 //! adapter that supports shader model 6.6, else on WARP, else skips.
 
+mod draw;
+
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -451,8 +453,15 @@ impl Host {
         let pso = self.pipeline(dxil)?;
         self.raw_view(1, bindings.second_view);
         Host::access(&self.memory, memory, true)?;
-        // Tables: view slots at 0 (slot 0), page table at 1024, strides at
-        // 2048, written-view slots at 3072 (slot 0, or as `bindings` say).
+        self.fill_tables(bindings)?;
+        self.record(&pso, (user, &bindings.host_constants), groups)?;
+        self.submit()?;
+        Host::access(&self.memory, memory, false)
+    }
+
+    /// The tables: view slots at 0 (slot 0), page table at 1024, strides
+    /// at 2048, written-view slots at 3072 (slot 0, or as `bindings` say).
+    fn fill_tables(&self, bindings: &Bindings) -> HostResult<()> {
         let mut tables = vec![0u32; 1024];
         tables[0] = 0;
         for p in 0..PAGES {
@@ -465,10 +474,7 @@ impl Host {
                 *t = slot;
             }
         }
-        Host::access(&self.tables, &mut tables, true)?;
-        self.record(&pso, (user, &bindings.host_constants), groups)?;
-        self.submit()?;
-        Host::access(&self.memory, memory, false)
+        Host::access(&self.tables, &mut tables, true)
     }
 
     fn record(
