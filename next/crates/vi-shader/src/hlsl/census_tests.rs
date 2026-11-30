@@ -652,6 +652,53 @@ fn show_a_refused_program() {
     }
 }
 
+/// Debugging aid: `PVI_CENSUS_OPCODES=<name>,<name>...` prints, per
+/// opcode, how many of the pack's programs use it, how many of those
+/// emit, and the reasons the others are refused.
+#[test]
+fn count_programs_using_opcodes() {
+    let (Some(path), Ok(names)) = (
+        std::env::var_os("PVI_SHADER_PACK"),
+        std::env::var("PVI_CENSUS_OPCODES"),
+    ) else {
+        return;
+    };
+    let data = std::fs::read(&path).expect("readable pack");
+    let names: Vec<&str> = names.split(',').map(str::trim).collect();
+    let mut users: BTreeMap<&str, (usize, usize, BTreeMap<String, usize>)> = BTreeMap::new();
+    for item in gather(&data, usize::MAX) {
+        let code = item.program.patched_code();
+        let Ok(p) = crate::isa::Program::decode(&code, item.program.wave) else {
+            continue;
+        };
+        let used: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| p.instructions().iter().any(|i| i.name() == *n))
+            .collect();
+        if used.is_empty() {
+            continue;
+        }
+        let sigs = Signatures {
+            inputs: &item.inputs,
+            outputs: &item.outputs,
+            primitive_outputs: &item.prims,
+        };
+        let r = translate(&item.program, sigs, &Options::default());
+        for n in used {
+            let e = users.entry(n).or_default();
+            e.0 += 1;
+            match &r {
+                Ok(_) => e.1 += 1,
+                Err(x) => *e.2.entry(x.reason()).or_default() += 1,
+            }
+        }
+    }
+    for (n, (all, emit, why)) in &users {
+        eprintln!("opcodes: {n}: {all} programs, {emit} emit; refused {why:?}");
+    }
+}
+
 /// The GPU side's hash of a container's bytes (`vi_gpu::shader_hash`),
 /// which its logs name pipelines' shaders by.
 fn container_hash(bytes: &[u8]) -> u64 {
@@ -727,11 +774,7 @@ fn time_one_program() {
     };
     let ir = crate::ir::Ir::build(&decoded, &cfg, options).expect("ir");
     lap("decode, graph and SSA");
-    if let Some(dir) = std::env::var_os("PVI_CENSUS_DUMP") {
-        let _ = std::fs::create_dir_all(&dir);
-        let path = std::path::Path::new(&dir).join(format!("{want}.ir.txt"));
-        let _ = std::fs::write(path, ir.text(&decoded));
-    }
+    dump_program(&want, p, &decoded, &ir);
     let st = crate::structure::Structured::build(&decoded, &cfg, &ir);
     lap("structure");
     let r = crate::resource::trace(&decoded, &ir, p.stage, &p.user_data);
@@ -756,6 +799,28 @@ fn time_one_program() {
     if let Ok(t) = full {
         dump_and_compile(&want, &t);
     }
+}
+
+/// With `PVI_CENSUS_DUMP` (outside the repository), writes the program
+/// `want`'s SSA text, its stage data and root layout, and its
+/// instructions there.
+fn dump_program(want: &str, p: &NativeProgram, decoded: &crate::isa::Program, ir: &crate::ir::Ir) {
+    let Some(dir) = std::env::var_os("PVI_CENSUS_DUMP") else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let file = |ext: &str| std::path::Path::new(&dir).join(format!("{want}.{ext}"));
+    let _ = std::fs::write(file("ir.txt"), ir.text(decoded));
+    let io = format!(
+        "{:?}\n{:?}\n{:?}\nlds {:?} vgprs {} sgprs {:?}",
+        p.io, p.user_data, p.resources, p.lds_bytes, p.vgprs, p.sgprs
+    );
+    let _ = std::fs::write(file("io.txt"), io);
+    let mut asm = String::new();
+    for i in decoded.instructions() {
+        let _ = writeln!(asm, "{:5x}: {}", i.offset, i.text());
+    }
+    let _ = std::fs::write(file("s"), asm);
 }
 
 /// The raw program record saved outside the repository that

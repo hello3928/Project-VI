@@ -376,6 +376,8 @@ pub(super) fn special(cx: &mut Cx<'_>, x: &V<'_>) -> Result<Option<OpOut>, Refus
         "v_cvt_pkrtz_f16_f32" => pkrtz(cx, x)?,
         "v_cvt_pk_u8_f32" => pk_u8(cx, x)?,
         "v_swap_b32" => swap(cx, x)?,
+        "v_mad_u32_u16" | "v_mad_i32_i16" => mad_32_16(cx, x)?,
+        "v_mad_u64_u32" | "v_mad_i64_i32" => mad_64_32(cx, x)?,
         n if n.starts_with("v_pk_") => packed(cx, x)?,
         n if n.starts_with("v_movrel") => return Err(Refusal::Opcode(n)),
         _ => return Ok(None),
@@ -433,6 +435,79 @@ fn carry(cx: &mut Cx<'_>, x: &V<'_>, carry_in: bool) -> Result<OpOut, Refusal> {
     };
     valu::carry_out(cx, x, &flag, &mut out)?;
     write(cx, x, U32, &sum, &mut out)?;
+    Ok(out)
+}
+
+/// `v_mad_u32_u16` and `v_mad_i32_i16`: the low 16 bits of sources 0
+/// and 1 (the high ones where `op_sel` picks them), zero or sign
+/// extended, multiplied, plus the 32-bit source 2. The product of two
+/// 16-bit values fits 32 bits; the sum wraps, or with `clamp` saturates
+/// to the 32-bit range of the op's type.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "sources are named as the ISA names them: a, b, c"
+)]
+fn mad_32_16(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
+    let mut out = OpOut::default();
+    let signed = x.name == "v_mad_i32_i16";
+    let half = if signed { I16 } else { U16 };
+    let a = source(cx, x, 0, half, &mut out)?;
+    let b = source(cx, x, 1, half, &mut out)?;
+    let c = source(cx, x, 2, U32, &mut out)?;
+    let e = match (signed, x.fields.mods.clamp) {
+        (false, false) => format!("{a} * {b} + {c}"),
+        (false, true) => {
+            format!("(uint)min((uint64_t)({a} * {b}) + {c}, (uint64_t)0xFFFFFFFFu)")
+        }
+        (true, false) => format!("asuint({a} * {b}) + {c}"),
+        (true, true) => format!(
+            "(uint)clamp((int64_t)({a} * {b}) + (int64_t)asint({c}), \
+             (int64_t)asint(0x80000000u), (int64_t)0x7FFFFFFF)"
+        ),
+    };
+    write(cx, x, U32, &e, &mut out)?;
+    Ok(out)
+}
+
+/// `v_mad_u64_u32` and `v_mad_i64_i32`: the 64-bit product of sources 0
+/// and 1 (zero or sign extended) plus the 64-bit source 2, modulo 2^64.
+/// The unsigned op's SDST lane bit is the carry out of bit 63. What the
+/// signed op's says (a carry, or a signed overflow) is not documented
+/// clearly enough: a program that reads it is refused, as is either op
+/// with `clamp`.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "sources are named as the ISA names them: a, b, c"
+)]
+fn mad_64_32(cx: &mut Cx<'_>, x: &V<'_>) -> Result<OpOut, Refusal> {
+    if x.fields.mods.clamp {
+        return Err(Refusal::Form {
+            op: x.name,
+            what: "clamp",
+        });
+    }
+    let mut out = OpOut::default();
+    let a = source(cx, x, 0, U32, &mut out)?;
+    let b = source(cx, x, 1, U32, &mut out)?;
+    let c = source(cx, x, 2, U64, &mut out)?;
+    let t = cx.out.temp();
+    if x.name == "v_mad_u64_u32" {
+        out.pure
+            .push(format!("uint64_t {t} = (uint64_t){a} * {b} + {c};"));
+        valu::carry_out(cx, x, &format!("{t} < {c}"), &mut out)?;
+    } else {
+        let carry = valu::mask_written(cx, x, x.fields.sdst);
+        if carry.is_some_and(|v| cx.is_read(v)) {
+            return Err(Refusal::Form {
+                op: x.name,
+                what: "its carry out read",
+            });
+        }
+        out.pure.push(format!(
+            "uint64_t {t} = (uint64_t)((int64_t)asint({a}) * asint({b})) + {c};"
+        ));
+    }
+    write(cx, x, U64, &t, &mut out)?;
     Ok(out)
 }
 

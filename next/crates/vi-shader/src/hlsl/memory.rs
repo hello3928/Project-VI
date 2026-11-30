@@ -171,19 +171,22 @@ pub(super) fn check_descriptor_values(cx: &mut Cx<'_>) -> Result<(), Refusal> {
 /// What a reader of descriptor dword `v` passes it on to; `None` when it
 /// reads it as data. A memory op reads it as a descriptor, except where
 /// `v` is a word of a buffer descriptor the code builds of words of other
-/// origins ([`Desc::Words`]), which reads its words as data.
+/// origins ([`Desc::Words`]), which reads its words as data, or is no word
+/// of a descriptor at all (a pointer the op loads through, an offset).
 fn descriptor_reader(cx: &Cx<'_>, at: OpRef, v: ValueId) -> Result<Option<Vec<ValueId>>, Refusal> {
     let ir = cx.p.ir;
     let op = cx.op_at(at)?;
     match op.class {
         OpClass::VectorMemory | OpClass::ScalarMemory => {
-            let built = cx.p.resources.uses().iter().any(|u| {
-                u.at == at
-                    && matches!(u.role, Role::Buffer | Role::ScalarBuffer)
+            let uses = || cx.p.resources.uses().iter().filter(|u| u.at == at);
+            let word = |role| register_words(cx, at, role).is_ok_and(|w| w.contains(&v));
+            let built = uses().any(|u| {
+                matches!(u.role, Role::Buffer | Role::ScalarBuffer)
                     && !matches!(u.source, Source::Loaded { .. } | Source::Constant)
-                    && register_words(cx, at, u.role).is_ok_and(|w| w.contains(&v))
+                    && word(u.role)
             });
-            Ok((!built).then(Vec::new))
+            let descriptor = uses().any(|u| u.role != Role::GlobalBase && word(u.role));
+            Ok((descriptor && !built).then(Vec::new))
         }
         OpClass::Scalar => {
             // An op other than a copy computes with the dwords: a
@@ -456,6 +459,9 @@ pub(super) fn smem(
     if shape.base == 4 {
         return scalar_buffer(cx, at, op, data, &off);
     }
+    if let Some(first) = spill_table_dword(cx, at)? {
+        return spill_load(cx, op, data, first);
+    }
     let lo = cx.operand(op, base, 0)?;
     let hi = cx.operand(op, base, 1)?;
     let from_code =
@@ -484,6 +490,104 @@ pub(super) fn smem(
     Ok(out)
 }
 
+/// A scalar load of `data` from a compute program's spill table, from
+/// its dword `first`: the root arguments those user-data dwords hold.
+fn spill_load(cx: &mut Cx<'_>, op: &Op, data: Operand, first: u32) -> Result<OpOut, Refusal> {
+    let mut out = OpOut::default();
+    for k in 0..data.count() {
+        let Some(v) = cx.dst(op, data, k)? else {
+            continue;
+        };
+        let e = match super::stage::spilled_user_dword(cx, first + u32::from(k)) {
+            Some(e) => e,
+            None if !cx.is_read(v) => "0u".into(),
+            None => {
+                return Err(Refusal::Input(
+                    "a spilled user-data dword no root parameter covers",
+                ));
+            }
+        };
+        out.def(v, e);
+    }
+    Ok(out)
+}
+
+/// For a scalar load from a compute program's spill table
+/// ([`super::stage::spills_user_data`]): the first table dword it reads.
+fn spill_table_dword(cx: &Cx<'_>, at: OpRef) -> Result<Option<u32>, Refusal> {
+    if !super::stage::spills_user_data(cx) {
+        return Ok(None);
+    }
+    let op = cx.op_at(at)?;
+    let Some(base) = (match cx.inst(op)?.fields {
+        Fields::Smem(s) => s.base,
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let first = cx.p.native.stage.user_sgpr(0);
+    for (dword, sgpr) in [(0, first), (1, first + 1)] {
+        let v = op_reg(base, dword).and_then(|r| cx.p.ir.read(op, r));
+        if v.and_then(|v| entry_sgpr_of(cx, v)) != Some(sgpr) {
+            return Ok(None);
+        }
+    }
+    let offset =
+        cx.p.resources
+            .scalar_loads()
+            .iter()
+            .find(|l| l.at == at)
+            .map(|l| l.offset);
+    match offset {
+        Some(crate::resource::Offset::Constant(c)) if c >= 0 && c % 4 == 0 => {
+            Ok(Some(u32::try_from(c / 4).map_err(|_| Refusal::TooLarge)?))
+        }
+        _ => Err(Refusal::Input(
+            "a spilled user-data dword at a computed or unaligned offset",
+        )),
+    }
+}
+
+/// Copies and masks (`s_mov_b32`, `s_and_b32` with a constant) a spill
+/// table's address goes through, at most.
+const MAX_ADDRESS_STEPS: usize = 8;
+
+/// The SGPR whose value on entry `v` is, through copies and masks with a
+/// constant (the 40-bit address's high dword masked to 8 bits).
+fn entry_sgpr_of(cx: &Cx<'_>, mut v: ValueId) -> Option<u16> {
+    let ir = cx.p.ir;
+    for _ in 0..MAX_ADDRESS_STEPS {
+        let info = ir.value(v)?;
+        let at = match info.def {
+            crate::ir::Def::Entry => return info.reg.sgpr_number().map(u16::from),
+            crate::ir::Def::Op(at) => at,
+            crate::ir::Def::Phi { .. } => return None,
+        };
+        let op = ir.op(at)?;
+        let inst = cx.inst(op).ok()?;
+        let Fields::Salu(x) = inst.fields else {
+            return None;
+        };
+        let regs: Vec<ValueId> = x
+            .src
+            .iter()
+            .flatten()
+            .filter_map(|&o| op_reg(o, 0).and_then(|r| ir.read(op, r)))
+            .collect();
+        let constants = x
+            .src
+            .iter()
+            .flatten()
+            .filter(|o| op_reg(**o, 0).is_none())
+            .count();
+        v = match (inst.name(), regs.as_slice(), constants) {
+            ("s_mov_b32", [s], 0) | ("s_and_b32", [s], 1) => *s,
+            _ => return None,
+        };
+    }
+    None
+}
+
 /// A descriptor load from a table: its byte address in the heap, kept in
 /// `d<first value>`, and the dwords themselves only where something reads
 /// them as data.
@@ -501,6 +605,23 @@ fn descriptor_load(
     out.pure.push(format!("d{} = {addr};", first.0));
     cx.addr_vars.push(first.0);
     if !cx.desc_data.contains(&at) {
+        // A dword the code copies (to other SGPRs, or through a phi) holds
+        // its own heap address there: only descriptor operands read it.
+        for k in 0..data.count() {
+            let Some(v) = cx.dst(op, data, k)? else {
+                continue;
+            };
+            let copied = cx.readers_of(v).iter().any(|r| match r {
+                Reader::Op(r) => cx.op_at(*r).is_ok_and(|o| {
+                    !matches!(o.class, OpClass::VectorMemory | OpClass::ScalarMemory)
+                        && !cx.dead.contains(r)
+                }),
+                Reader::Phi(_) | Reader::Branch(_) => true,
+            });
+            if copied {
+                out.def(v, format!("(d{} + {}u)", first.0, 4 * u32::from(k)));
+            }
+        }
         return Ok(out);
     }
     let table = cx.desc_loads.get(&at).copied().unwrap_or(0);
@@ -667,6 +788,15 @@ impl BufferAccess {
 }
 
 /// Atomic operations, as the prelude's `vi_*_atomic` number them.
+///
+/// The float minimum and maximum (12, 13) have no host atomic: they are
+/// a compare-and-swap loop (`vi_atomic_float`) on the value the console
+/// computes (`vi_float_minmax`), its IEEE `minNum`/`maxNum`: a NaN
+/// operand gives the other, two NaNs a quiet NaN, and -0 is below +0.
+/// Whether the console flushes denormals here is not documented; they
+/// compare as their values. The loop writes only where the value
+/// changes, and a pass fails only when another lane's write came first,
+/// so it ends.
 const ATOMICS: &[(&str, u32)] = &[
     ("add", 0),
     ("sub", 1),
@@ -679,6 +809,8 @@ const ATOMICS: &[(&str, u32)] = &[
     ("xor", 8),
     ("swap", 9),
     ("cmpswap", 10),
+    ("fmin", 12),
+    ("fmax", 13),
     ("min_i32", 2),
     ("min_u32", 3),
     ("max_i32", 4),
@@ -904,27 +1036,65 @@ fn buffer_atomic(
     (addr, bound): (&str, &str),
 ) -> Result<OpOut, Refusal> {
     let stem = name.strip_prefix("buffer_atomic_").unwrap_or(name);
-    let code = atomic_code(stem).ok_or(Refusal::Opcode(name))?;
     let d = b
         .data
         .ok_or(Refusal::Inconsistent("an atomic without data"))?;
-    let v = cx.operand(op, d, 0)?;
+    // MUBUF returns the old value in the data registers.
+    let ret = if b.cache.glc { cx.dst(op, d, 0)? } else { None };
+    memory_atomic(cx, op, (name, stem), d, ret, mem, (addr, bound))
+}
+
+/// The atomic `stem` of `name` on `mem` at byte `addr`: `data` holds the
+/// operand (a compare-and-swap's compare value in its second dword), and
+/// `ret`, where the op returns it, takes the old value.
+fn memory_atomic(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    (name, stem): (&'static str, &str),
+    data: Operand,
+    ret: Option<ValueId>,
+    mem: &BufferAccess,
+    (addr, bound): (&str, &str),
+) -> Result<OpOut, Refusal> {
+    let code = atomic_code(stem).ok_or(Refusal::Opcode(name))?;
+    let v = cx.operand(op, data, 0)?;
     let cmp = if code == 10 {
-        cx.operand(op, d, 1)?
+        cx.operand(op, data, 1)?
     } else {
         "0u".into()
     };
     let mut out = OpOut::default();
     let e = mem.atomic(code, addr, bound, &v, &cmp);
-    match (b.cache.glc, cx.dst(op, d, 0)?) {
-        (true, Some(r)) => {
+    match ret {
+        Some(r) => {
             let name = cx.name_def(r)?;
             out.effects.push(format!("{name} = {e};"));
             out.effect_defs.push(r);
         }
-        _ => out.effects.push(format!("{e};")),
+        None => out.effects.push(format!("{e};")),
     }
     Ok(out)
+}
+
+/// A global atomic on title memory: the old value returns in VDST,
+/// which the op has where GLC asks for it.
+fn global_atomic(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    name: &'static str,
+    f: &Flat,
+    mem: &BufferAccess,
+) -> Result<OpOut, Refusal> {
+    let stem = name.strip_prefix("global_atomic_").unwrap_or(name);
+    let d = f
+        .data
+        .ok_or(Refusal::Inconsistent("an atomic without data"))?;
+    let ret = match f.dst {
+        Some(o) => cx.dst(op, o, 0)?,
+        None => None,
+    };
+    cx.iface.page_writes = true;
+    memory_atomic(cx, op, (name, stem), d, ret, mem, ("0u", "0u"))
 }
 
 pub(super) fn flat(
@@ -957,6 +1127,7 @@ pub(super) fn flat(
             cx.iface.page_writes = true;
             buffer_store(cx, op, name, f.data, &words, ("0u", "0u", false))
         }
+        FlatKind::Atomic => global_atomic(cx, op, name, &f, &words),
         _ => Err(Refusal::Opcode(name)),
     }
 }
@@ -1063,10 +1234,7 @@ fn lds_read(
 ) -> Result<(), Refusal> {
     let dst = d.dst.ok_or(Refusal::Inconsistent("ds_read destination"))?;
     if rest.contains("d16") {
-        return Err(Refusal::Form {
-            op: name,
-            what: "a 16-bit half",
-        });
+        return lds_read_half(cx, op, name, dst, a, rest, out);
     }
     let sub = [
         ("_u8", 1, false),
@@ -1095,6 +1263,38 @@ fn lds_read(
     Ok(())
 }
 
+/// `ds_read_{u8,i8,u16}_d16[_hi]`: a byte (zero or sign extended to 16
+/// bits) or a short read into the low half of the destination, or the
+/// high half with `_hi`; the other half keeps its value.
+fn lds_read_half(
+    cx: &mut Cx<'_>,
+    op: &Op,
+    name: &'static str,
+    dst: Operand,
+    a: &str,
+    rest: &str,
+    out: &mut OpOut,
+) -> Result<(), Refusal> {
+    let (form, high) = match rest.strip_suffix("_hi") {
+        Some(f) => (f, true),
+        None => (rest, false),
+    };
+    let (bytes, signed) = match form {
+        "_u8_d16" => (1, false),
+        "_i8_d16" => (1, true),
+        "_u16_d16" => (2, false),
+        _ => return Err(Refusal::Opcode(name)),
+    };
+    let v = cx
+        .dst(op, dst, 0)?
+        .ok_or(Refusal::Inconsistent("ds_read destination"))?;
+    let value = extract(&format!("vi_lds_load({a} & ~3u)"), a, bytes, signed);
+    let half = format!("({value} & 0xFFFFu)");
+    let merged = super::valu::merge_half(cx, op, v, &half, high)?;
+    out.def(v, merged);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments, reason = "the parts of one DS access")]
 fn lds_write(
     cx: &mut Cx<'_>,
@@ -1107,19 +1307,18 @@ fn lds_write(
     rest: &str,
 ) -> Result<(), Refusal> {
     let data = d.data[0].ok_or(Refusal::Inconsistent("ds_write data"))?;
-    if rest.contains("d16") {
-        return Err(Refusal::Form {
-            op: name,
-            what: "a 16-bit half",
-        });
-    }
-    let bytes = match rest {
-        "_b8" => Some(1u32),
-        "_b16" => Some(2),
-        _ => None,
+    // `_d16_hi`: the byte or short is the data's high half.
+    let (bytes, high) = match rest {
+        "_b8" => (Some(1u32), false),
+        "_b16" => (Some(2), false),
+        "_b8_d16_hi" => (Some(1), true),
+        "_b16_d16_hi" => (Some(2), true),
+        _ if rest.contains("d16") => return Err(Refusal::Opcode(name)),
+        _ => (None, false),
     };
     if let Some(bytes) = bytes {
         let v = cx.operand(op, data, 0)?;
+        let v = if high { format!("({v} >> 16)") } else { v };
         let mask = hex((1u32 << (bytes * 8)) - 1);
         let shift = format!("(({a} & 3u) * 8u)");
         out.effects.push(format!(

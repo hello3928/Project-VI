@@ -109,16 +109,47 @@ fn check(
 
 /// [`check`], with `more` title memory dwords set (index, value) beside
 /// the inputs.
-#[allow(
-    clippy::many_single_char_names,
-    reason = "a, b, c are the sources, as the programs name them"
-)]
 fn check_with(
     name: &str,
     body: &[u32],
     wave: WaveSize,
     (inputs, more): (&[Vec<u32>; 3], &[(usize, u32)]),
     model: Model,
+    options: Options,
+) {
+    check_compared(name, body, wave, (inputs, more), (model, same), options);
+}
+
+/// [`check_with`], with results compared bit for bit: no NaN or zero
+/// counts as another.
+fn check_bits(
+    name: &str,
+    body: &[u32],
+    (inputs, more): (&[Vec<u32>; 3], &[(usize, u32)]),
+    model: Model,
+) {
+    let exact = |got: u32, want: u32| got == want;
+    check_compared(
+        name,
+        body,
+        WaveSize::Wave32,
+        (inputs, more),
+        (model, exact),
+        Options::default(),
+    );
+}
+
+/// [`check_with`], with results compared by `same`.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "a, b, c are the sources, as the programs name them"
+)]
+fn check_compared(
+    name: &str,
+    body: &[u32],
+    wave: WaveSize,
+    (inputs, more): (&[Vec<u32>; 3], &[(usize, u32)]),
+    (model, same): (Model, fn(u32, u32) -> bool),
     options: Options,
 ) {
     let Some(host) = host() else {
@@ -2195,3 +2226,7 @@ fn a_mask_test_of_lanes_outside_exec_is_refused_where_its_path_keeps_the_others(
 mod outside;
 
 mod spill;
+
+mod memory;
+
+mod multiply_add;
