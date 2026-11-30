@@ -465,7 +465,7 @@ impl core::fmt::Display for Why<'_> {
         let Some(build) = self.0.filter(|_| self.1 == Outcome::Refused) else {
             return f.write_str(self.1.name());
         };
-        for shader in &build.shaders {
+        for shader in build.running() {
             match shader.translated() {
                 Some(Err(refusal)) => {
                     let stage = shader.stage();
