@@ -35,6 +35,7 @@ mod image;
 mod interface;
 mod lane_test;
 mod lanes;
+mod link;
 mod memory;
 mod outside;
 mod prelude;
@@ -69,6 +70,7 @@ pub use interface::{
     MAX_FIXED_SAMPLERS, MAX_USER_DATA, MeshLimits, PixelOutput, SamplerUse, Stage, TextureDim,
     UserData, UserSource, VertexInput, ViewKind, ViewUse, program_hash,
 };
+pub use link::{Components, Link, MAX_MESH_OUTPUT_BYTES};
 pub use refusal::Refusal;
 
 use crate::cfg::Cfg;
@@ -114,6 +116,8 @@ pub struct Options {
     /// Lets a half of a split 64-lane wave act as if the other half were
     /// inactive, instead of refusing ops that exchange across the halves.
     pub approximate_halves: bool,
+    /// How the stage-to-stage parameters are laid out.
+    pub link: Link,
 }
 
 impl Default for Options {
@@ -121,6 +125,7 @@ impl Default for Options {
         Options {
             host_wave: HostWave::Lanes32,
             approximate_halves: false,
+            link: Link::Rows,
         }
     }
 }
@@ -234,6 +239,11 @@ pub fn translate(
 /// samplers to their table, or takes more ballots early; a ballot wanted
 /// once is planned from then on, so a third set of them is rarely asked.
 const MAX_WRITINGS: usize = 4;
+
+/// The refusal of a mesh program whose outputs are over
+/// [`MAX_MESH_OUTPUT_BYTES`]; by rows ([`Link::Rows`]) it may fit packed for
+/// its pipeline's pixel program ([`Link::Reads`]).
+pub const MESH_OUTPUTS_OVER: Refusal = Refusal::Output("mesh outputs above the host's 32 KiB");
 
 /// The refusal of a program whose host constants do not fit in dwords
 /// 4-7.

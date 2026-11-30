@@ -8,7 +8,7 @@
 use crate::shader::Stage;
 
 pub use vi_shader::hlsl::{
-    ABI_VERSION, FIRST_PROGRAM_CONSTANT, HOST_CONSTANT_DWORDS, HostConstant, Interface,
+    ABI_VERSION, Components, FIRST_PROGRAM_CONSTANT, HOST_CONSTANT_DWORDS, HostConstant, Interface,
     MAX_FIXED_SAMPLERS, MAX_USER_DATA, PixelOutput, SamplerUse, Stage as ProgramStage, TextureDim,
     UserData, UserSource, VertexInput, ViewKind, ViewUse,
 };
@@ -48,6 +48,7 @@ pub fn empty(stage: ProgramStage, source_hash: u64) -> Interface {
         fixed_samplers: Vec::new(),
         vertex_inputs: Vec::new(),
         parameters: Vec::new(),
+        packed: None,
         pixel_outputs: Vec::new(),
         mesh: None,
         lds_bytes: 0,

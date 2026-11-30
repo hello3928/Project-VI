@@ -136,6 +136,18 @@ pub(super) fn split_wave_copy(cx: &mut Cx<'_>, key: &str, names: &[String]) -> R
     Ok(())
 }
 
+/// The largest of `value` over the lanes here of a split wave's console
+/// wave, both halves (each half's largest, exchanged through [`share`]),
+/// in a temporary of the thread's own at file scope.
+pub(super) fn split_max(cx: &mut Cx<'_>, value: &str) -> Result<String, Refusal> {
+    let m = global_temp(cx);
+    cx.out.line(&format!("{m} = WaveActiveMax({value});"))?;
+    let (_, lo, hi) = half_firsts(cx, &m)?;
+    let out = global_temp(cx);
+    cx.out.line(&format!("{out} = max({lo}, {hi});"))?;
+    Ok(out)
+}
+
 /// A new temporary of the thread's own at file scope (`static`), which
 /// stays in scope across the arms an exchange closes and opens again.
 fn global_temp(cx: &mut Cx<'_>) -> String {

@@ -24,7 +24,9 @@
 use vi_shader::container::raw::Record;
 use vi_shader::container::{HwStage, ShaderContainer};
 use vi_shader::dxc::{Dxc, Job};
-use vi_shader::hlsl::{HostWave, Options, Signatures, Translation, translate};
+use vi_shader::hlsl::{
+    HostWave, Link, MESH_OUTPUTS_OVER, Options, Signatures, Translation, translate,
+};
 
 use crate::shader::{Refusal, ShaderCode, ShaderTranslator, Stage, Translated};
 
@@ -45,8 +47,8 @@ fn hardware_stage(stage: Stage) -> Option<HwStage> {
 }
 
 /// The translation options for the live device's waves (32 lanes when
-/// there is none).
-fn options() -> Options {
+/// there is none), with the parameters laid out as `link` says.
+fn options(link: Link) -> Options {
     let lanes = crate::xbox::device::live_device().map_or(32, |d| d.host().caps().wave_lanes_max);
     Options {
         host_wave: if lanes >= 64 {
@@ -55,6 +57,16 @@ fn options() -> Options {
             HostWave::Lanes32
         },
         approximate_halves: false,
+        link,
+    }
+}
+
+/// The refusal the pipeline builder sees for the translator's `e`.
+fn refused(e: &vi_shader::hlsl::Refusal) -> Refusal {
+    if *e == MESH_OUTPUTS_OVER {
+        Refusal::MeshOutputs
+    } else {
+        Refusal::Unsupported(e.to_string())
     }
 }
 
@@ -79,8 +91,7 @@ impl HlslTranslator {
             .ok_or_else(|| {
                 Refusal::Unsupported(format!("a container with no {wanted:?} program"))
             })?;
-        translate(program, Signatures::of(&container), options)
-            .map_err(|e| Refusal::Unsupported(e.to_string()))
+        translate(program, Signatures::of(&container), options).map_err(|e| refused(&e))
     }
 }
 
@@ -103,14 +114,13 @@ impl HlslTranslator {
             outputs: &outputs,
             ..Signatures::default()
         };
-        translate(&raw.program, signatures, &options)
-            .map_err(|e| Refusal::Unsupported(e.to_string()))
+        translate(&raw.program, signatures, &options).map_err(|e| refused(&e))
     }
 }
 
 impl ShaderTranslator for HlslTranslator {
     fn translate(&self, code: &ShaderCode<'_>) -> Result<Translated, Refusal> {
-        let translation = Self::hlsl(code, &options())?;
+        let translation = Self::hlsl(code, &options(code.link))?;
         let dxc = Dxc::shared().map_err(|e| Refusal::Compile(e.to_string()))?;
         let job = Job {
             source: &translation.source,
@@ -138,6 +148,7 @@ mod tests {
             stage,
             bytes,
             hash: shader_hash(bytes),
+            link: Link::Rows,
         }
     }
 

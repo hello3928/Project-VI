@@ -13,6 +13,7 @@
 //! breadcrumbs carry and the translator's cache is keyed by.
 
 pub use crate::binding::Interface;
+pub use vi_shader::hlsl::Link;
 
 /// A pipeline stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -45,6 +46,8 @@ pub struct ShaderCode<'a> {
     pub bytes: &'a [u8],
     /// [`shader_hash`] of the bytes.
     pub hash: u64,
+    /// How its stage-to-stage parameters are laid out.
+    pub link: Link,
 }
 
 /// A translated shader: a program bound with the fixed root signature of
@@ -66,6 +69,10 @@ pub enum Refusal {
     /// The translator does not handle something in the program.
     #[error("the translator does not handle {0}")]
     Unsupported(String),
+    /// A mesh program whose outputs are over what a host mesh group may
+    /// output, its parameters laid out by rows.
+    #[error("the translator does not handle output: mesh outputs above the host's 32 KiB")]
+    MeshOutputs,
     /// The host compiler rejected the translation.
     #[error("the host compiler failed: {0}")]
     Compile(String),
@@ -130,6 +137,7 @@ mod tests {
             stage: Stage::Pixel,
             bytes: &[1, 2, 3],
             hash: 7,
+            link: Link::Rows,
         };
         assert_eq!(RefuseAll.translate(&code), Err(Refusal::NoTranslator));
     }

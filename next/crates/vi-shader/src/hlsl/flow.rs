@@ -139,6 +139,7 @@ pub(super) fn emit_body(cx: &mut Cx<'_>) -> Result<(), Refusal> {
     for b in joins {
         cx.out.line(&format!("uint o{} = 0u;", b.0))?;
     }
+    super::exits::check_helpers(cx)?;
     super::exits::declare_joins(cx)?;
     super::exits::declare(cx)?;
     let bound = n.saturating_mul(TASKS_PER_BLOCK).saturating_add(16);
@@ -342,6 +343,9 @@ fn join_copies(cx: &mut Cx<'_>, b: BlockId) -> Result<(), Refusal> {
             .filter(|c| c.block == b && cx.is_read(c.value))
             .map(|c| c.value)
             .collect();
+    if super::exits::split_join(cx, b, &values)? {
+        return Ok(());
+    }
     if let Some(l) = super::exits::join_lane(cx, b)? {
         for v in values {
             let name = cx.val(v)?;
@@ -653,16 +657,13 @@ fn split_loop_exits(
     entry: BlockId,
 ) -> Result<(), Refusal> {
     let mut names = Vec::new();
-    let exits =
+    let values: Vec<_> =
         cx.p.structured
             .loop_exits()
             .iter()
-            .filter(|e| e.header == header);
-    // The records of a split wave's other half are not exchanged.
-    if exits.clone().any(|e| e.at.is_some()) {
-        return Err(Refusal::CrossHalf(crate::structure::LaneOpKind::ReadLane));
-    }
-    let values: Vec<_> = exits.map(|e| e.value).collect();
+            .filter(|e| e.header == header && e.at.is_none())
+            .map(|e| e.value)
+            .collect();
     for v in values {
         if cx.is_mask(v) {
             return Err(Refusal::Mask("a lane mask left by a divergent loop"));
@@ -670,9 +671,14 @@ fn split_loop_exits(
         names.push(cx.val(v)?);
     }
     let inside = std::mem::replace(&mut cx.block, entry);
-    let copied = super::lanes::split_wave_copy(cx, &format!("it{l}"), &names);
+    let copied = if names.is_empty() {
+        Ok(())
+    } else {
+        super::lanes::split_wave_copy(cx, &format!("it{l}"), &names)
+    };
+    let recorded = copied.and_then(|()| super::exits::split_copies(cx, header, l));
     cx.block = inside;
-    copied
+    recorded
 }
 
 fn branch(

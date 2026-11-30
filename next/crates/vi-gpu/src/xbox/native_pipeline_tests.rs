@@ -195,7 +195,13 @@ fn vertex_state() -> Vec<u8> {
 /// for the pixel program, with groups of 128 vertices and 128 triangles
 /// of a 32-VGPR mesh program.
 fn mesh_state() -> Vec<u8> {
-    let mut words = vec![0u32; 0x1d8 / 4];
+    mesh_state_of(&[1])
+}
+
+/// [`mesh_state`] with the pixel inputs `inputs` (their
+/// `SPI_PS_INPUT_CNTL`, the parameter each reads).
+fn mesh_state_of(inputs: &[u32]) -> Vec<u8> {
+    let mut words = vec![0u32; 0x1d8 / 4 + inputs.len()];
     words[1] = 6;
     words[0x04c / 4] = 7;
     words[0x050 / 4] = 9 << 1;
@@ -204,9 +210,9 @@ fn mesh_state() -> Vec<u8> {
     words[0x070 / 4] = 128 | 128 << 11 | 128 << 22;
     words[0x088 / 4] = 2;
     words[0x0ac / 4] = 2;
-    words[0x0b0 / 4] = 1;
+    words[0x0b0 / 4] = u32::try_from(inputs.len()).unwrap();
     words[0x120 / 4] = 0xF;
-    words[0x1c8 / 4] = 1;
+    words[0x1c8 / 4..0x1c8 / 4 + inputs.len()].copy_from_slice(inputs);
     bytes(&words)
 }
 
@@ -294,6 +300,16 @@ fn graphics(device: This, root: This, stages: [Option<&[u32]>; 3]) -> (Hresult, 
     } else {
         vertex_state()
     };
+    graphics_of(device, root, &state, stages)
+}
+
+/// [`graphics`] with state blob `state`.
+fn graphics_of(
+    device: This,
+    root: This,
+    state: &[u8],
+    stages: [Option<&[u32]>; 3],
+) -> (Hresult, This) {
     let layout = layout_blob();
     let resources = resource_blob(2, 4, 8);
     let codes = stages.map(|s| s.map(bytes));
@@ -305,7 +321,7 @@ fn graphics(device: This, root: This, stages: [Option<&[u32]>; 3]) -> (Hresult, 
     });
     let desc = GraphicsDescX {
         root,
-        state: Blob::of(&state),
+        state: Blob::of(state),
         layout: Blob::of(&layout),
         stages: blobs,
     };
@@ -405,6 +421,142 @@ fn a_raw_mesh_pipeline_is_made_of_its_mesh_and_pixel_programs() {
     assert_eq!(live_objects(), before);
 }
 
+/// Parameters [`many_rows_mesh`] exports, whole: too many for the host's
+/// 128 vertices by rows.
+const MANY_ROWS: u32 = 17;
+
+/// A mesh program of 128 lanes: lane `n` of each wave is vertex `n` at
+/// (-1, -1), (3, -1) or (-1, 3) for `n` 0, 1, 2, every primitive is (0, 1,
+/// 2), and parameters 0 to 16 are 0 but for 3.x = 0.5, 7.z = `2 * (n & 1)`
+/// (0 to 1 from the left of the target to its right) and 15.y = 1.
+fn many_rows_mesh() -> Vec<u32> {
+    let vop1 = |op: u32, dst: u32, src: u32| 0x7E00_0000 | dst << 17 | op << 9 | src;
+    let vop2 = |op: u32, dst: u32, src0: u32, src1: u32| op << 25 | dst << 17 | src1 << 9 | src0;
+    let (zero, one, half, four, minus_one) = (128, 242, 240, 246, 243);
+    let v = |r: u32| 256 + r;
+    // v0 = the lane (v_mbcnt_lo, v_mbcnt_hi); v1 = n & 1, v2 = n >> 1 & 1.
+    let mut code = vec![0xD765_0000, 0xC1 | zero << 9, 0xD766_0000, 0xC1 | v(0) << 9];
+    code.extend([
+        vop2(0x1b, 1, 129, 0),
+        vop2(0x16, 2, 129, 0),
+        vop2(0x1b, 2, 129, 2),
+        vop1(0x06, 1, v(1)),
+        vop1(0x06, 2, v(2)),
+        vop2(0x08, 3, four, 1),
+        vop2(0x03, 3, minus_one, 3),
+        vop2(0x08, 4, four, 2),
+        vop2(0x03, 4, minus_one, 4),
+        vop2(0x03, 6, v(1), 1),
+        vop1(0x01, 7, zero),
+        vop1(0x01, 8, one),
+        vop1(0x01, 9, half),
+        vop1(0x01, 10, 255),
+        1 << 10 | 2 << 20,
+        0xF800_08CF,
+        3 | 4 << 8 | 7 << 16 | 8 << 24,
+    ]);
+    for row in 0..MANY_ROWS {
+        let [x, y, z] = match row {
+            3 => [9, 7, 7],
+            7 => [7, 7, 6],
+            15 => [7, 8, 7],
+            _ => [7, 7, 7],
+        };
+        code.push(0xF800_000F | (32 + row) << 4);
+        code.push(x | y << 8 | z << 16 | 7 << 24);
+    }
+    code.extend([0xF800_0941, 10, 0xBF81_0000]);
+    code
+}
+
+/// `v_interp_p1/p2_f32` of attribute 0's x, 1's y and 2's z into v2-v4,
+/// `v_mov_b32 v5, 1.0`, `exp mrt0 v2-v5 done vm; s_endpgm`.
+fn three_attributes_pixel() -> Vec<u32> {
+    let mut code = Vec::new();
+    for k in 0..3u32 {
+        for (op, src) in [(0u32, 0u32), (1, 1)] {
+            code.push(0x32 << 26 | (2 + k) << 18 | op << 16 | k << 10 | k << 8 | src);
+        }
+    }
+    code.extend([0x7E0A_02F2, 0xF800_180F, 0x0504_0302, 0xBF81_0000]);
+    code
+}
+
+/// The raw pipeline of [`many_rows_mesh`] and [`three_attributes_pixel`],
+/// made and ready: over the limit by rows, so packed.
+fn many_rows_pipeline(device: This, root: This) -> This {
+    let (mesh, pixel) = (many_rows_mesh(), three_attributes_pixel());
+    let state = mesh_state_of(&[3, 15, 7]);
+    let stages = [Some(&pixel[..]), None, Some(&mesh[..])];
+    let (made, pipeline) = graphics_of(device, root, &state, stages);
+    assert_eq!(made, S_OK);
+    let status = built(pipeline);
+    // SAFETY: the pipeline just made.
+    let build = unsafe { pipeline::build_of(pipeline) };
+    let refusals: Vec<_> = build
+        .running()
+        .iter()
+        .filter_map(|s| s.translated()?.err().cloned())
+        .collect();
+    assert_eq!(status, Status::Ready, "made packed: {refusals:?}");
+    let by_rows = build.shaders[0].translated().map(|t| t.err().cloned());
+    assert_eq!(
+        by_rows,
+        Some(Some(crate::shader::Refusal::MeshOutputs)),
+        "over the limit by rows"
+    );
+    let packed: Vec<_> = build.interfaces().map(|i| i.packed).collect();
+    assert!(packed[0].is_some() && packed[0] == packed[1], "{packed:?}");
+    drop(build);
+    crate::xbox::present::tests::ready(pipeline);
+    pipeline
+}
+
+#[test]
+fn a_mesh_program_over_the_output_limit_by_rows_draws_what_its_pixel_program_reads() {
+    type DispatchMesh = extern "system" fn(This, u32, u32, u32);
+    use crate::xbox::present::tests::{target, target_heap};
+    let _serial = serial();
+    let before = live_objects();
+    let Some(device) = device() else {
+        return;
+    };
+    let meshes = crate::xbox::device::DeviceRef::new(device)
+        .gpu()
+        .caps()
+        .mesh_shaders;
+    if !meshes || !crate::xbox::test_programs::installed() {
+        eprintln!("skipped: no mesh shaders or no DXC");
+        release(device, 1);
+        return;
+    }
+    let root = root_signature(device);
+    let pipeline = many_rows_pipeline(device, root);
+    let (queue, allocator, list, fence) = crate::xbox::queue::tests::objects(device);
+    let target = target(device);
+    let (heap, handle) = target_heap(device);
+    method::<CreateRtv>(device, 0xa0)(device, target, core::ptr::null(), handle);
+    let objects = (device, queue, list, fence);
+    let drawn = drawn_frame(objects, (pipeline, handle, target), 1, |list| {
+        method::<DispatchMesh>(list, 0x408)(list, 1, 1, 1);
+    });
+    // 64 x 32 texels: red 0.5, green 1, blue (x + 0.5) / 64 at texel x.
+    for (at, texel) in drawn.as_chunks::<4>().0.iter().enumerate() {
+        let x = at % 64;
+        let blue = f64::from(u32::try_from(x).unwrap()) / 64.0 + 0.5 / 64.0;
+        let near = |got: u8, want: f64| (f64::from(got) - want * 255.0).abs() <= 1.0;
+        assert!(
+            near(texel[0], 0.5) && texel[1] == 255 && near(texel[2], blue) && texel[3] == 255,
+            "texel {x}: {texel:?}"
+        );
+    }
+    for object in [list, allocator, fence, queue, pipeline, heap, target, root] {
+        release(object, 1);
+    }
+    release(device, 1);
+    assert_eq!(live_objects(), before);
+}
+
 /// `s_mov_b64 s[12:13], s[0:1]; s_load_dwordx4 s[12:15], s[12:13], 0;
 /// v_add_nc_u32 v0, s2, v0; buffer_load_dwordx4 v[4:7], v0, s[12:15], 0
 /// idxen; v_mov_b32 v8-v11, 1.0 0 1.0 1.0; exp pos0 v4-v7 done; exp
@@ -464,15 +616,15 @@ fn vertex_bytes() -> Vec<u8> {
         .collect()
 }
 
-/// Draws a frame with `pipeline` into `handle` with `draw`, runs it on
-/// `queue` (signalling `fence` to `value`), and reads `target` back.
+/// [`drawn_frame`] of a pipeline that reads the vertex buffer table, whose
+/// memory the page table maps.
 fn frame(
-    (device, queue, list, fence): (This, This, This, This),
-    (pipeline, handle, target): (This, u64, This),
+    objects: (This, This, This, This),
+    drawn: (This, u64, This),
     value: u64,
     draw: impl FnOnce(This),
 ) -> Vec<u8> {
-    let owner = crate::xbox::device::DeviceRef::new(device);
+    let owner = crate::xbox::device::DeviceRef::new(objects.0);
     let gpu = owner.gpu();
     assert!(gpu.vertex_tables().is_some(), "the table memory is made");
     let pool = gpu.vertex_tables().unwrap().address();
@@ -480,6 +632,19 @@ fn frame(
         gpu.page_table().entry(pool).is_some(),
         "the page table maps the table memory"
     );
+    drawn_frame(objects, drawn, value, draw)
+}
+
+/// Draws a frame with `pipeline` into `handle` with `draw`, runs it on
+/// `queue` (signalling `fence` to `value`), and reads `target` back.
+fn drawn_frame(
+    (device, queue, list, fence): (This, This, This, This),
+    (pipeline, handle, target): (This, u64, This),
+    value: u64,
+    draw: impl FnOnce(This),
+) -> Vec<u8> {
+    let owner = crate::xbox::device::DeviceRef::new(device);
+    let gpu = owner.gpu();
     let skipped = gpu.skipped();
     crate::xbox::present::tests::record(list, handle, pipeline, false);
     draw(list);

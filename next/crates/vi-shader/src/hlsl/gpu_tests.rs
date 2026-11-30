@@ -11,14 +11,12 @@ use super::gpu_host::{TITLE_BASE, TITLE_BYTES, host};
 use super::tests::{
     DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, S_LOAD_DWORD, S_LSHR_B32, V_LSHLREV_B32,
     barrier_after_a_divergent_loop, compile, compute, ds, global_load, global_store,
-    joined_scalar_body, joined_scalar_body64, lanes_program, ok, shared_tail_body, vop1_dpp,
-    wave_barriers_after_a_divergent_loop,
+    joined_scalar_body, joined_scalar_body64, lanes_program, ok, reading_pixel_program,
+    shared_tail_body, vop1_dpp, wave_barriers_after_a_divergent_loop,
 };
 use super::{HostWave, Options, Signatures, translate};
 use crate::asm::{self, Asm, EXEC, LITERAL, VCC, int, op, v};
-use crate::container::{
-    HwStage, NativeProgram, PsInput, SignatureElement, StageIo, Usage, VsOutput,
-};
+use crate::container::{HwStage, NativeProgram, SignatureElement, StageIo, Usage, VsOutput};
 use crate::isa::WaveSize;
 
 const LANES: usize = 64;
@@ -721,50 +719,6 @@ fn exporting_vertex_program(rows: &[u8]) -> NativeProgram {
     }
 }
 
-/// A pixel program reading channels x and y of input rows `rows` flat
-/// (`v_interp_mov_f32`, one attribute each) and exporting them to MRT 0.
-fn reading_pixel_program(rows: &[u8]) -> NativeProgram {
-    let mut a = Asm::new();
-    for (k, _) in rows.iter().enumerate().take(2) {
-        let k = u32::try_from(k).unwrap_or(0);
-        for chan in 0..2 {
-            let dst = 4 + 2 * k + chan;
-            a.w(0x32 << 26 | dst << 18 | 2 << 16 | k << 10 | chan << 8 | 2);
-        }
-    }
-    a.i(&asm::exp_mrt0(4)).end();
-    let inputs = rows
-        .iter()
-        .enumerate()
-        .map(|(attr, &row)| PsInput {
-            usage: Usage::Generic,
-            row,
-            mask: 3,
-            attr: u8::try_from(attr).unwrap_or(0),
-            flat: true,
-            fp16: false,
-            pack2: false,
-            row2: 0,
-        })
-        .collect();
-    NativeProgram {
-        stage: HwStage::Ps,
-        wave: WaveSize::Wave64,
-        code: a.words(),
-        vgprs: 8,
-        sgprs: None,
-        lds_bytes: None,
-        user_data: Vec::new(),
-        resources: Vec::new(),
-        io: StageIo::Ps {
-            inputs,
-            input_addr: 2,
-            db_shader_control: 0,
-            patches: Vec::new(),
-        },
-    }
-}
-
 #[test]
 fn a_pixel_program_reading_some_of_the_vertex_programs_parameters_links() {
     let Some(host) = host() else {
@@ -1188,6 +1142,89 @@ fn waterfall_model(l: usize, nested: bool) -> u32 {
     outer(last) << 4 | waterfall_inputs(inner).1
 }
 
+/// A do-while loop over v2's bits (each lane's iterations
+/// `max(1, bitlen(v2))`), and in each iteration a loop counting v3's bits
+/// in s8; after both, v5 = s8: the count of the console wave's last outer
+/// iteration, the longest v3 of the lanes that ran it.
+fn nested_counter(wave64: bool) -> Vec<u32> {
+    let (mov, and) = if wave64 {
+        (op::S_MOV_B64, op::S_AND_B64)
+    } else {
+        (op::S_MOV_B32, 0x0e)
+    };
+    let mut a = Asm::new();
+    a.w(asm::sop1(mov, 2, EXEC))
+        .label("outer")
+        .w(asm::sop1(mov, 4, EXEC))
+        .w(asm::sop1(op::S_MOV_B32, 8, int(0)))
+        .w(asm::vop1(op::V_MOV_B32, 6, v(3)))
+        .label("inner")
+        .w(asm::vopc(0xc5, int(0), 6))
+        .w(asm::sop2(and, EXEC, EXEC, VCC))
+        .branch(op::S_CBRANCH_EXECZ, "inner_done")
+        .w(asm::sop2(op::S_ADD_U32, 8, 8, int(1)))
+        .w(asm::vop2(0x16, 6, int(1), 6))
+        .branch(op::S_BRANCH, "inner")
+        .label("inner_done")
+        .w(asm::sop1(mov, EXEC, 4))
+        .w(asm::vop2(0x16, 2, int(1), 2))
+        .w(asm::vopc(0xc5, int(0), 2))
+        .w(asm::sop2(and, EXEC, EXEC, VCC))
+        .branch(op::S_CBRANCH_EXECNZ, "outer")
+        .w(asm::sop1(mov, EXEC, 2))
+        .w(asm::vop1(op::V_MOV_B32, 5, 8));
+    a.words()
+}
+
+/// The inputs of [`nested_counter`] in lane `l`.
+fn nested_inputs(l: usize) -> (u32, u32) {
+    let n = u32::try_from(l).unwrap_or(0);
+    ((n * 29 + 3) % 97, (n * 37 + 11) & 0x3FF)
+}
+
+/// What [`nested_counter`] leaves in a console wave of lanes `wave`.
+fn nested_model(wave: std::ops::Range<usize>) -> u32 {
+    let bits = |x: u32| 32 - x.leading_zeros();
+    let outer = |j: usize| bits(nested_inputs(j).0).max(1);
+    let last = wave.clone().map(outer).max().unwrap_or(0);
+    wave.filter(|&j| outer(j) == last)
+        .map(|j| bits(nested_inputs(j).1))
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn a_scalar_left_by_a_loop_inside_a_loop_is_the_waves_last_on_the_gpu() {
+    let ins = [
+        (0..LANES).map(|l| nested_inputs(l).0).collect(),
+        (0..LANES).map(|l| nested_inputs(l).1).collect(),
+        ints(91),
+    ];
+    let p = compute(
+        lanes_program(&nested_counter(false)),
+        WaveSize::Wave32,
+        64,
+        0,
+    );
+    assert!(ok(&p, Options::default()).source.contains("lr"));
+    check(
+        "nested loops, wave32",
+        &nested_counter(false),
+        WaveSize::Wave32,
+        &ins,
+        |_, _, _, l| Some(nested_model(l & !31..(l & !31) + 32)),
+        Options::default(),
+    );
+    check(
+        "nested loops, split wave64",
+        &nested_counter(true),
+        WaveSize::Wave64,
+        &ins,
+        |_, _, _, _| Some(nested_model(0..64)),
+        Options::default(),
+    );
+}
+
 #[test]
 fn scalars_left_by_waterfall_loops_are_the_last_groups_on_the_gpu() {
     let a: Vec<u32> = (0..LANES).map(|l| waterfall_inputs(l).0).collect();
@@ -1259,29 +1296,37 @@ fn joined_after_a_loop(wave64: bool) -> Vec<u32> {
 }
 
 /// The inputs of [`joined_after_a_loop`] in lane `l`: every third lane
-/// runs the loop, over a value of up to 12 bits, in the second 32-lane
-/// wave none does.
-fn joined_after_a_loop_inputs(l: usize) -> (f32, f32, u32) {
+/// of lanes 0-31 (lanes 32-63 where `high`) runs the loop, over a value
+/// of up to 12 bits; the other 32 lanes do not.
+fn joined_after_a_loop_inputs(l: usize, high: bool) -> (f32, f32, u32) {
     let n = u32::try_from(l).unwrap_or(0);
-    let runs = l.is_multiple_of(3) && l < 32;
+    let runs = l.is_multiple_of(3) && (l < 32) != high;
     (if runs { 0.0 } else { 2.0 }, 1.0, (n * 37 + 5) & 0xFFF)
+}
+
+/// What [`joined_after_a_loop`] leaves in a console wave of lanes
+/// `wave`: its longest loop lane's count, or 3.
+fn joined_after_a_loop_model(wave: std::ops::Range<usize>, high: bool) -> u32 {
+    let inputs = |j: usize| joined_after_a_loop_inputs(j, high);
+    wave.filter(|&j| inputs(j).0 < inputs(j).1)
+        .map(|j| 32 - inputs(j).2.leading_zeros())
+        .max()
+        .unwrap_or(3)
+}
+
+/// The three inputs of [`joined_after_a_loop`].
+fn joined_after_a_loop_sets(high: bool) -> [Vec<u32>; 3] {
+    let ins = |l: usize| joined_after_a_loop_inputs(l, high);
+    [
+        (0..LANES).map(|l| ins(l).0.to_bits()).collect(),
+        (0..LANES).map(|l| ins(l).1.to_bits()).collect(),
+        (0..LANES).map(|l| ins(l).2).collect(),
+    ]
 }
 
 #[test]
 fn a_scalar_joined_after_a_divergent_loop_is_the_waves_on_the_gpu() {
-    let ins = |l: usize| joined_after_a_loop_inputs(l);
-    let first: Vec<u32> = (0..LANES).map(|l| ins(l).0.to_bits()).collect();
-    let second: Vec<u32> = (0..LANES).map(|l| ins(l).1.to_bits()).collect();
-    let third: Vec<u32> = (0..LANES).map(|l| ins(l).2).collect();
-    let model: Model = |_, _, _, l| {
-        let wave = l & !31..(l & !31) + 32;
-        let inputs = |j: usize| joined_after_a_loop_inputs(j);
-        let longest = wave
-            .filter(|&j| inputs(j).0 < inputs(j).1)
-            .map(|j| 32 - inputs(j).2.leading_zeros())
-            .max();
-        Some(longest.unwrap_or(3))
-    };
+    let model: Model = |_, _, _, l| Some(joined_after_a_loop_model(l & !31..(l & !31) + 32, false));
     let words = joined_after_a_loop(false);
     let p = compute(lanes_program(&words), WaveSize::Wave32, 64, 0);
     let t = ok(&p, Options::default());
@@ -1290,19 +1335,27 @@ fn a_scalar_joined_after_a_divergent_loop_is_the_waves_on_the_gpu() {
         "joined after a loop, wave32",
         &words,
         WaveSize::Wave32,
-        &[first, second, third],
+        &joined_after_a_loop_sets(false),
         model,
         Options::default(),
     );
-    // The keys are not exchanged across a split wave's halves.
-    let p = compute(
-        lanes_program(&joined_after_a_loop(true)),
-        WaveSize::Wave64,
-        64,
-        0,
-    );
-    let r = translate(&p, Signatures::default(), &Options::default());
-    assert!(matches!(r, Err(super::Refusal::CrossHalf(_))), "{r:?}");
+    // A split wave takes the keys and the copy from both halves: the loop's
+    // lanes in the low half, then in the high half.
+    let words = joined_after_a_loop(true);
+    let p = compute(lanes_program(&words), WaveSize::Wave64, 64, 0);
+    assert!(ok(&p, Options::default()).source.contains("vi_share("));
+    let low: Model = |_, _, _, _| Some(joined_after_a_loop_model(0..64, false));
+    let high: Model = |_, _, _, _| Some(joined_after_a_loop_model(0..64, true));
+    for (name, side, model) in [("low", false, low), ("high", true, high)] {
+        check(
+            &format!("joined after a loop, split wave64, loop in the {name} half"),
+            &words,
+            WaveSize::Wave64,
+            &joined_after_a_loop_sets(side),
+            model,
+            Options::default(),
+        );
+    }
     let wide = Options {
         host_wave: HostWave::Lanes64,
         ..Options::default()
