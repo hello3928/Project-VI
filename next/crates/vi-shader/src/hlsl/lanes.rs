@@ -321,7 +321,7 @@ pub(super) fn group_alike(cx: &Cx<'_>, b: Bool) -> bool {
 }
 
 /// The lanes running the current op on the host.
-fn active(cx: &mut Cx<'_>) -> Result<Bool, Refusal> {
+pub(super) fn active(cx: &mut Cx<'_>) -> Result<Bool, Refusal> {
     let reach = cx.reach();
     match cx.guard {
         Some(g) => cx
@@ -557,12 +557,19 @@ fn dpp16(
         op: x.name,
         what: "a DPP control",
     })?;
-    let fallback = if d.bound_ctrl { "0u" } else { own };
-    let (value, ok) = read_lane(cx, own, &src, &valid, fallback, out);
+    let control = u32::from(d.ctrl);
     let mut enable = Vec::new();
-    if !d.bound_ctrl {
-        enable.push(ok);
-    }
+    let value = if super::quads::permutes(control) && super::quads::whole(cx, x)? {
+        // Every lane of the quad runs the read: none is out of range.
+        super::quads::read(cx, own, control, out)
+    } else {
+        let fallback = if d.bound_ctrl { "0u" } else { own };
+        let (value, ok) = read_lane(cx, own, &src, &valid, fallback, out);
+        if !d.bound_ctrl {
+            enable.push(ok);
+        }
+        value
+    };
     if d.row_mask != 0xF {
         enable.push(format!(
             "((({} >> (({l} >> 4) & 3u)) & 1u) != 0u)",

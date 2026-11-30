@@ -38,6 +38,7 @@ mod lanes;
 mod memory;
 mod outside;
 mod prelude;
+mod quads;
 mod refusal;
 mod salu;
 mod spill;

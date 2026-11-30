@@ -78,17 +78,18 @@ impl Host {
         call("CreateGraphicsPipelineState", made)
     }
 
-    /// Draws `vertices` vertices of `vs` and `ps` with title memory
-    /// `memory`, read back after the draw.
+    /// Draws `vertices` vertices of `vs` and `ps` with the ABI's bindings,
+    /// `user` data and title memory `memory`, read back after the draw.
     pub fn draw(
         &mut self,
         vs: &[u8],
         ps: &[u8],
-        memory: &mut [u32],
+        (user, memory): (&[u32], &mut [u32]),
         vertices: u32,
     ) -> HostResult<()> {
         let pso = self.draw_pipeline(vs, ps)?;
         Host::access(&self.memory, memory, true)?;
+        self.fill_tables(&super::Bindings::default())?;
         let desc = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..D3D12_COMMAND_QUEUE_DESC::default()
@@ -107,7 +108,7 @@ impl Host {
             self.device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pso)
         })?;
-        self.record_draw(&list, vertices)?;
+        self.record_draw(&list, user, vertices)?;
         let fence = call("CreateFence", {
             // SAFETY: no preconditions.
             unsafe {
@@ -131,7 +132,12 @@ impl Host {
         Host::access(&self.memory, memory, false)
     }
 
-    fn record_draw(&self, list: &ID3D12GraphicsCommandList, vertices: u32) -> HostResult<()> {
+    fn record_draw(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        user: &[u32],
+        vertices: u32,
+    ) -> HostResult<()> {
         let viewport = D3D12_VIEWPORT {
             Width: 8.0,
             Height: 8.0,
@@ -146,9 +152,30 @@ impl Host {
         };
         // SAFETY: a shader-visible heap.
         unsafe { list.SetDescriptorHeaps(&[Some(self.heap.clone())]) };
-        // SAFETY: the root signature the pipeline was made with; the
-        // control programs read none of its parameters.
+        // SAFETY: the root signature the pipeline was made with.
         unsafe { list.SetGraphicsRootSignature(&self.root) };
+        let mut ud = [0u32; 32];
+        for (d, s) in ud.iter_mut().zip(user) {
+            *d = *s;
+        }
+        // SAFETY: 32 dwords for the 32-dword parameter 0.
+        unsafe { list.SetGraphicsRoot32BitConstants(0, 32, ud.as_ptr().cast(), 0) };
+        // SAFETY: the tables buffer lives as long as the host.
+        let va = unsafe { self.tables.GetGPUVirtualAddress() };
+        for (i, off) in [
+            (1u32, 0u64),
+            (2, 0),
+            (3, 1024),
+            (4, 2048),
+            (5, 3072),
+            (6, 3072),
+        ] {
+            // SAFETY: root SRVs of the tables buffer at in-bounds offsets.
+            unsafe { list.SetGraphicsRootShaderResourceView(i, va + off) };
+        }
+        let constants = [0u32; 8];
+        // SAFETY: 8 dwords for the 8-dword parameter 7.
+        unsafe { list.SetGraphicsRoot32BitConstants(7, 8, constants.as_ptr().cast(), 0) };
         // SAFETY: the list is open; one viewport.
         unsafe { list.RSSetViewports(&[viewport]) };
         // SAFETY: the list is open; one rectangle.
