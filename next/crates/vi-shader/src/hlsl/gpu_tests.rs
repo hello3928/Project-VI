@@ -11,14 +11,12 @@ use super::gpu_host::{TITLE_BASE, TITLE_BYTES, host};
 use super::tests::{
     DS_READ_B32, DS_SWIZZLE_B32, DS_WRITE_B32, S_BARRIER, S_LOAD_DWORD, S_LSHR_B32, V_LSHLREV_B32,
     barrier_after_a_divergent_loop, compile, compute, ds, global_load, global_store,
-    joined_scalar_body, joined_scalar_body64, lanes_program, ok, shared_tail_body, vop1_dpp,
-    wave_barriers_after_a_divergent_loop,
+    joined_scalar_body, joined_scalar_body64, lanes_program, ok, reading_pixel_program,
+    shared_tail_body, vop1_dpp, wave_barriers_after_a_divergent_loop,
 };
 use super::{HostWave, Options, Signatures, translate};
 use crate::asm::{self, Asm, EXEC, LITERAL, VCC, int, op, v};
-use crate::container::{
-    HwStage, NativeProgram, PsInput, SignatureElement, StageIo, Usage, VsOutput,
-};
+use crate::container::{HwStage, NativeProgram, SignatureElement, StageIo, Usage, VsOutput};
 use crate::isa::WaveSize;
 
 const LANES: usize = 64;
@@ -717,50 +715,6 @@ fn exporting_vertex_program(rows: &[u8]) -> NativeProgram {
         io: StageIo::Vs {
             inputs: Vec::new(),
             outputs,
-        },
-    }
-}
-
-/// A pixel program reading channels x and y of input rows `rows` flat
-/// (`v_interp_mov_f32`, one attribute each) and exporting them to MRT 0.
-fn reading_pixel_program(rows: &[u8]) -> NativeProgram {
-    let mut a = Asm::new();
-    for (k, _) in rows.iter().enumerate().take(2) {
-        let k = u32::try_from(k).unwrap_or(0);
-        for chan in 0..2 {
-            let dst = 4 + 2 * k + chan;
-            a.w(0x32 << 26 | dst << 18 | 2 << 16 | k << 10 | chan << 8 | 2);
-        }
-    }
-    a.i(&asm::exp_mrt0(4)).end();
-    let inputs = rows
-        .iter()
-        .enumerate()
-        .map(|(attr, &row)| PsInput {
-            usage: Usage::Generic,
-            row,
-            mask: 3,
-            attr: u8::try_from(attr).unwrap_or(0),
-            flat: true,
-            fp16: false,
-            pack2: false,
-            row2: 0,
-        })
-        .collect();
-    NativeProgram {
-        stage: HwStage::Ps,
-        wave: WaveSize::Wave64,
-        code: a.words(),
-        vgprs: 8,
-        sgprs: None,
-        lds_bytes: None,
-        user_data: Vec::new(),
-        resources: Vec::new(),
-        io: StageIo::Ps {
-            inputs,
-            input_addr: 2,
-            db_shader_control: 0,
-            patches: Vec::new(),
         },
     }
 }

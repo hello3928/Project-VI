@@ -26,7 +26,7 @@ pub mod user_data;
 pub mod vertex_table;
 
 pub use interface::{
-    ABI_VERSION, HOST_CONSTANT_DWORDS, HostConstant, Interface, MAX_USER_DATA, ProgramStage,
-    SamplerUse, UserData, UserSource, VertexInput, ViewKind, ViewUse,
+    ABI_VERSION, Components, HOST_CONSTANT_DWORDS, HostConstant, Interface, MAX_USER_DATA,
+    ProgramStage, SamplerUse, UserData, UserSource, VertexInput, ViewKind, ViewUse,
 };
 pub use root::{RootSignatures, StageSet};

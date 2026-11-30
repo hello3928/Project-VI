@@ -185,3 +185,27 @@ fn bad_descriptions_are_refused() {
     assert_eq!(refused, E_INVALIDARG);
     release(device, 1);
 }
+
+#[test]
+fn a_containers_layouts_are_shared_up_to_the_ceiling() {
+    let shader = Shader::new(Stage::Mesh, 5, vec![1, 2], Link::Rows);
+    let reads = |n: usize| {
+        let mut c = crate::binding::Components::default();
+        let row = u32::try_from(n / 15).unwrap();
+        let mask = u8::try_from(n % 15 + 1).unwrap();
+        assert!(c.add(row, mask));
+        Link::Reads(c)
+    };
+    let first = shader.variant(reads(0));
+    assert_eq!((first.stage(), first.hash()), (Stage::Mesh, 5));
+    assert!(Arc::ptr_eq(&first, &shader.variant(reads(0))), "shared");
+    assert!(!Arc::ptr_eq(&first, &shader.variant(reads(1))));
+    for n in 2..MAX_VARIANTS {
+        let _ = shader.variant(reads(n));
+    }
+    let past = shader.variant(reads(MAX_VARIANTS));
+    assert!(
+        !Arc::ptr_eq(&past, &shader.variant(reads(MAX_VARIANTS))),
+        "past the ceiling, not kept"
+    );
+}
